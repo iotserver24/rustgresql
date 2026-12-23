@@ -111,15 +111,16 @@ rustgres memory scales with actual data; Postgres pre-allocates a large fixed fo
 - [ ] Vectorized execution: operate on column batches, not row-at-a-time
 - [ ] Statement-plan cache keyed by query text (compiled projections, not just ASTs)
 
-**Phase 3 — Code quality (planned):** target >80% test coverage
+**Phase 3 — Durability + code quality (in progress 🚧):** durability first, then >80% test coverage
+- [x] WAL + crash recovery: statement-logged WAL (CRC32-framed, torn-tail safe), SQL snapshots, fsync before commit ack, auto-checkpoint — `kill -9` mid-flight recovers all committed data
+- [x] On-disk persistence via `--data DIR` (snapshot + WAL replay)
+- [ ] Group commit (batch fsyncs at commit boundaries — Postgres commits 3x faster with it)
 - [ ] Differential fuzzing vs real Postgres (SQLancer / sqllogictest corpus)
 - [ ] Remove dead code, dedupe parser/executor paths
 - [ ] Benchmark suite in CI (regression gate on every commit)
 
 **Phase 4 — Release 1.0.0 (planned):**
 - [ ] Docker image (multi-stage build, scratch/distroless final layer)
-- [ ] WAL + crash recovery (durability before the 1.0 tag)
-- [ ] On-disk storage (currently in-memory)
 
 **Phase 5 — SQL→Rust native compilation (the 8x goal):**
 - [ ] AOT compiler: turn an app's SQL queries into typed Rust functions at build time — no parser, no planner, no dynamic dispatch on the hot path
