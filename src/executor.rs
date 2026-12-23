@@ -288,8 +288,8 @@ impl Executor {
             Statement::Delete { table, where_clause } => {
                 self.delete(table, where_clause.as_ref(), db)
             }
-            Statement::Update { table, assignments, from, where_clause, .. } => {
-                self.update(table, assignments, from.as_ref(), where_clause.as_ref(), db)
+            Statement::Update { table, alias, assignments, from, where_clause, .. } => {
+                self.update(table, alias.as_deref(), assignments, from.as_ref(), where_clause.as_ref(), db)
             }
             Statement::Show { param } => {
                 let v = match param.as_str() {
@@ -1662,22 +1662,70 @@ impl Executor {
                 if r.columns.len() != 1 {
                     return Err("subquery must return exactly one column".into());
                 }
+                // Same type fidelity rule as the scalar case: coerce each
+                // cell back to the subquery's declared type, not text.
+                let ty = type_from_name(&r.columns[0].1);
                 let vals: Vec<Expr> = r
                     .rows
                     .iter()
                     .map(|row| {
-                        Expr::Literal(match &row[0] {
-                            Some(s) => Value::Text(s.clone()),
+                        Ok(Expr::Literal(match &row[0] {
+                            Some(s) => coerce(Value::Text(s.clone()), &ty)?,
                             None => Value::Null,
-                        })
+                        }))
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>, String>>()?;
                 Ok(Expr::In { expr: expr.clone(), subquery: None, values: Some(vals), negated: *negated })
+            }
+            // EXISTS / NOT EXISTS: run the subquery now and fold the answer
+            // into a literal (a boolean).
+            Expr::Exists { subquery, negated } => {
+                let r = self.select(subquery, db)?;
+                let any = !r.rows.is_empty();
+                Ok(Expr::Literal(Value::Bool(if *negated { !any } else { any })))
+            }
+            // Scalar subquery: must yield at most one row and one column.
+            Expr::ScalarSubquery(subquery) => {
+                let r = self.select(subquery, db)?;
+                if r.columns.len() != 1 {
+                    return Err("subquery must return only one column".into());
+                }
+                // Results come back rendered as text; coerce back to the
+                // subquery's own column type so numeric comparisons are numeric
+                // rather than text-vs-number.
+                let ty = type_from_name(&r.columns[0].1);
+                let conv = |cell: &Option<String>| -> Result<Value, String> {
+                    match cell {
+                        Some(s) => coerce(Value::Text(s.clone()), &ty),
+                        None => Ok(Value::Null),
+                    }
+                };
+                match r.rows.len() {
+                    0 => Ok(Expr::Literal(Value::Null)),
+                    1 => Ok(Expr::Literal(conv(&r.rows[0][0])?)),
+                    _ => Err("more than one row returned by a subquery used as an expression"
+                        .into()),
+                }
             }
             Expr::Binary { left, op, right } => Ok(Expr::Binary {
                 left: Box::new(self.resolve_subqueries(left, db)?),
                 op: *op,
                 right: Box::new(self.resolve_subqueries(right, db)?),
+            }),
+            Expr::Cast { expr, ty } => Ok(Expr::Cast {
+                expr: Box::new(self.resolve_subqueries(expr, db)?),
+                ty: ty.clone(),
+            }),
+            Expr::Function { name, arg } => Ok(Expr::Function {
+                name: name.clone(),
+                arg: Box::new(self.resolve_subqueries(arg, db)?),
+            }),
+            Expr::FunctionN { name, args } => Ok(Expr::FunctionN {
+                name: name.clone(),
+                args: args
+                    .iter()
+                    .map(|a| self.resolve_subqueries(a, db))
+                    .collect::<Result<Vec<_>, _>>()?,
             }),
             Expr::Case { branches, else_branch } => {
                 let b = branches
@@ -1696,6 +1744,83 @@ impl Executor {
             }),
             other => Ok(other.clone()),
         }
+    }
+
+    /// Correlated subqueries: evaluated per outer row with the storage lock
+    /// released (each subquery locks it itself). Outer rows are materialized
+    /// into a private temp table whose extra columns carry the per-row
+    /// subquery results, then the normal pipeline runs over that table.
+    fn select_correlated(
+        &mut self,
+        sel: &Select,
+        tname: &str,
+        prefixes: &[String],
+        db: &Db,
+    ) -> Result<QueryResult, String> {
+        let mut nodes: Vec<Expr> = Vec::new();
+        let rewritten = rewrite_corr_select(sel, prefixes, &mut nodes);
+        if nodes.is_empty() {
+            return Err("select_correlated: no correlated subquery".into());
+        }
+        let (cols, rows) = {
+            let st = crate::storage::lock(db);
+            let t = st
+                .get_table(tname)
+                .ok_or_else(|| format!("relation \"{tname}\" does not exist"))?;
+            (
+                t.columns.clone(),
+                t.rows
+                    .iter()
+                    .filter(|r| self.session.visible(r))
+                    .map(|r| r.values.clone())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut temp_rows = Vec::with_capacity(rows.len());
+        let mut extra_types: Option<Vec<String>> = None;
+        for values in &rows {
+            let mut out = values.clone();
+            let mut types = Vec::with_capacity(nodes.len());
+            for node in &nodes {
+                let inst = subst_outer_literals(node, prefixes, &cols, values);
+                let resolved = self.resolve_subqueries(&inst, db)?;
+                let v = eval(&resolved, None, None)?;
+                types.push(infer_type(&v));
+                out.push(v);
+            }
+            if extra_types.is_none() {
+                extra_types = Some(types);
+            }
+            temp_rows.push(Row { xmin: 0, xmax: 0, values: out });
+        }
+        let extra_types = extra_types.unwrap_or_else(|| {
+            nodes
+                .iter()
+                .map(|n| match n {
+                    Expr::Exists { .. } | Expr::In { .. } => "bool".to_string(),
+                    _ => "text".to_string(),
+                })
+                .collect()
+        });
+        let mut temp_cols = cols.clone();
+        for (j, ty) in extra_types.into_iter().enumerate() {
+            temp_cols.push((format!("__c{j}"), type_from_name(&ty), None));
+        }
+        let name = "\u{0}corr".to_string();
+        let table = Table {
+            name: name.clone(),
+            columns: temp_cols,
+            rows: temp_rows,
+            next_oid: 1,
+            indexes: std::collections::BTreeMap::new(),
+            dirty_rows: 0,
+        };
+        let mut outer = rewritten;
+        outer.from = Some(FromItem::Table(name.clone(), None));
+        self.session.ctes.push((name.clone(), table));
+        let res = self.select(&outer, db);
+        self.session.ctes.pop();
+        res
     }
 
     /// Window-function pass: computes row_number/rank/dense_rank/count OVER
@@ -1805,6 +1930,18 @@ impl Executor {
     }
 
     fn select(&mut self, sel: &Select, db: &Db) -> Result<QueryResult, String> {
+        // Correlated subqueries reference THIS query's rows, so they cannot be
+        // folded once before the scan. The sub-executor also takes the storage
+        // lock (not reentrant), so they are evaluated per row with the lock
+        // released. Detect first and route to the dedicated path.
+        if let Some(FromItem::Table(tname, alias)) = &sel.from {
+            let prefixes =
+                [tname.clone(), alias.clone().unwrap_or_else(|| tname.clone())];
+            let known = { crate::storage::lock(db).get_table(tname).is_some() };
+            if known && select_needs_correlation(sel, &prefixes) {
+                return self.select_correlated(sel, tname, &prefixes, db);
+            }
+        }
         // 0. View expansion: a view is a stored SELECT, inlined as a derived
         // table over the base tables (Postgres expands views in its rewriter
         // the same way, so a view always reflects current data).
@@ -1872,16 +2009,45 @@ impl Executor {
             ));
         }
 
-        // Resolve IN-subqueries in WHERE BEFORE taking the storage lock —
-        // the sub-executors lock themselves and the lock is not reentrant.
+        // Resolve subquery expressions BEFORE taking the storage lock — the
+        // sub-executors lock themselves and the lock is not reentrant. This
+        // covers WHERE/HAVING plus SELECT items (scalar subqueries, EXISTS)
+        // and GROUP BY keys.
         let where_resolved = match &sel.where_clause {
             Some(w) => Some(self.resolve_subqueries(w, db)?),
             None => None,
         };
+        let items_resolved: Vec<SelectItem> = sel
+            .items
+            .iter()
+            .map(|it| match it {
+                SelectItem::Expr { expr, alias } => Ok(SelectItem::Expr {
+                    expr: self.resolve_subqueries(expr, db)?,
+                    alias: alias.clone(),
+                }),
+                SelectItem::Wildcard => Ok(SelectItem::Wildcard),
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let group_by_resolved: Vec<Expr> = sel
+            .group_by
+            .iter()
+            .map(|e| self.resolve_subqueries(e, db))
+            .collect::<Result<Vec<_>, String>>()?;
         let having_resolved = match &sel.having {
             Some(h) => Some(self.resolve_subqueries(h, db)?),
             None => None,
         };
+        // Everything below reads the resolved copy: subquery nodes cannot be
+        // evaluated (they need the storage lock), so they must be gone by now.
+        let resolved_sel = Select {
+            items: items_resolved,
+            group_by: group_by_resolved,
+            where_clause: where_resolved.clone(),
+            having: having_resolved.clone(),
+            ..sel.clone()
+        };
+        let sel = &resolved_sel;
+
 
         // Join trees lock themselves (the lock is not reentrant) — execute
         // the whole join BEFORE taking the storage lock. Derived tables
@@ -2885,6 +3051,7 @@ impl Executor {
     fn update(
         &mut self,
         table: &str,
+        alias: Option<&str>,
         assignments: &[(String, Expr)],
         from: Option<&Vec<(String, Option<String>)>>,
         where_clause: Option<&Expr>,
@@ -2954,10 +3121,18 @@ impl Executor {
         let mut combined_cols = cols.clone();
         let mut from_rows_flat: Vec<Vec<Vec<Value>>> = Vec::new();
         if let Some(fd) = &from_data {
-            // Qualify each FROM table's columns with its own name: without
-            // this, `uf2.id` resolves to the first `id` in the tuple (the
-            // target row), so UPDATE ... FROM computes values from the wrong
-            // table's row.
+            // Qualify every side of the combined tuple — the target row first,
+            // then each FROM table. Without this `uf1.val` in SET/WHERE cannot
+            // resolve (qualified refs do not fall back to short-name matches),
+            // and `uf2.id` would resolve to the target's `id`.
+            let target_prefix = alias.unwrap_or(table).to_string();
+            combined_cols = cols
+                .iter()
+                .map(|(n, ty, d)| {
+                    let short = n.rsplit('.').next().unwrap_or(n).to_string();
+                    (format!("{target_prefix}.{short}"), ty.clone(), d.clone())
+                })
+                .collect();
             let from_names: Vec<String> = match from {
                 Some(items) => items.iter().map(|(t, _)| t.clone()).collect(),
                 None => Vec::new(),
@@ -3211,8 +3386,304 @@ impl Value {
     }
 }
 
-/// Index keys: NULLs are excluded from B-tree indexes (Postgres default:
-/// NULLs are not equal to anything, kept out of unique enforcement).
+// ---- Correlated subqueries -------------------------------------------------
+// A subquery correlates when it references a column qualified with one of the
+// OUTER query's table names/aliases. Those cannot be folded before the scan
+// (the value differs per row), so they are rewritten into references to extra
+// result columns computed per row.
+//
+// Index keys: NULLs are excluded from B-tree indexes (Postgres default:
+// NULLs are not equal to anything, kept out of unique enforcement).
+
+/// Does any subquery in this statement reference one of `prefixes`?
+fn select_needs_correlation(sel: &Select, prefixes: &[String]) -> bool {
+    let hit = |e: &Expr| expr_needs_correlation(e, prefixes);
+    sel.items.iter().any(|it| match it {
+        SelectItem::Expr { expr, .. } => hit(expr),
+        SelectItem::Wildcard => false,
+    }) || sel.where_clause.as_ref().is_some_and(hit)
+        || sel.having.as_ref().is_some_and(hit)
+        || sel.group_by.iter().any(hit)
+}
+
+/// Expression contains a subquery node that references an outer table.
+fn expr_needs_correlation(e: &Expr, prefixes: &[String]) -> bool {
+    match e {
+        Expr::Exists { subquery, .. } | Expr::ScalarSubquery(subquery) => {
+            select_uses_prefixes(subquery, prefixes)
+        }
+        Expr::In { expr, subquery, values, .. } => {
+            subquery
+                .as_ref()
+                .is_some_and(|s| select_uses_prefixes(s, prefixes))
+                || expr_needs_correlation(expr, prefixes)
+                || values.as_ref().is_some_and(|v| v.iter().any(|x| expr_needs_correlation(x, prefixes)))
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_needs_correlation(left, prefixes) || expr_needs_correlation(right, prefixes)
+        }
+        Expr::Function { arg, .. } => expr_needs_correlation(arg, prefixes),
+        Expr::FunctionN { args, .. } => args.iter().any(|a| expr_needs_correlation(a, prefixes)),
+        Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => expr_needs_correlation(expr, prefixes),
+        Expr::Case { branches, else_branch } => {
+            branches
+                .iter()
+                .any(|(c, v)| expr_needs_correlation(c, prefixes) || expr_needs_correlation(v, prefixes))
+                || else_branch.as_ref().is_some_and(|e| expr_needs_correlation(e, prefixes))
+        }
+        Expr::WindowFn { args, partition_by, .. } => {
+            args.iter().any(|a| expr_needs_correlation(a, prefixes))
+                || partition_by.iter().any(|a| expr_needs_correlation(a, prefixes))
+        }
+        _ => false,
+    }
+}
+
+/// Walks a subquery body (including nested subqueries) looking for a column
+/// qualified with one of the outer prefixes.
+fn select_uses_prefixes(sel: &Select, prefixes: &[String]) -> bool {
+    let quals = |e: &Expr| {
+        let mut found = false;
+        for_each_column(e, &mut |c| {
+            if let Some((q, _)) = c.split_once('.') {
+                if prefixes.iter().any(|p| p == q) {
+                    found = true;
+                }
+            }
+        });
+        found
+    };
+    sel.items.iter().any(|it| match it {
+        SelectItem::Expr { expr, .. } => quals(expr),
+        SelectItem::Wildcard => false,
+    }) || sel.where_clause.as_ref().is_some_and(quals)
+        || sel.having.as_ref().is_some_and(quals)
+        || sel.group_by.iter().any(quals)
+}
+
+/// Visit every column reference in an expression (subqueries excluded: their
+/// own columns are not the outer query's).
+fn for_each_column(e: &Expr, f: &mut impl FnMut(&str)) {
+    match e {
+        Expr::Column(c) => f(c),
+        Expr::Binary { left, right, .. } => {
+            for_each_column(left, f);
+            for_each_column(right, f);
+        }
+        Expr::Function { arg, .. } => for_each_column(arg, f),
+        Expr::FunctionN { args, .. } => args.iter().for_each(|a| for_each_column(a, f)),
+        Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => for_each_column(expr, f),
+        Expr::Case { branches, else_branch } => {
+            for (c, v) in branches {
+                for_each_column(c, f);
+                for_each_column(v, f);
+            }
+            if let Some(e) = else_branch {
+                for_each_column(e, f);
+            }
+        }
+        Expr::In { expr, values, .. } => {
+            for_each_column(expr, f);
+            if let Some(v) = values {
+                v.iter().for_each(|x| for_each_column(x, f));
+            }
+        }
+        Expr::WindowFn { args, partition_by, .. } => {
+            args.iter().for_each(|a| for_each_column(a, f));
+            partition_by.iter().for_each(|a| for_each_column(a, f));
+        }
+        _ => {}
+    }
+}
+
+/// Replace each correlated subquery node with a reference to an extra column,
+/// collecting the nodes in encounter order (`__c0`, `__c1`, ...).
+fn rewrite_corr_select(sel: &Select, prefixes: &[String], nodes: &mut Vec<Expr>) -> Select {
+    let mut rw = |e: &Expr| rewrite_corr_expr(e, prefixes, nodes);
+    Select {
+        items: sel
+            .items
+            .iter()
+            .map(|it| match it {
+                SelectItem::Expr { expr, alias } => {
+                    SelectItem::Expr { expr: rw(expr), alias: alias.clone() }
+                }
+                SelectItem::Wildcard => SelectItem::Wildcard,
+            })
+            .collect(),
+        from: sel.from.clone(),
+        ctes: sel.ctes.clone(),
+        where_clause: sel.where_clause.as_ref().map(|e| rw(e)),
+        group_by: sel.group_by.iter().map(|e| rw(e)).collect(),
+        having: sel.having.as_ref().map(|e| rw(e)),
+        order_by: sel.order_by.clone(),
+        limit: sel.limit,
+        offset: sel.offset,
+    }
+}
+
+fn rewrite_corr_expr(e: &Expr, prefixes: &[String], nodes: &mut Vec<Expr>) -> Expr {
+    let correlated = |sub: &Select| select_uses_prefixes(sub, prefixes);
+    match e {
+        Expr::Exists { subquery, .. } if correlated(subquery) => {
+            nodes.push(e.clone());
+            Expr::Column(format!("__c{}", nodes.len() - 1))
+        }
+        Expr::ScalarSubquery(subquery) if correlated(subquery) => {
+            nodes.push(e.clone());
+            Expr::Column(format!("__c{}", nodes.len() - 1))
+        }
+        Expr::In { subquery: Some(sub), .. } if correlated(sub) => {
+            nodes.push(e.clone());
+            Expr::Column(format!("__c{}", nodes.len() - 1))
+        }
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(rewrite_corr_expr(left, prefixes, nodes)),
+            op: *op,
+            right: Box::new(rewrite_corr_expr(right, prefixes, nodes)),
+        },
+        Expr::Function { name, arg } => Expr::Function {
+            name: name.clone(),
+            arg: Box::new(rewrite_corr_expr(arg, prefixes, nodes)),
+        },
+        Expr::FunctionN { name, args } => Expr::FunctionN {
+            name: name.clone(),
+            args: args.iter().map(|a| rewrite_corr_expr(a, prefixes, nodes)).collect(),
+        },
+        Expr::Cast { expr, ty } => Expr::Cast {
+            expr: Box::new(rewrite_corr_expr(expr, prefixes, nodes)),
+            ty: ty.clone(),
+        },
+        Expr::IsNull { expr, negated } => Expr::IsNull {
+            expr: Box::new(rewrite_corr_expr(expr, prefixes, nodes)),
+            negated: *negated,
+        },
+        Expr::Case { branches, else_branch } => Expr::Case {
+            branches: branches
+                .iter()
+                .map(|(c, v)| {
+                    (
+                        rewrite_corr_expr(c, prefixes, nodes),
+                        rewrite_corr_expr(v, prefixes, nodes),
+                    )
+                })
+                .collect(),
+            else_branch: else_branch
+                .as_ref()
+                .map(|e| Box::new(rewrite_corr_expr(e, prefixes, nodes))),
+        },
+        other => other.clone(),
+    }
+}
+
+/// Replace `prefix.col` references (qualified with the OUTER table) inside a
+/// correlated subquery node with that row's literal value.
+fn subst_outer_literals(
+    e: &Expr,
+    prefixes: &[String],
+    cols: &[(String, DataType, Option<Expr>)],
+    row: &[Value],
+) -> Expr {
+    let lookup = |name: &str| -> Option<Value> {
+        let (q, n) = name.split_once('.')?;
+        if !prefixes.iter().any(|p| p == q) {
+            return None;
+        }
+        let idx = cols.iter().position(|(c, _, _)| {
+            c == n || c.rsplit('.').next().unwrap_or(c) == n
+        })?;
+        Some(row.get(idx).cloned().unwrap_or(Value::Null))
+    };
+    match e {
+        Expr::Column(name) => match lookup(name) {
+            Some(v) => Expr::Literal(v),
+            None => e.clone(),
+        },
+        Expr::Exists { subquery, negated } => Expr::Exists {
+            subquery: Box::new(subst_outer_select(subquery, prefixes, cols, row)),
+            negated: *negated,
+        },
+        Expr::ScalarSubquery(sub) => {
+            Expr::ScalarSubquery(Box::new(subst_outer_select(sub, prefixes, cols, row)))
+        }
+        Expr::In { expr, subquery, values, negated } => Expr::In {
+            expr: Box::new(subst_outer_literals(expr, prefixes, cols, row)),
+            subquery: subquery
+                .as_ref()
+                .map(|s| Box::new(subst_outer_select(s, prefixes, cols, row))),
+            values: values
+                .as_ref()
+                .map(|v| v.iter().map(|x| subst_outer_literals(x, prefixes, cols, row)).collect()),
+            negated: *negated,
+        },
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(subst_outer_literals(left, prefixes, cols, row)),
+            op: *op,
+            right: Box::new(subst_outer_literals(right, prefixes, cols, row)),
+        },
+        Expr::Function { name, arg } => Expr::Function {
+            name: name.clone(),
+            arg: Box::new(subst_outer_literals(arg, prefixes, cols, row)),
+        },
+        Expr::FunctionN { name, args } => Expr::FunctionN {
+            name: name.clone(),
+            args: args.iter().map(|a| subst_outer_literals(a, prefixes, cols, row)).collect(),
+        },
+        Expr::Cast { expr, ty } => Expr::Cast {
+            expr: Box::new(subst_outer_literals(expr, prefixes, cols, row)),
+            ty: ty.clone(),
+        },
+        Expr::IsNull { expr, negated } => Expr::IsNull {
+            expr: Box::new(subst_outer_literals(expr, prefixes, cols, row)),
+            negated: *negated,
+        },
+        Expr::Case { branches, else_branch } => Expr::Case {
+            branches: branches
+                .iter()
+                .map(|(c, v)| {
+                    (
+                        subst_outer_literals(c, prefixes, cols, row),
+                        subst_outer_literals(v, prefixes, cols, row),
+                    )
+                })
+                .collect(),
+            else_branch: else_branch
+                .as_ref()
+                .map(|e| Box::new(subst_outer_literals(e, prefixes, cols, row))),
+        },
+        other => other.clone(),
+    }
+}
+
+fn subst_outer_select(
+    sel: &Select,
+    prefixes: &[String],
+    cols: &[(String, DataType, Option<Expr>)],
+    row: &[Value],
+) -> Select {
+    let mut s = |e: &Expr| subst_outer_literals(e, prefixes, cols, row);
+    Select {
+        items: sel
+            .items
+            .iter()
+            .map(|it| match it {
+                SelectItem::Expr { expr, alias } => {
+                    SelectItem::Expr { expr: s(expr), alias: alias.clone() }
+                }
+                SelectItem::Wildcard => SelectItem::Wildcard,
+            })
+            .collect(),
+        from: sel.from.clone(),
+        ctes: sel.ctes.clone(),
+        where_clause: sel.where_clause.as_ref().map(|e| s(e)),
+        group_by: sel.group_by.iter().map(|e| s(e)).collect(),
+        having: sel.having.as_ref().map(|e| s(e)),
+        order_by: sel.order_by.clone(),
+        limit: sel.limit,
+        offset: sel.offset,
+    }
+}
+
 /// Execute a FROM join tree: nested-loop inner/left join producing one merged
 /// table (columns = left ++ right, rows matched on the ON condition).
 fn exec_join(fi: &FromItem, db: &Db) -> Result<Table, String> {
@@ -3441,6 +3912,7 @@ fn type_from_name(name: &str) -> DataType {
         "int8" | "bigint" => DataType::BigInt,
         "float4" | "real" => DataType::Real,
         "float8" => DataType::Double,
+        "numeric" | "decimal" => DataType::Numeric,
         "bool" => DataType::Bool,
         "uuid" => DataType::Uuid,
         "jsonb" => DataType::Jsonb,
@@ -3781,10 +4253,21 @@ fn eval(
         Expr::Literal(v) => Ok(v.clone()),
         Expr::Param(n) => Err(format!("there is no parameter ${} in this query", n + 1)),
         Expr::Star => Err("misplaced *".into()),
+        // Subquery expressions are resolved by the planner before evaluation
+        // (they need the storage lock). Reaching eval means that resolution
+        // was skipped, which is a bug rather than a user error.
+        Expr::Exists { .. } | Expr::ScalarSubquery(_) => {
+            Err("subquery was not resolved before evaluation".into())
+        }
         Expr::Column(name) => {
             let cols = cols.ok_or_else(|| format!("column \"{name}\" does not exist"))?;
-            // Exact match first (qualified "table.col" registered by joins),
-            // then short-name fallback (unqualified column refs).
+            // Exact match first. Failing that, retry the bare column name (a
+            // table alias qualifies an existing column: `FROM sq s2` makes
+            // `s2.v` mean `v`). An unqualified reference may also match a
+            // short name, as joins register "alias.col". Outer-query
+            // references inside a correlated subquery are already replaced by
+            // literals before the subquery runs, so this cannot silently bind
+            // them to an inner column.
             let idx = match cols.iter().position(|(n, _, _)| n == name) {
                 Some(i) => i,
                 None => {

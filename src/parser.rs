@@ -1415,6 +1415,51 @@ impl Parser {
                 }
                 e
             }
+            // CAST(expr AS type) — the SQL-standard spelling of ::.
+            Token::Ident(kw) if kw == "cast" && self.peek() == Token::Symbol('(') => {
+                self.next(); // (
+                let inner = self.parse_expr(0)?;
+                self.expect_keyword("as")?;
+                let ty = self.parse_data_type()?;
+                self.expect_symbol(')')?;
+                Expr::Cast { expr: Box::new(inner), ty }
+            }
+            // NOT EXISTS (subquery)
+            Token::Ident(kw)
+                if kw == "not"
+                    && matches!(self.peek(), Token::Ident(k) if k == "exists") =>
+            {
+                self.next(); // exists
+                self.expect_symbol('(')?;
+                let sub = match self.parse_statement()? {
+                    Statement::Select(s) => s,
+                    _ => return Err("EXISTS requires a SELECT subquery".into()),
+                };
+                self.expect_symbol(')')?;
+                Expr::Exists { subquery: Box::new(sub), negated: true }
+            }
+            // EXISTS (subquery)
+            Token::Ident(kw) if kw == "exists" => {
+                self.expect_symbol('(')?;
+                let sub = match self.parse_statement()? {
+                    Statement::Select(s) => s,
+                    _ => return Err("EXISTS requires a SELECT subquery".into()),
+                };
+                self.expect_symbol(')')?;
+                Expr::Exists { subquery: Box::new(sub), negated: false }
+            }
+            // Scalar subquery: (SELECT ...) in an expression position.
+            Token::Symbol('(') if matches!(
+                self.peek(),
+                Token::Ident(k) if k == "select" || k == "with"
+            ) => {
+                let sub = match self.parse_statement()? {
+                    Statement::Select(s) => s,
+                    _ => return Err("only SELECT is allowed in a scalar subquery".into()),
+                };
+                self.expect_symbol(')')?;
+                Expr::ScalarSubquery(Box::new(sub))
+            }
             Token::Ident(kw) if kw == "true" => Expr::Literal(Value::Bool(true)),
             Token::Ident(kw) if kw == "false" => Expr::Literal(Value::Bool(false)),
             Token::Ident(kw) if kw == "null" => Expr::Literal(Value::Null),
@@ -1426,6 +1471,20 @@ impl Parser {
             Token::Cast => {
                 // e.g. DEFAULT '::jsonb' — invalid, but parse a type after
                 return Err("cast operator with no expression".into());
+            }
+            // CURRENT_DATE / CURRENT_TIMESTAMP / LOCALTIMESTAMP are keywords,
+            // not function calls, so they arrive here without parentheses.
+            Token::Ident(kw)
+                if kw == "current_date"
+                    || kw == "current_timestamp"
+                    || kw == "localtimestamp"
+                    || kw == "current_time" =>
+            {
+                // Optional precision: CURRENT_TIMESTAMP(3)
+                if self.eat_symbol('(') {
+                    self.skip_parens()?;
+                }
+                Expr::Function { name: "now".into(), arg: Box::new(Expr::Star) }
             }
             Token::Ident(kw) if kw == "case" => {
                 // CASE [WHEN cond THEN val]... [ELSE val] END

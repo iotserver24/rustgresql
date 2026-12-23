@@ -184,3 +184,23 @@ SELECT 3.0, 1.5 + 1.5, 100.00, 3.0 * 2;
 CREATE TABLE ag (g text, v int);
 INSERT INTO ag VALUES ('east', 10), ('east', 20), ('west', 5), ('west', 15);
 SELECT g, avg(v), sum(v), count(*) FROM ag GROUP BY g ORDER BY g;
+
+---
+
+-- Scalar subqueries, EXISTS, CAST
+CREATE TABLE sq (id int, v int);
+INSERT INTO sq VALUES (1, 10), (2, 20), (3, 30);
+SELECT (SELECT 1);
+SELECT (SELECT max(v) FROM sq);
+SELECT id, (SELECT count(*) FROM sq) FROM sq ORDER BY id;
+SELECT EXISTS (SELECT 1 FROM sq WHERE id > 100);
+SELECT EXISTS (SELECT 1 FROM sq WHERE id = 2);
+SELECT id FROM sq WHERE v > (SELECT avg(v) FROM sq) ORDER BY id;
+SELECT CAST('5' AS int), CAST(5 AS text);
+SELECT id FROM sq WHERE NOT EXISTS (SELECT 1 FROM sq s2 WHERE s2.v > 25 AND s2.id = sq.id) ORDER BY id;
+
+---
+
+-- Scalar subquery returning no row is NULL; CURRENT_DATE is a keyword
+SELECT (SELECT id FROM sq WHERE id = 999);
+SELECT CURRENT_DATE IS NOT NULL;

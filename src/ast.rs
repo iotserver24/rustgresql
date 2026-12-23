@@ -468,6 +468,10 @@ pub enum BinOp {
 pub enum Expr {
     Column(String),
     Literal(Value),
+    /// EXISTS (subquery)
+    Exists { subquery: Box<Select>, negated: bool },
+    /// (SELECT ...) used as a value; must return at most one row.
+    ScalarSubquery(Box<Select>),
     Binary {
         left: Box<Expr>,
         op: BinOp,
