@@ -1,0 +1,289 @@
+########## 1. EVERY FAILING GROUP WITH FIRST ERROR (sorted by error count) ##########
+BLOCKED create_function_c (needs C-language support library)
+BLOCKED event_trigger (needs C-language support library)
+BLOCKED fast_default (needs C-language support library)
+BLOCKED misc_functions (needs C-language support library)
+BLOCKED triggers (needs C-language support library)
+CRASH psql (engine died on this group)
+TIMEOUT psql_pipeline
+1 jsonpath :: psql:/home/user/pg-tests/src/test/regress/sql/jsonpath.sql:267: ERROR:  42601: unexpected token at statement start: Symbol('(')
+1 oidjoins :: psql:/home/user/pg-tests/src/test/regress/sql/oidjoins.sql:49: ERROR:  42601: unexpected character: :
+1 select_having :: psql:/home/user/pg-tests/src/test/regress/sql/select_having.sql:40: ERROR:  XX000: column "a" does not exist
+2 euc_kr :: psql:/home/user/pg-tests/src/test/regress/sql/euc_kr.sql:4: ERROR:  XX000: function getdatabaseencoding does not exist
+2 infinite_recurse :: psql:/home/user/pg-tests/src/test/regress/sql/infinite_recurse.sql:5: ERROR:  42601: unsupported function body: Str("select infinite_recurse
+2 jsonpath_encoding :: psql:/home/user/pg-tests/src/test/regress/sql/jsonpath_encoding.sql:8: ERROR:  XX000: function getdatabaseencoding does not exist
+2 misc_sanity :: psql:/home/user/pg-tests/src/test/regress/sql/misc_sanity.sql:60: ERROR:  XX000: column "attstorage" does not exist
+2 numa :: psql:/home/user/pg-tests/src/test/regress/sql/numa.sql:1: ERROR:  XX000: function pg_numa_available does not exist
+3 lseg :: psql:/home/user/pg-tests/src/test/regress/sql/lseg.sql:13: ERROR:  XX000: function point does not exist
+3 mvcc :: psql:/home/user/pg-tests/src/test/regress/sql/mvcc.sql:22: ERROR:  XX000: function pg_relation_size does not exist
+4 circle :: psql:/home/user/pg-tests/src/test/regress/sql/circle.sql:42: ERROR:  XX000: function center does not exist
+4 event_trigger_login :: psql:/home/user/pg-tests/src/test/regress/sql/event_trigger_login.sql:10: ERROR:  42601: expected table, got Ident("event")
+4 predicate :: psql:/home/user/pg-tests/src/test/regress/sql/predicate.sql:123: ERROR:  42601: expected identifier, got Symbol(')')
+5 create_schema :: psql:/home/user/pg-tests/src/test/regress/sql/create_schema.sql:24: ERROR:  42601: unexpected token at statement start: Ident("regress_creat
+5 select_distinct_on :: psql:/home/user/pg-tests/src/test/regress/sql/select_distinct_on.sql:7: ERROR:  42601: unexpected token at statement start: Ident("using")
+6 path :: psql:/home/user/pg-tests/src/test/regress/sql/path.sql:42: ERROR:  XX000: function pclose does not exist
+7 vacuum_parallel :: psql:/home/user/pg-tests/src/test/regress/sql/vacuum_parallel.sql:6: ERROR:  42601: expected identifier, got Symbol('(')
+8 amutils :: psql:/home/user/pg-tests/src/test/regress/sql/amutils.sql:20: ERROR:  42601: unexpected token at statement start: Symbol('(')
+8 bitmapops :: psql:/home/user/pg-tests/src/test/regress/sql/bitmapops.sql:15: ERROR:  42601: expected identifier, got Symbol('(')
+8 drop_operator :: psql:/home/user/pg-tests/src/test/regress/sql/drop_operator.sql:21: ERROR:  XX000: relation "pg_catalog.pg_operator" does not exist
+8 macaddr :: psql:/home/user/pg-tests/src/test/regress/sql/macaddr.sql:28: ERROR:  XX000: expected a number, got Text("08-00-2b-01-02-03")
+9 copyencoding :: psql:/home/user/pg-tests/src/test/regress/sql/copyencoding.sql:7: ERROR:  XX000: function getdatabaseencoding does not exist
+9 create_cast :: psql:/home/user/pg-tests/src/test/regress/sql/create_cast.sql:11: ERROR:  42601: unsupported function body: Str("textin")
+9 macaddr8 :: psql:/home/user/pg-tests/src/test/regress/sql/macaddr8.sql:32: ERROR:  XX000: function macaddr8_set7bit does not exist
+9 maintain_every :: psql:/home/user/pg-tests/src/test/regress/sql/maintain_every.sql:5: ERROR:  42601: unexpected token at statement start: Ident("regress_maint
+9 select_implicit :: psql:/home/user/pg-tests/src/test/regress/sql/select_implicit.sql:75: ERROR:  XX000: not a comparison
+10 security_label :: psql:/home/user/pg-tests/src/test/regress/sql/security_label.sql:22: ERROR:  XX000: ALTER TABLE OWNER is not supported
+11 async :: psql:/home/user/pg-tests/src/test/regress/sql/async.sql:6: ERROR:  XX000: function pg_notify does not exist
+11 partition_aggregate :: psql:/home/user/pg-tests/src/test/regress/sql/partition_aggregate.sql:25: ERROR:  42601: unexpected token at statement start: Symbol('(')
+12 line :: psql:/home/user/pg-tests/src/test/regress/sql/line.sql:22: ERROR:  42601: expected ')', got Str("(3,1)")
+12 namespace :: psql:/home/user/pg-tests/src/test/regress/sql/namespace.sql:7: ERROR:  42601: unexpected token at statement start: Symbol('(')
+12 varchar :: psql:/home/user/pg-tests/src/test/regress/sql/varchar.sql:10: ERROR:  XX000: table "varchar_tbl" already exists
+13 char :: psql:/home/user/pg-tests/src/test/regress/sql/char.sql:8: ERROR:  42601: unexpected token at statement start: Str("c")
+13 portals_inflight :: psql:/home/user/pg-tests/src/test/regress/sql/portals_inflight.sql:13: ERROR:  XX000: function generate_series does not exist
+14 case :: psql:/home/user/pg-tests/src/test/regress/sql/case.sql:121: ERROR:  42601: unexpected token at statement start: Symbol('=')
+16 database :: psql:/home/user/pg-tests/src/test/regress/sql/database.sql:3: ERROR:  42601: expected table, got Ident("database")
+16 select_distinct :: psql:/home/user/pg-tests/src/test/regress/sql/select_distinct.sql:26: ERROR:  42601: unexpected token at statement start: Ident("using")
+16 write_parallel :: psql:/home/user/pg-tests/src/test/regress/sql/write_parallel.sql:18: ERROR:  42601: expected '(', got Ident("as")
+17 create_aggregate :: psql:/home/user/pg-tests/src/test/regress/sql/create_aggregate.sql:47: ERROR:  42601: unsupported function body: Str("select $1 + $2 + $3")
+17 indirect_toast :: psql:/home/user/pg-tests/src/test/regress/sql/indirect_toast.sql:14: ERROR:  42601: unsupported function body: Str(":libdir/regress:dlsuffix
+17 password :: psql:/home/user/pg-tests/src/test/regress/sql/password.sql:14: ERROR:  42601: expected table, got Ident("role")
+17 tuplesort :: psql:/home/user/pg-tests/src/test/regress/sql/tuplesort.sql:22: ERROR:  42601: expected ')', got Concat
+18 combocid :: psql:/home/user/pg-tests/src/test/regress/sql/combocid.sql:23: ERROR:  XX000: column "ctid" does not exist
+18 compression_pglz :: psql:/home/user/pg-tests/src/test/regress/sql/compression_pglz.sql:13: ERROR:  42601: unsupported function body: Str(":libdir/regress:dlsuff
+18 functional_deps :: psql:/home/user/pg-tests/src/test/regress/sql/functional_deps.sql:91: ERROR:  42601: expected on, got Ident("using")
+18 pg_lsn :: psql:/home/user/pg-tests/src/test/regress/sql/pg_lsn.sql:19: ERROR:  XX000: function pg_input_is_valid does not exist
+18 psql_crosstab :: psql:/home/user/pg-tests/src/test/regress/sql/psql_crosstab.sql:13: ERROR:  42601: expected identifier, got Symbol(',')
+19 time :: psql:/home/user/pg-tests/src/test/regress/sql/time.sql:44: ERROR:  XX000: function pg_input_is_valid does not exist
+20 hash_part :: psql:/home/user/pg-tests/src/test/regress/sql/hash_part.sql:15: ERROR:  XX000: function satisfies_hash_partition does not exist
+20 name :: psql:/home/user/pg-tests/src/test/regress/sql/name.sql:7: ERROR:  42601: unexpected token at statement start: Str("name string")
+21 copyselect :: psql:/home/user/pg-tests/src/test/regress/sql/copyselect.sql:11: ERROR:  XX000: table "test2" already exists
+22 numerology :: psql:/home/user/pg-tests/src/test/regress/sql/numerology.sql:52: ERROR:  42601: bad number: invalid numeric: 0.0e
+22 test_setup :: psql:/home/user/pg-tests/src/test/regress/sql/test_setup.sql:84: ERROR:  42601: unexpected token in expression: Symbol('+')
+23 sysviews :: psql:/home/user/pg-tests/src/test/regress/sql/sysviews.sql:11: ERROR:  XX000: relation "pg_available_extension_versions" does not exist
+23 tid :: psql:/home/user/pg-tests/src/test/regress/sql/tid.sql:7: ERROR:  XX000: invalid input syntax for type integer: "(0,0)"
+24 point :: psql:/home/user/pg-tests/src/test/regress/sql/point.sql:25: ERROR:  42601: expected identifier, got Symbol('*')
+24 prepare :: psql:/home/user/pg-tests/src/test/regress/sql/prepare.sql:5: ERROR:  XX000: relation "pg_prepared_statements" does not exist
+24 txid :: psql:/home/user/pg-tests/src/test/regress/sql/txid.sql:31: ERROR:  XX000: function txid_snapshot_xmin does not exist
+25 dbsize :: psql:/home/user/pg-tests/src/test/regress/sql/dbsize.sql:4: ERROR:  XX000: integer out of range for int4: 1000000000000
+25 dependency :: psql:/home/user/pg-tests/src/test/regress/sql/dependency.sql:39: ERROR:  XX000: ALTER TABLE OWNER is not supported
+25 select_views :: psql:/home/user/pg-tests/src/test/regress/sql/select_views.sql:6: ERROR:  XX000: relation "street" does not exist
+26 oid :: psql:/home/user/pg-tests/src/test/regress/sql/oid.sql:18: ERROR:  XX000: invalid input syntax for type integer: ""
+26 spgist :: psql:/home/user/pg-tests/src/test/regress/sql/spgist.sql:8: ERROR:  42601: expected identifier, got Symbol('(')
+28 hash_index :: psql:/home/user/pg-tests/src/test/regress/sql/hash_index.sql:29: ERROR:  XX000: could not open file ":abs_srcdir/data/hash.data": No such fi
+28 tidscan :: psql:/home/user/pg-tests/src/test/regress/sql/tidscan.sql:9: ERROR:  XX000: column "ctid" does not exist
+29 advisory_lock :: psql:/home/user/pg-tests/src/test/regress/sql/advisory_lock.sql:11: ERROR:  XX000: function pg_advisory_xact_lock does not exist
+29 unicode :: psql:/home/user/pg-tests/src/test/regress/sql/unicode.sql:1: ERROR:  XX000: function getdatabaseencoding does not exist
+30 incremental_sort :: psql:/home/user/pg-tests/src/test/regress/sql/incremental_sort.sql:14: ERROR:  XX000: table "t" already exists
+30 index_including_gist :: psql:/home/user/pg-tests/src/test/regress/sql/index_including_gist.sql:8: ERROR:  42601: unexpected token at statement start: Symbol('(')
+31 brin_bloom :: psql:/home/user/pg-tests/src/test/regress/sql/brin_bloom.sql:24: ERROR:  42601: expected ')', got Ident("without")
+31 equivclass :: psql:/home/user/pg-tests/src/test/regress/sql/equivclass.sql:16: ERROR:  42601: unsupported function body: Str("int8in")
+31 typed_table :: psql:/home/user/pg-tests/src/test/regress/sql/typed_table.sql:1: ERROR:  42601: expected '(', got Ident("of")
+33 memoize :: psql:/home/user/pg-tests/src/test/regress/sql/memoize.sql:32: ERROR:  42601: unexpected character: :
+34 json_encoding :: psql:/home/user/pg-tests/src/test/regress/sql/json_encoding.sql:8: ERROR:  XX000: function getdatabaseencoding does not exist
+34 polygon :: psql:/home/user/pg-tests/src/test/regress/sql/polygon.sql:46: ERROR:  42601: unexpected token at statement start: Symbol('(')
+34 tidrangescan :: psql:/home/user/pg-tests/src/test/regress/sql/tidrangescan.sql:9: ERROR:  XX000: column "ctid" does not exist
+35 create_operator :: psql:/home/user/pg-tests/src/test/regress/sql/create_operator.sql:10: ERROR:  42601: unexpected character: #
+36 encoding :: psql:/home/user/pg-tests/src/test/regress/sql/encoding.sql:2: ERROR:  XX000: function getdatabaseencoding does not exist
+36 explain :: psql:/home/user/pg-tests/src/test/regress/sql/explain.sql:34: ERROR:  42601: unexpected character: :
+36 select :: psql:/home/user/pg-tests/src/test/regress/sql/select.sql:17: ERROR:  42601: unexpected token at statement start: Ident("using")
+36 xmlmap :: psql:/home/user/pg-tests/src/test/regress/sql/xmlmap.sql:3: ERROR:  42601: expected '(', got Symbol('.')
+37 uuid :: psql:/home/user/pg-tests/src/test/regress/sql/uuid.sql:21: ERROR:  XX000: invalid input syntax for type uuid: "11111111-1111-1111-1111-11111
+39 gin :: psql:/home/user/pg-tests/src/test/regress/sql/gin.sql:8: ERROR:  42601: expected identifier, got Symbol('(')
+39 portals_p2 :: psql:/home/user/pg-tests/src/test/regress/sql/portals_p2.sql:8: ERROR:  XX000: relation "onek" does not exist
+40 hash_func :: psql:/home/user/pg-tests/src/test/regress/sql/hash_func.sql:14: ERROR:  42601: unexpected token at statement start: Cast
+41 brin :: psql:/home/user/pg-tests/src/test/regress/sql/brin.sql:29: ERROR:  42601: expected ')', got Ident("without")
+42 copydml :: psql:/home/user/pg-tests/src/test/regress/sql/copydml.sql:14: ERROR:  42601: expected identifier, got Symbol('(')
+42 create_role :: psql:/home/user/pg-tests/src/test/regress/sql/create_role.sql:9: ERROR:  42601: unexpected token at statement start: Ident("regress_role_lim
+42 xid :: psql:/home/user/pg-tests/src/test/regress/sql/xid.sql:11: ERROR:  XX000: invalid input syntax for type integer: "0xffffffff"
+43 conversion :: psql:/home/user/pg-tests/src/test/regress/sql/conversion.sql:13: ERROR:  42601: unsupported function body: Str(":libdir/regress:dlsuffix")
+44 copy :: psql:/home/user/pg-tests/src/test/regress/sql/copy.sql:17: ERROR:  42601: expected ')', got Str("abc\\r\\ndef")
+44 regex :: psql:/home/user/pg-tests/src/test/regress/sql/regex.sql:24: ERROR:  XX000: substr start must be an integer, got Some(Text(" TO (([a-z0-9._]+
+45 attribute_version :: psql:/home/user/pg-tests/src/test/regress/sql/attribute_version.sql:20: ERROR:  42601: unsupported function body: Str(":libdir/regress:dlsuf
+46 misc :: psql:/home/user/pg-tests/src/test/regress/sql/misc.sql:16: ERROR:  42601: unsupported function body: Str(":libdir/regress:dlsuffix")
+46 timetz :: psql:/home/user/pg-tests/src/test/regress/sql/timetz.sql:5: ERROR:  42601: expected ')', got Ident("with")
+47 random :: psql:/home/user/pg-tests/src/test/regress/sql/random.sql:16: ERROR:  42601: expected ')', got Symbol('(')
+48 gist :: psql:/home/user/pg-tests/src/test/regress/sql/gist.sql:11: ERROR:  42601: expected identifier, got Symbol('(')
+48 money :: psql:/home/user/pg-tests/src/test/regress/sql/money.sql:11: ERROR:  XX000: expected a number, got Text("123")
+48 roleattributes :: psql:/home/user/pg-tests/src/test/regress/sql/roleattributes.sql:4: ERROR:  XX000: relation "pg_authid" does not exist
+50 object_address :: psql:/home/user/pg-tests/src/test/regress/sql/object_address.sql:25: ERROR:  42601: expected '(', got Symbol('.')
+51 alter_operator :: psql:/home/user/pg-tests/src/test/regress/sql/alter_operator.sql:5: ERROR:  42601: unsupported function body: Str("contsel")
+53 expressions :: psql:/home/user/pg-tests/src/test/regress/sql/expressions.sql:11: ERROR:  XX000: function date does not exist
+53 tablesample :: psql:/home/user/pg-tests/src/test/regress/sql/tablesample.sql:1: ERROR:  42601: expected identifier, got Symbol('(')
+56 tsrf :: psql:/home/user/pg-tests/src/test/regress/sql/tsrf.sql:6: ERROR:  XX000: function generate_series does not exist
+57 partition_info :: psql:/home/user/pg-tests/src/test/regress/sql/partition_info.sql:4: ERROR:  42601: unexpected token at statement start: Symbol('(')
+57 type_sanity :: psql:/home/user/pg-tests/src/test/regress/sql/type_sanity.sql:32: ERROR:  XX000: relation "pg_type" does not exist
+58 lock :: psql:/home/user/pg-tests/src/test/regress/sql/lock.sql:23: ERROR:  42601: expected table, got Ident("role")
+60 btree_index :: psql:/home/user/pg-tests/src/test/regress/sql/btree_index.sql:29: ERROR:  XX000: could not open file ":abs_srcdir/data/desc.data": No such f
+61 boolean :: psql:/home/user/pg-tests/src/test/regress/sql/boolean.sql:19: ERROR:  42601: unexpected token at statement start: Str("t")
+61 float4 :: psql:/home/user/pg-tests/src/test/regress/sql/float4.sql:30: ERROR:  XX000: invalid input syntax for type double precision: ""
+61 select_into :: psql:/home/user/pg-tests/src/test/regress/sql/select_into.sql:8: ERROR:  42601: unexpected token at statement start: Ident("into")
+63 drop_if_exists :: psql:/home/user/pg-tests/src/test/regress/sql/drop_if_exists.sql:7: ERROR:  XX000: table "test_exists" does not exist
+63 reloptions :: psql:/home/user/pg-tests/src/test/regress/sql/reloptions.sql:4: ERROR:  42601: expected identifier, got Symbol('(')
+64 inet :: psql:/home/user/pg-tests/src/test/regress/sql/inet.sql:7: ERROR:  XX000: table "inet_tbl" does not exist
+64 replica_identity :: psql:/home/user/pg-tests/src/test/regress/sql/replica_identity.sql:8: ERROR:  42601: expected ')', got Ident("deferrable")
+67 largeobject :: psql:/home/user/pg-tests/src/test/regress/sql/largeobject.sql:14: ERROR:  XX000: function lo_create does not exist
+67 prepared_xacts :: psql:/home/user/pg-tests/src/test/regress/sql/prepared_xacts.sql:1: ERROR:  XX000: function current_setting does not exist
+68 truncate :: psql:/home/user/pg-tests/src/test/regress/sql/truncate.sql:41: ERROR:  XX000: INSERT has more expressions than target columns
+69 box :: psql:/home/user/pg-tests/src/test/regress/sql/box.sql:52: ERROR:  42601: expected identifier, got Symbol('*')
+69 create_type :: psql:/home/user/pg-tests/src/test/regress/sql/create_type.sql:18: ERROR:  42601: unsupported function body: Str(":libdir/regress:dlsuffix")
+70 int2 :: psql:/home/user/pg-tests/src/test/regress/sql/int2.sql:8: ERROR:  XX000: invalid input syntax for type integer: "34.5"
+71 text :: psql:/home/user/pg-tests/src/test/regress/sql/text.sql:5: ERROR:  42601: unexpected token at statement start: Str("this is a text string")
+74 int8 :: psql:/home/user/pg-tests/src/test/regress/sql/int8.sql:9: ERROR:  XX000: invalid input syntax for type bigint: "      "
+75 cluster :: psql:/home/user/pg-tests/src/test/regress/sql/cluster.sql:26: ERROR:  42601: expected identifier, got Symbol(')')
+76 limit :: psql:/home/user/pg-tests/src/test/regress/sql/limit.sql:8: ERROR:  XX000: relation "onek" does not exist
+77 create_misc :: psql:/home/user/pg-tests/src/test/regress/sql/create_misc.sql:19: ERROR:  42601: unexpected token at statement start: Ident("inherits")
+83 errors :: psql:/home/user/pg-tests/src/test/regress/sql/errors.sql:20: ERROR:  42601: unexpected token in expression: Symbol(';')
+85 int4 :: psql:/home/user/pg-tests/src/test/regress/sql/int4.sql:8: ERROR:  XX000: invalid input syntax for type integer: "34.5"
+88 compression :: psql:/home/user/pg-tests/src/test/regress/sql/compression.sql:7: ERROR:  42601: expected ')', got Ident("compression")
+89 join_hash :: psql:/home/user/pg-tests/src/test/regress/sql/join_hash.sql:36: ERROR:  42601: bad IF condition: unexpected token in expression: Symbol('>')
+92 copy2 :: psql:/home/user/pg-tests/src/test/regress/sql/copy2.sql:14: ERROR:  42601: unsupported function body: Str("\n  BEGIN\n\t\tNEW.e := 'before t
+92 enum :: psql:/home/user/pg-tests/src/test/regress/sql/enum.sql:10: ERROR:  XX000: relation "pg_enum" does not exist
+96 create_procedure :: psql:/home/user/pg-tests/src/test/regress/sql/create_procedure.sql:1: ERROR:  42601: unexpected token at statement start: Ident("call")
+96 plancache :: psql:/home/user/pg-tests/src/test/regress/sql/plancache.sql:5: ERROR:  42601: expected '(', got Ident("as")
+99 index_including :: psql:/home/user/pg-tests/src/test/regress/sql/index_including.sql:10: ERROR:  42601: unexpected token at statement start: Symbol('(')
+99 union :: psql:/home/user/pg-tests/src/test/regress/sql/union.sql:41: ERROR:  42601: unexpected token at statement start: Symbol('(')
+103 create_am :: psql:/home/user/pg-tests/src/test/regress/sql/create_am.sql:36: ERROR:  42601: unexpected character: @
+103 regproc :: psql:/home/user/pg-tests/src/test/regress/sql/regproc.sql:11: ERROR:  XX000: function regoper does not exist
+104 subscription :: psql:/home/user/pg-tests/src/test/regress/sql/subscription.sql:9: ERROR:  42601: unexpected token at statement start: Str("regress_subscript
+111 collate :: psql:/home/user/pg-tests/src/test/regress/sql/collate.sql:19: ERROR:  42601: expected ')', got Ident("collate")
+113 tsdicts :: psql:/home/user/pg-tests/src/test/regress/sql/tsdicts.sql:10: ERROR:  XX000: function ts_lexize does not exist
+116 bit :: psql:/home/user/pg-tests/src/test/regress/sql/bit.sql:11: ERROR:  42601: expected ')', got Str("10")
+120 brin_multi :: psql:/home/user/pg-tests/src/test/regress/sql/brin_multi.sql:22: ERROR:  42601: expected ')', got Ident("without")
+120 temp :: psql:/home/user/pg-tests/src/test/regress/sql/temp.sql:12: ERROR:  XX000: table "temptest" already exists
+126 geometry :: psql:/home/user/pg-tests/src/test/regress/sql/geometry.sql:14: ERROR:  XX000: function center does not exist
+129 sqljson_jsontable :: psql:/home/user/pg-tests/src/test/regress/sql/sqljson_jsontable.sql:4: ERROR:  XX000: function json_table does not exist
+130 opr_sanity :: psql:/home/user/pg-tests/src/test/regress/sql/opr_sanity.sql:38: ERROR:  XX000: relation "pg_proc" does not exist
+133 guc :: psql:/home/user/pg-tests/src/test/regress/sql/guc.sql:3: ERROR:  XX000: unrecognized configuration parameter "datestyle"
+135 float8 :: psql:/home/user/pg-tests/src/test/regress/sql/float8.sql:10: ERROR:  XX000: table "float8_tbl" already exists
+135 returning :: psql:/home/user/pg-tests/src/test/regress/sql/returning.sql:7: ERROR:  XX000: table "foo" already exists
+136 create_table_like :: psql:/home/user/pg-tests/src/test/regress/sql/create_table_like.sql:11: ERROR:  42601: unexpected token at statement start: Ident("inherits"
+144 partition_prune :: psql:/home/user/pg-tests/src/test/regress/sql/partition_prune.sql:22: ERROR:  42601: unexpected character: :
+144 update :: psql:/home/user/pg-tests/src/test/regress/sql/update.sql:21: ERROR:  XX000: column "default" does not exist
+146 matview :: psql:/home/user/pg-tests/src/test/regress/sql/matview.sql:16: ERROR:  42601: expected table, got Ident("materialized")
+155 groupingsets :: psql:/home/user/pg-tests/src/test/regress/sql/groupingsets.sql:11: ERROR:  42601: expected table, got Ident("view")
+160 stats_import :: psql:/home/user/pg-tests/src/test/regress/sql/stats_import.sql:16: ERROR:  42601: expected '(', got Symbol('.')
+164 create_index_spgist :: psql:/home/user/pg-tests/src/test/regress/sql/create_index_spgist.sql:6: ERROR:  42601: expected '(', got Ident("as")
+165 timestamp :: psql:/home/user/pg-tests/src/test/regress/sql/timestamp.sql:5: ERROR:  42601: expected ')', got Ident("without")
+169 vacuum :: psql:/home/user/pg-tests/src/test/regress/sql/vacuum.sql:46: ERROR:  XX000: ALTER TABLE CLUSTER is not supported
+170 partition_join :: psql:/home/user/pg-tests/src/test/regress/sql/partition_join.sql:16: ERROR:  42601: unexpected token at statement start: Symbol('(')
+180 insert :: psql:/home/user/pg-tests/src/test/regress/sql/insert.sql:5: ERROR:  XX000: column "default" does not exist
+181 create_table :: psql:/home/user/pg-tests/src/test/regress/sql/create_table.sql:15: ERROR:  42601: expected '(', got Ident("with")
+182 tstypes :: psql:/home/user/pg-tests/src/test/regress/sql/tstypes.sql:12: ERROR:  42601: unexpected token at statement start: Str("'1 \\\\'2'")
+186 sequence :: psql:/home/user/pg-tests/src/test/regress/sql/sequence.sql:7: ERROR:  XX000: relation "sequence_testx" already exists
+192 create_function_sql :: psql:/home/user/pg-tests/src/test/regress/sql/create_function_sql.sql:24: ERROR:  42601: unsupported function body: Str("SELECT $1 = 'abcd' 
+195 insert_conflict :: psql:/home/user/pg-tests/src/test/regress/sql/insert_conflict.sql:16: ERROR:  42601: unexpected token at statement start: Ident("collate")
+197 select_parallel :: psql:/home/user/pg-tests/src/test/regress/sql/select_parallel.sql:6: ERROR:  XX000: function pg_stat_force_next_flush does not exist
+203 alter_column_type :: psql:/home/user/pg-tests/src/test/regress/sql/alter_column_type.sql:10: ERROR:  XX000: ALTER TABLE ALTER COLUMN is not supported
+208 tablespace :: psql:/home/user/pg-tests/src/test/regress/sql/tablespace.sql:18: ERROR:  XX000: relation "pg_tablespace" does not exist
+209 rowtypes :: psql:/home/user/pg-tests/src/test/regress/sql/rowtypes.sql:17: ERROR:  42601: expected ')', got Symbol(',')
+211 alter_generic :: psql:/home/user/pg-tests/src/test/regress/sql/alter_generic.sql:14: ERROR:  42601: unsupported function body: Str(":libdir/regress:dlsuffix"
+223 sqljson :: psql:/home/user/pg-tests/src/test/regress/sql/sqljson.sql:2: ERROR:  XX000: function json does not exist
+224 identity :: psql:/home/user/pg-tests/src/test/regress/sql/identity.sql:2: ERROR:  XX000: column "attidentity" does not exist
+224 with :: psql:/home/user/pg-tests/src/test/regress/sql/with.sql:15: ERROR:  42601: expected ')', got Symbol('(')
+233 domain :: psql:/home/user/pg-tests/src/test/regress/sql/domain.sql:21: ERROR:  XX000: type "d_fail" already exists
+234 create_view :: psql:/home/user/pg-tests/src/test/regress/sql/create_view.sql:17: ERROR:  42601: unsupported function body: Str(":libdir/regress:dlsuffix")
+241 date :: psql:/home/user/pg-tests/src/test/regress/sql/date.sql:30: ERROR:  42601: unexpected token at statement start: Ident("between")
+255 rangetypes :: psql:/home/user/pg-tests/src/test/regress/sql/rangetypes.sql:44: ERROR:  XX000: function pg_input_is_valid does not exist
+265 transactions :: psql:/home/user/pg-tests/src/test/regress/sql/transactions.sql:39: ERROR:  42601: unexpected token at statement start: Ident("isolation")
+265 xml :: psql:/home/user/pg-tests/src/test/regress/sql/xml.sql:12: ERROR:  XX000: function count does not exist
+272 polymorphism :: psql:/home/user/pg-tests/src/test/regress/sql/polymorphism.sql:10: ERROR:  XX000: function polyf does not exist
+272 rules :: psql:/home/user/pg-tests/src/test/regress/sql/rules.sql:16: ERROR:  42601: CREATE RULE is not supported
+297 stats :: psql:/home/user/pg-tests/src/test/regress/sql/stats.sql:9: ERROR:  XX000: unrecognized configuration parameter "track_counts"
+308 aggregates :: psql:/home/user/pg-tests/src/test/regress/sql/aggregates.sql:18: ERROR:  XX000: could not open file ":abs_srcdir/data/agg.data": No such fil
+310 timestamptz :: psql:/home/user/pg-tests/src/test/regress/sql/timestamptz.sql:5: ERROR:  42601: expected ')', got Ident("with")
+330 subselect :: psql:/home/user/pg-tests/src/test/regress/sql/subselect.sql:14: ERROR:  42601: unexpected token at statement start: Symbol('(')
+334 arrays :: psql:/home/user/pg-tests/src/test/regress/sql/arrays.sql:25: ERROR:  XX000: could not open file ":abs_srcdir/data/array.data": No such file 
+341 portals :: psql:/home/user/pg-tests/src/test/regress/sql/portals.sql:9: ERROR:  XX000: relation "tenk2" does not exist
+341 sqljson_queryfuncs :: psql:/home/user/pg-tests/src/test/regress/sql/sqljson_queryfuncs.sql:2: ERROR:  XX000: function json_exists does not exist
+348 foreign_data :: psql:/home/user/pg-tests/src/test/regress/sql/foreign_data.sql:14: ERROR:  42601: unsupported function body: Str(":libdir/regress:dlsuffix")
+359 rangefuncs :: psql:/home/user/pg-tests/src/test/regress/sql/rangefuncs.sql:7: ERROR:  42601: unsupported function body: Str("SELECT * FROM rngfunc2 WHERE 
+364 strings :: psql:/home/user/pg-tests/src/test/regress/sql/strings.sql:11: ERROR:  42601: unexpected token at statement start: Str(" - next line")
+367 horology :: psql:/home/user/pg-tests/src/test/regress/sql/horology.sql:5: ERROR:  XX000: unrecognized configuration parameter "timezone"
+367 indexing :: psql:/home/user/pg-tests/src/test/regress/sql/indexing.sql:8: ERROR:  XX000: column "relhassubclass" does not exist
+378 interval :: psql:/home/user/pg-tests/src/test/regress/sql/interval.sql:9: ERROR:  42601: unexpected token at statement start: Str("01:00")
+393 publication :: psql:/home/user/pg-tests/src/test/regress/sql/publication.sql:7: ERROR:  42601: unexpected token at statement start: Str("regress_publicatio
+398 generated_stored :: psql:/home/user/pg-tests/src/test/regress/sql/generated_stored.sql:8: ERROR:  42601: expected ')', got Ident("generated")
+398 window :: psql:/home/user/pg-tests/src/test/regress/sql/window.sql:24: ERROR:  XX000: window function sum not supported
+401 merge :: psql:/home/user/pg-tests/src/test/regress/sql/merge.sql:12: ERROR:  42601: expected identifier, got Symbol('(')
+402 json :: psql:/home/user/pg-tests/src/test/regress/sql/json.sql:3: ERROR:  42601: unexpected token in expression: DollarQuoted("''")
+404 tsearch :: psql:/home/user/pg-tests/src/test/regress/sql/tsearch.sql:18: ERROR:  XX000: relation "pg_ts_parser" does not exist
+430 create_index :: psql:/home/user/pg-tests/src/test/regress/sql/create_index.sql:16: ERROR:  42601: expected on, got Ident("onek")
+431 generated_virtual :: psql:/home/user/pg-tests/src/test/regress/sql/generated_virtual.sql:8: ERROR:  42601: expected ')', got Ident("generated")
+442 rowtypes_alter :: psql:/home/user/pg-tests/src/test/regress/sql/rowtypes_alter.sql:28: ERROR:  42601: unexpected token at statement start: Symbol('(')
+455 multirangetypes :: psql:/home/user/pg-tests/src/test/regress/sql/multirangetypes.sql:28: ERROR:  42601: unexpected token at statement start: Cast
+470 constraints :: psql:/home/user/pg-tests/src/test/regress/sql/constraints.sql:23: ERROR:  XX000: INSERT has more expressions than target columns
+534 without_overlaps :: psql:/home/user/pg-tests/src/test/regress/sql/without_overlaps.sql:18: ERROR:  42601: expected ')', got Ident("without")
+541 plpgsql :: psql:/home/user/pg-tests/src/test/regress/sql/plpgsql.sql:137: ERROR:  42601: unsupported function body: Str("\nbegin\n    if new.roomno != 
+553 join :: psql:/home/user/pg-tests/src/test/regress/sql/join.sql:41: ERROR:  42601: expected identifier, got Symbol(')')
+573 stats_ext :: psql:/home/user/pg-tests/src/test/regress/sql/stats_ext.sql:28: ERROR:  42601: unexpected character: :
+575 foreign_key :: psql:/home/user/pg-tests/src/test/regress/sql/foreign_key.sql:11: ERROR:  42601: expected ')', got Ident("match")
+632 rowsecurity :: psql:/home/user/pg-tests/src/test/regress/sql/rowsecurity.sql:41: ERROR:  42601: unsupported function body: Str("BEGIN RAISE NOTICE 'f_leak 
+721 privileges :: psql:/home/user/pg-tests/src/test/regress/sql/privileges.sql:21: ERROR:  XX000: relation "pg_largeobject_metadata" does not exist
+808 inherit :: psql:/home/user/pg-tests/src/test/regress/sql/inherit.sql:5: ERROR:  42601: unexpected token at statement start: Ident("inherits")
+830 jsonb_jsonpath :: psql:/home/user/pg-tests/src/test/regress/sql/jsonb_jsonpath.sql:1: ERROR:  42601: unexpected character: @
+896 jsonb :: psql:/home/user/pg-tests/src/test/regress/sql/jsonb.sql:9: ERROR:  XX000: could not open file ":abs_srcdir/data/jsonb.data": No such file or
+956 updatable_views :: psql:/home/user/pg-tests/src/test/regress/sql/updatable_views.sql:12: ERROR:  42601: unexpected token at statement start: Symbol('(')
+982 alter_table :: psql:/home/user/pg-tests/src/test/regress/sql/alter_table.sql:76: ERROR:  XX000: invalid input syntax for type integer: "(1,1)"
+1042 numeric :: psql:/home/user/pg-tests/src/test/regress/sql/numeric.sql:27: ERROR:  XX000: numeric NaN is not supported
+
+########## 2. TOP ERROR MESSAGES ACROSS THE WHOLE SUITE ##########
+   4058 NPN: current transaction is aborted, commands ignored until end of transaction block
+   3455 unexpected token at statement start: Ident("X")
+   3245 relation "X" does not exist
+   2102 unexpected token at statement start: Symbol('(')
+   1510 expected table, got Ident("X")
+   1079 expected ')', got Ident("X")
+    948 unexpected character: @
+    764 unexpected token at statement start: Str("X")
+    572 expected ')', got Str("X")
+    529 function jsonb_path_query does not exist
+    416 column "X" does not exist
+    413 table "X" already exists
+    410 unexpected character: :
+    375 expected identifier, got Symbol('*')
+    346 unexpected token in expression: Symbol('>')
+    326 expected on, got Ident("X")
+    299 unsupported function body: Str("X")
+    298 expected identifier, got Symbol('(')
+    293 table "X" does not exist
+    254 unexpected token at statement start: Symbol(',')
+    243 expected '(', got Ident("X")
+    240 function "X" does not exist
+    210 unexpected token at statement start: Symbol('&')
+    196 ON CONFLICT DO UPDATE is not supported
+    183 unexpected token at statement start: Symbol('.')
+    183 expected identifier, got Symbol(')')
+    173 invalid input syntax for type integer: "X"
+    170 ALTER TABLE ALTER COLUMN is not supported
+    155 unexpected character: #
+    150 INSERT has more expressions than target columns
+    139 CREATE RULE is not supported
+    134 expected on, got Symbol('(')
+    127 function pg_input_is_valid does not exist
+    119 unexpected token in expression: Symbol('<')
+    116 unexpected character: |
+    115 no transaction in progress
+    114 CREATE POLICY is not supported
+    110 unexpected token at statement start: Cast
+    109 function to_timestamp does not exist
+    109 expected a number, got Text("X")
+    103 expected '(', got Symbol('.')
+     97 ALTER TABLE ALTER COLUMN SET is not supported
+     94 expected ')', got Symbol(',')
+     83 constraint "X" of relation "X" does not exist
+     81 function to_tsquery does not exist
+     81 function daterange does not exist
+     79 view "X" does not exist
+     78 function pg_get_viewdef does not exist
+     73 function ts_lexize does not exist
+     72 type "X" already exists
+     71 unexpected token at statement start: Symbol('=')
+     71 expected ')', got Symbol('(')
+     71 ALTER TABLE RENAME is not supported
+     69 expected '=', got Symbol('[')
+     67 function websearch_to_tsquery does not exist
+     66 ALTER TABLE SYMBOL('.') is not supported
+     66 ALTER TABLE SET is not supported
+     64 unrecognized configuration parameter "X"
+     64 function jsonb_path_query_tz does not exist
+     64 column "X" of relation "X" does not exist
