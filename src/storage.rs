@@ -507,6 +507,19 @@ fn type_oid(ty: &DataType) -> i64 {
         DataType::Uuid => 2950,
         DataType::Jsonb => 3802,
         DataType::TimestampTz => 1184,
+        DataType::Array(inner) => match &**inner {
+            DataType::Bool => 1000,
+            DataType::Int => 1007,
+            DataType::BigInt => 1016,
+            DataType::Real => 1021,
+            DataType::Double => 1022,
+            DataType::Numeric => 1231,
+            DataType::Text => 1009,
+            DataType::Uuid => 2951,
+            DataType::Jsonb => 3807,
+            DataType::TimestampTz => 1185,
+            DataType::Array(_) => 1007,
+        },
     }
 }
 
@@ -524,6 +537,12 @@ fn pg_type_names(ty: &DataType) -> (String, String, Option<i64>) {
         DataType::Jsonb => ("jsonb".into(), "jsonb".into(), None),
         DataType::TimestampTz => {
             ("timestamp with time zone".into(), "timestamptz".into(), None)
+        }
+        // PostgreSQL reports ARRAY in data_type and the element name with a
+        // leading underscore in udt_name.
+        DataType::Array(inner) => {
+            let (_, udt, _) = pg_type_names(inner);
+            ("ARRAY".into(), format!("_{udt}"), None)
         }
     }
 }

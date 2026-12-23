@@ -874,3 +874,26 @@ fn introspection_catalogs_answer_like_postgres() {
     let tags = td.exec("SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = 'public' ORDER BY tablename;");
     assert_eq!(tags[0], "SELECT 1 | [[Some(\"intro\")]]");
 }
+
+#[test]
+fn arrays_store_and_query_like_postgres() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE ar (id int, tags int[]);");
+    td.exec("INSERT INTO ar VALUES (1, '{10,20,30}'), (2, '{5}');");
+    // Text output format matches PostgreSQL.
+    let tags = td.exec("SELECT tags FROM ar ORDER BY id;");
+    assert_eq!(tags[0], "SELECT 2 | [[Some(\"{10,20,30}\")], [Some(\"{5}\")]]");
+    // Subscripts are 1-based; out of range is NULL.
+    let tags = td.exec("SELECT tags[1], tags[2], tags[9] FROM ar WHERE id = 1;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"10\"), Some(\"20\"), None]]");
+    // Length and cardinality.
+    let tags = td.exec("SELECT array_length(tags, 1), cardinality(tags) FROM ar WHERE id = 1;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"3\"), Some(\"3\")]]");
+    // ARRAY constructor and quantified comparison.
+    let tags = td.exec("SELECT ARRAY[1, 2, 3];");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"{1,2,3}\")]]");
+    let tags = td.exec("SELECT id FROM ar WHERE 10 = ANY(tags) ORDER BY id;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"1\")]]");
+    let tags = td.exec("SELECT id FROM ar WHERE id <> ALL('{1}') ORDER BY id;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"2\")]]");
+}

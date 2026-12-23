@@ -5210,6 +5210,29 @@ fn eval(
                     Value::Null => Value::Null,
                     o => return Err(format!("function {name} requires text, got {o:?}")),
                 }),
+                // Single-argument array functions (the multi-arg forms are in
+                // the FunctionN table).
+                "cardinality" | "array_length" | "array_upper" | "array_lower"
+                | "array_ndims" => Ok(match v {
+                    Value::Null => Value::Null,
+                    Value::Array(a) => match name.as_str() {
+                        "cardinality" => Value::Int(a.len() as i64),
+                        "array_upper" => Value::Int(a.len() as i64),
+                        "array_lower" => Value::Int(1),
+                        "array_ndims" => Value::Int(if a.is_empty() { 0 } else { 1 }),
+                        _ => Value::Int(a.len() as i64),
+                    },
+                    Value::Text(t) => {
+                        let a = parse_array_text(&t, &DataType::Text)?;
+                        match name.as_str() {
+                            "cardinality" | "array_length" => Value::Int(a.len() as i64),
+                            "array_upper" => Value::Int(a.len() as i64),
+                            "array_lower" => Value::Int(1),
+                            _ => Value::Int(if a.is_empty() { 0 } else { 1 }),
+                        }
+                    }
+                    o => return Err(format!("{name} requires an array, got {o:?}")),
+                }),
                 // sqrt(x): numeric result; negative input is an error, like
                 // PostgreSQL.
                 "sqrt" => Ok(match v {
@@ -5283,6 +5306,90 @@ fn eval(
                 vals.push(eval(a, cols, row)?);
             }
             match name.as_str() {
+                // ARRAY[...] constructor.
+                "\u{0}array" => Ok(Value::Array(vals)),
+                // arr[i] — 1-based; out of range and NULL both give NULL.
+                "\u{0}subscript" => {
+                    let idx = match vals.get(1) {
+                        Some(Value::Int(i)) => *i,
+                        Some(Value::Null) | None => return Ok(Value::Null),
+                        o => return Err(format!("array subscript must be an integer, got {o:?}")),
+                    };
+                    let items = match vals.first() {
+                        Some(Value::Array(a)) => a.clone(),
+                        Some(Value::Text(t)) => parse_array_text(t, &DataType::Text)?,
+                        Some(Value::Null) | None => return Ok(Value::Null),
+                        o => return Err(format!("cannot subscript {o:?}")),
+                    };
+                    if idx < 1 {
+                        return Ok(Value::Null);
+                    }
+                    Ok(items.get((idx - 1) as usize).cloned().unwrap_or(Value::Null))
+                }
+                // x = ANY(array) / x <> ALL(array)
+                "\u{0}any" | "\u{0}all" => {
+                    let is_any = name == "\u{0}any";
+                    let hay = vals.first().cloned().unwrap_or(Value::Null);
+                    let arr = vals.get(1).cloned().unwrap_or(Value::Null);
+                    let op = match vals.get(2) {
+                        Some(Value::Text(o)) => o.clone(),
+                        _ => "=".to_string(),
+                    };
+                    // An uncast literal ('{1,9}') takes its element type from
+                    // the value being compared, exactly as PostgreSQL resolves
+                    // an unknown literal in context. Without this, numeric
+                    // elements would stay text and compare as unordered.
+                    let elem_ty = match &hay {
+                        Value::Int(_) => DataType::Int,
+                        Value::Float(_) => DataType::Double,
+                        Value::Numeric(_) => DataType::Numeric,
+                        Value::Bool(_) => DataType::Bool,
+                        Value::Uuid(_) => DataType::Uuid,
+                        _ => DataType::Text,
+                    };
+                    let items = match arr {
+                        Value::Array(a) => a,
+                        Value::Text(t) => parse_array_text(&t, &elem_ty)?,
+                        Value::Null => return Ok(Value::Null),
+                        o => return Err(format!("ANY/ALL requires an array, got {o:?}")),
+                    };
+                    if items.is_empty() {
+                        // ANY over nothing is false; ALL over nothing is true.
+                        return Ok(Value::Bool(!is_any));
+                    }
+                    let mut saw_null = false;
+                    let mut matched_all = true;
+                    for item in &items {
+                        let eq = match (&hay, item) {
+                            (Value::Null, _) | (_, Value::Null) => {
+                                saw_null = true;
+                                continue;
+                            }
+                            (a, b) => cmp_values(a.clone(), b.clone()),
+                        };
+                        let holds = match op.as_str() {
+                            "=" => eq == std::cmp::Ordering::Equal,
+                            "<>" => eq != std::cmp::Ordering::Equal,
+                            "<" => eq == std::cmp::Ordering::Less,
+                            "<=" => eq != std::cmp::Ordering::Greater,
+                            ">" => eq == std::cmp::Ordering::Greater,
+                            ">=" => eq != std::cmp::Ordering::Less,
+                            _ => return Err(format!("unsupported quantified operator {op}")),
+                        };
+                        if is_any && holds {
+                            return Ok(Value::Bool(true));
+                        }
+                        if !is_any && !holds {
+                            return Ok(Value::Bool(false));
+                        }
+                        matched_all &= holds;
+                    }
+                    // NULL wins only when no element decided the outcome.
+                    if saw_null {
+                        return Ok(Value::Null);
+                    }
+                    Ok(Value::Bool(!is_any && matched_all))
+                }
                 // Internal boolean NOT (prefix `NOT expr`).
                 "\u{0}not" => Ok(match vals.first() {
                     Some(Value::Bool(b)) => Value::Bool(!b),
@@ -5469,6 +5576,34 @@ fn eval(
                         None => Value::Null,
                     })
                 }
+                // Array introspection functions.
+                "array_length" | "array_upper" | "array_lower" | "cardinality"
+                | "array_ndims" => {
+                    let arr = match vals.first() {
+                        Some(Value::Array(a)) => a.clone(),
+                        Some(Value::Null) | None => return Ok(Value::Null),
+                        // A text literal is accepted too ('{1,2,3}'::int[]).
+                        Some(Value::Text(t)) => {
+                            parse_array_text(t, &DataType::Text).unwrap_or_default()
+                        }
+                        o => return Err(format!("{name} requires an array, got {o:?}")),
+                    };
+                    match name.as_str() {
+                        "cardinality" => Ok(Value::Int(arr.len() as i64)),
+                        "array_ndims" => Ok(Value::Int(if arr.is_empty() { 0 } else { 1 })),
+                        "array_lower" => Ok(Value::Int(1)),
+                        "array_upper" => Ok(Value::Int(arr.len() as i64)),
+                        // array_length(arr, n): 1-dimensional arrays only.
+                        _ => match vals.get(1) {
+                            Some(Value::Int(1)) | None => Ok(Value::Int(arr.len() as i64)),
+                            Some(Value::Null) => Ok(Value::Null),
+                            _ => Ok(Value::Null),
+                        },
+                    }
+                }
+                // unnest is handled by the FROM-item path below; as a scalar it
+                // has no single value.
+                "unnest" => Err("unnest() must be used in a FROM clause".into()),
                 // date_trunc(unit, value)
                 "date_trunc" => {
                     let unit = match vals.first() {
@@ -6078,6 +6213,18 @@ fn coerce(v: Value, ty: &DataType) -> Result<Value, String> {
             Value::Numeric(Decimal { digits: i as i128, scale: 0 })
         }
         (Value::Numeric(d), DataType::Numeric) => Value::Numeric(d),
+        (Value::Text(s), DataType::Array(inner)) => {
+            Value::Array(parse_array_text(&s, inner)?)
+        }
+        (Value::Array(items), DataType::Array(inner)) => Value::Array(
+            items
+                .into_iter()
+                .map(|v| coerce(v, inner))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        (Value::Array(items), DataType::Text) => {
+            Value::Text(format_array_text(&items))
+        }
         (Value::Numeric(d), DataType::Text) => Value::Text(d.to_string()),
         (Value::Numeric(d), DataType::Double) | (Value::Numeric(d), DataType::Real) => {
             Value::Float(d.to_f64())
@@ -6390,7 +6537,79 @@ pub fn format_value(v: Value) -> Option<String> {
         Value::Jsonb(j) => Some(j),
         Value::TimestampTz(t) => Some(t),
         Value::Numeric(d) => Some(d.to_string()),
+        // PostgreSQL's array output: {1,2,3}, {a,"b c"}, NULL for null
+        // elements, and {} for an empty array.
+        Value::Array(items) => Some(format_array_text(&items)),
     }
+}
+
+/// Parse PostgreSQL array text ('{1,2,3}', '{"a b","c"}', '{}') into values
+/// of the element type.
+fn parse_array_text(s: &str, inner: &DataType) -> Result<Vec<Value>, String> {
+    let t = s.trim();
+    let body = t
+        .strip_prefix('{')
+        .and_then(|x| x.strip_suffix('}'))
+        .ok_or_else(|| format!("malformed array literal: \"{s}\" (missing {{ }})"))?;
+    if body.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if !in_quotes => in_quotes = true,
+            '"' if in_quotes => {
+                if chars.peek() == Some(&'"') {
+                    cur.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            }
+            '\\' if in_quotes => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            ',' if !in_quotes => {
+                out.push(cur.trim().to_string());
+                cur = String::new();
+            }
+            _ => cur.push(c),
+        }
+    }
+    out.push(cur.trim().to_string());
+    out.into_iter()
+        .map(|item| {
+            if item.eq_ignore_ascii_case("null") {
+                Ok(Value::Null)
+            } else {
+                coerce(Value::Text(item), inner)
+            }
+        })
+        .collect()
+}
+
+/// Render an array the way PostgreSQL's text output does.
+pub fn format_array_text(items: &[Value]) -> String {
+    let parts: Vec<String> = items
+        .iter()
+        .map(|v| match v {
+            Value::Null => "NULL".to_string(),
+            Value::Text(s) => {
+                if s.is_empty() || s.contains(['{', '}', ',', '"', '\\', ' ']) {
+                    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+                } else {
+                    s.clone()
+                }
+            }
+            other => format_value(other.clone()).unwrap_or_else(|| "NULL".to_string()),
+        })
+        .collect();
+    format!("{{{}}}", parts.join(","))
 }
 
 /// Format floats the way Postgres does: shortest round-trip repr, no
@@ -6413,6 +6632,7 @@ fn infer_type(v: &Value) -> String {
         Value::Text(_) => "text".into(),
         Value::Bool(_) => "bool".into(),
         Value::Uuid(_) => "uuid".into(),
+        Value::Array(_) => "array".into(),
         Value::Jsonb(_) => "jsonb".into(),
         Value::TimestampTz(_) => "timestamptz".into(),
         Value::Numeric(_) => "numeric".into(),

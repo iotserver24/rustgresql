@@ -25,15 +25,36 @@ test=> SELECT * FROM users WHERE id >= 2 ORDER BY id DESC;
 ## What works
 
 - **PostgreSQL wire protocol v3** — psql, drivers, and ORMs connect thinking it's Postgres (SSL negotiation, ParameterStatus, simple + extended query protocols, Postgres-style error responses)
-- **SQL**: `CREATE TABLE`, `INSERT` (incl. `INSERT ... SELECT`), `SELECT`, `UPDATE` (incl. `UPDATE ... FROM`), `DELETE` (incl. `IN (subquery)`), `BEGIN`/`COMMIT`/`ROLLBACK`, `ALTER TABLE ADD COLUMN IF NOT EXISTS`, `SHOW`
-- **Types**: int, bigint, real, double, text, bool, **uuid**, **jsonb**, **timestamptz** (UTC normalization)
-- **Defaults**: `gen_random_uuid()`, `now()`, `'{}'::jsonb` casts
-- **Expressions**: arithmetic, comparisons, `AND`/`OR`, `IS [NOT] NULL`, `||`, `[NOT] IN (subquery | value list)` with Postgres three-valued NULL logic, `CASE WHEN/THEN/ELSE`, `::` casts, `coalesce`, `nullif`, `least`, `greatest`, `left`, `trim`, `upper`/`lower`/`length`/`abs`, `count(*)`
+- **SQL**: `CREATE TABLE` (column/table constraints, `CHECK`, `DEFAULT`), `INSERT` (incl. `INSERT ... SELECT`, `DEFAULT VALUES`, `RETURNING`, `ON CONFLICT DO NOTHING`), `SELECT` (incl. `DISTINCT`, `DISTINCT ON`, `FILTER`, `VALUES` lists), `UPDATE` (incl. `UPDATE ... FROM`, `RETURNING`), `DELETE`, `ALTER TABLE` (all actions), `SAVEPOINT`/`ROLLBACK TO`/`RELEASE`, views, triggers, PL/pgSQL `DO` blocks, `SHOW`
+- **Types**: int, bigint, real, double, numeric (exact decimal, Postgres division scale rule), text, bool, **uuid**, **jsonb**, **timestamptz** (UTC normalization)
+- **Set operations**: `UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT` with the trailing `ORDER BY`/`LIMIT` applied to the whole result
+- **Expressions**: arithmetic, comparisons, `AND`/`OR`, `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM`, `||`, `[NOT] IN (subquery | value list)` with Postgres three-valued NULL logic, `CASE` (both forms), `::` casts, `EXISTS`/`NOT EXISTS`, correlated and scalar subqueries, `LIKE`/`ILIKE`, `EXTRACT`, `date_trunc`
+- **Aggregates**: `count`/`sum`/`avg`/`min`/`max`, `DISTINCT` variants, `FILTER (WHERE ...)`; `min`/`max`/`sum` over an empty set return NULL
 - **Window functions**: `row_number()`, `rank()`, `dense_rank()`, `count(...) OVER (PARTITION BY ... ORDER BY ...)` with peer-correct ranking
 - **CTEs**: `WITH name AS (SELECT ...)` before SELECT and DELETE, multiple comma-separated CTEs
-- **MVCC snapshot isolation** — `xmin`/`xmax` row versioning like real Postgres tuples, copy-on-write UPDATE
-- `ORDER BY`, `LIMIT`/`OFFSET`, column aliases, type coercion with Postgres semantics
-- **Drizzle migrations: 61/61 pass** against the real Anisurge app schema
+- **MVCC snapshot isolation** — `xmin`/`xmax` row versioning like real Postgres tuples, copy-on-write UPDATE, statement-level atomicity, error-aborts-transaction semantics
+- **Catalogs ORMs introspect**: `pg_class`, `pg_namespace`, `pg_attribute`, `pg_index`, `pg_constraint`, `pg_tables`, `pg_database`, `information_schema.columns`, `information_schema.tables` — schema-qualified names (`pg_catalog.pg_class`) resolve
+- `ORDER BY` (NULLs last for ASC, as Postgres), `LIMIT`/`OFFSET`, column aliases, type coercion with Postgres semantics
+
+## Compatibility, measured
+
+Two numbers matter, and they measure different things.
+
+| Measure | Result | What it covers |
+|---|---|---|
+| Differential suite vs PostgreSQL 18 | **70 / 70 cases match** | The same SQL run against both engines on the same machine, comparing output *and* final table state |
+| Anisurge migrations (real Drizzle schema) | **61 / 61 pass** | A real application schema |
+| Unit tests | **51 / 51 pass** | Engine behaviour |
+| PostgreSQL 18 regression suite | **2 / 230 groups clean** | PostgreSQL's own suite |
+
+**Read that honestly:** application SQL — what an ORM emits — matches Postgres statement for statement. PostgreSQL's own regression suite (approx. 230–245 scripts depending on version) is a different target: it exercises engine internals and subsystems that are **not implemented**:
+
+- **Missing types**: arrays, enums, domains, composite types, ranges, geometric types, bit strings, `xml`, `money`, `interval`
+- **Missing DDL**: `CREATE TYPE/DOMAIN/AGGREGATE/OPERATOR/CAST/PROCEDURE/ACCESS METHOD`, `COPY`, partitioning, inheritance, `CREATE TABLE AS/LIKE`
+- **Missing query features**: recursive CTEs, `LATERAL`, `GROUPING SETS`/`ROLLUP`/`CUBE`, window frames (`ROWS BETWEEN`), `COLLATE`
+- **Missing infrastructure**: cursors (`DECLARE`/`FETCH`), `VACUUM`/`ANALYZE`/`EXPLAIN`, `GRANT`/row-level security, authentication, SSL
+
+Full parity with that suite is a multi-year project; being a drop-in for applications is the practical target, and that is where the 70/70 and 61/61 numbers come from.
 
 ## Benchmarks (vs PostgreSQL 18.7, measured — not estimated)
 

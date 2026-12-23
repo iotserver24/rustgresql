@@ -13,6 +13,8 @@ pub enum DataType {
     TimestampTz,
     /// Exact decimal; scale comes from the value's own precision.
     Numeric,
+    /// Array of another type: `int[]`, `text[]`, ...
+    Array(Box<DataType>),
 }
 
 impl DataType {
@@ -28,6 +30,7 @@ impl DataType {
             DataType::Jsonb => "jsonb",
             DataType::TimestampTz => "timestamptz",
             DataType::Numeric => "numeric",
+            DataType::Array(_) => "array",
         }
     }
 }
@@ -102,6 +105,8 @@ pub enum Value {
     /// Exact decimal (NUMERIC/DECIMAL), stored as a scaled integer so money
     /// values never pick up binary-float error: 0.1 + 0.2 is exactly 0.3.
     Numeric(Decimal),
+    /// One-dimensional array (PostgreSQL's `int[]`, `text[]`, ...).
+    Array(Vec<Value>),
 }
 
 /// Fixed-point decimal: `digits` scaled by 10^-`scale`.
@@ -393,6 +398,11 @@ impl std::hash::Hash for Value {
                 s.hash(state)
             }
             Value::Numeric(d) => d.hash(state),
+            Value::Array(items) => {
+                for v in items {
+                    v.hash(state);
+                }
+            }
             Value::Bool(b) => b.hash(state),
         }
     }
@@ -453,6 +463,7 @@ fn discriminant_rank(v: &Value) -> u8 {
         Value::Numeric(_) => 6,
         Value::Uuid(_) => 5,
         Value::Jsonb(_) => 6,
+        Value::Array(_) => 7,
         Value::TimestampTz(_) => 7,
     }
 }

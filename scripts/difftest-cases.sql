@@ -671,3 +671,29 @@ SELECT a, b FROM (VALUES (1, 'x'), (2, 'y')) AS t(a, b) ORDER BY a;
 SELECT sum(v) FROM (VALUES (10), (20)) AS t(v);
 SELECT t.v, u.w FROM (VALUES (1), (2)) AS t(v) JOIN (VALUES (1), (3)) AS u(w) ON t.v = u.w;
 SELECT count(*) FROM (VALUES (1), (2), (3)) AS t(v) WHERE v > 1;
+
+---
+
+-- Arrays: literals, output format, subscripting, length
+CREATE TABLE ar (id int, tags int[]);
+INSERT INTO ar VALUES (1, '{10,20,30}'), (2, '{5}');
+SELECT id, tags FROM ar ORDER BY id;
+SELECT id, tags[1], tags[2] FROM ar ORDER BY id;
+SELECT id, array_length(tags, 1), cardinality(tags) FROM ar ORDER BY id;
+
+---
+
+-- Arrays: ARRAY[] constructor and ANY
+SELECT ARRAY[1, 2, 3];
+CREATE TABLE an (v int);
+INSERT INTO an VALUES (1), (5), (9);
+SELECT v FROM an WHERE v = ANY ('{1,9}') ORDER BY v;
+SELECT v FROM an WHERE v <> ALL ('{1,9}') ORDER BY v;
+
+---
+
+-- Arrays: empty array and NULL elements
+SELECT ARRAY[]::int[];
+CREATE TABLE ae (v int[]);
+INSERT INTO ae VALUES ('{}');
+SELECT cardinality(v) FROM ae;

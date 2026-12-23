@@ -29,6 +29,11 @@ fn quote_value(v: &Value) -> String {
         Value::TimestampTz(s) => format!("'{s}'::timestamptz"),
         // Explicit numeric typing keeps the exact scale on replay.
         Value::Numeric(d) => format!("'{d}'::numeric"),
+        // Arrays round-trip through their text form, typed so it parses back.
+        Value::Array(items) => format!(
+            "'{}'",
+            crate::executor::format_array_text(items).replace('\'', "''")
+        ),
     }
 }
 
@@ -44,6 +49,7 @@ fn type_name(t: &DataType) -> String {
         DataType::Jsonb => "jsonb".into(),
         DataType::TimestampTz => "timestamptz".into(),
         DataType::Numeric => "numeric".into(),
+        DataType::Array(inner) => format!("{}[]", type_name(inner)),
     }
 }
 

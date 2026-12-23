@@ -40,9 +40,13 @@ $RG -c "CREATE TABLE wf (g text, v int); INSERT INTO wf VALUES ('a',1),('a',2),(
 $PG -c "CREATE TABLE wf (g text, v int); INSERT INTO wf VALUES ('a',1),('a',2),('b',3);" >/dev/null 2>&1
 $RG -c "CREATE TABLE hv (g text, v int); INSERT INTO hv VALUES ('a',1),('a',2),('b',5),('c',1);" >/dev/null 2>&1
 $PG -c "CREATE TABLE hv (g text, v int); INSERT INTO hv VALUES ('a',1),('a',2),('b',5),('c',1);" >/dev/null 2>&1
-run "SELECT 1 / 0"
-run "SELECT missing_col FROM information_schema.tables"
-run "SELECT * FROM no_such_table"
+run "SELECT 1 <> ALL ('{1,9}'::int[])"
+run "SELECT 5 <> ALL ('{1,9}'::int[])"
+run "SELECT 1 = ANY ('{1,9}'::int[])"
+$RG -c "CREATE TABLE an2 (v int); INSERT INTO an2 VALUES (1),(5),(9);" >/dev/null 2>&1
+$PG -c "CREATE TABLE an2 (v int); INSERT INTO an2 VALUES (1),(5),(9);" >/dev/null 2>&1
+run "SELECT v FROM an2 WHERE v <> ALL ('{1,9}'::int[])"
+run "SELECT v FROM an2 WHERE v = ANY (ARRAY[1,9])"
 echo ALL_DONE`;
 await sbx.files.write('/home/user/probe.sh', script);
 await sbx.commands.run('chmod +x /home/user/probe.sh', 15000);

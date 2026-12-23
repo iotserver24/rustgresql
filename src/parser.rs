@@ -448,6 +448,18 @@ impl Parser {
         if self.eat_symbol('(') {
             self.skip_parens()?;
         }
+        // Postgres array spelling: int[], text[][]. Multi-dimensional arrays
+        // are stored as one-dimensional here; each `[]` suffix is accepted.
+        while self.eat_symbol('[') {
+            if !self.eat_symbol(']') {
+                // explicit bounds like int[3] are accepted and ignored
+                while !matches!(self.peek(), Token::Symbol(']') | Token::Eof) {
+                    self.next();
+                }
+                self.expect_symbol(']')?;
+            }
+            ty = DataType::Array(Box::new(ty));
+        }
         Ok(ty)
     }
 
@@ -1707,6 +1719,22 @@ impl Parser {
                 self.expect_symbol(')')?;
                 Expr::ScalarSubquery(Box::new(sub))
             }
+            // ARRAY[...] constructor.
+            Token::Ident(kw) if kw == "array" && self.peek() == Token::Symbol('[') => {
+                self.next(); // [
+                let mut items = Vec::new();
+                if !self.eat_symbol(']') {
+                    loop {
+                        items.push(self.parse_expr(0)?);
+                        if self.eat_symbol(',') {
+                            continue;
+                        }
+                        break;
+                    }
+                    self.expect_symbol(']')?;
+                }
+                Expr::FunctionN { name: "\u{0}array".into(), args: items }
+            }
             Token::Ident(kw) if kw == "true" => Expr::Literal(Value::Bool(true)),
             Token::Ident(kw) if kw == "false" => Expr::Literal(Value::Bool(false)),
             Token::Ident(kw) if kw == "null" => Expr::Literal(Value::Null),
@@ -1941,6 +1969,16 @@ impl Parser {
             // also end the expression (`col::text` with nothing after it), so
             // it is handled at the top of the loop rather than inside the
             // operator match (where a trailing cast was silently dropped).
+            // Array subscript: arr[i] (1-based, like PostgreSQL).
+            while self.peek() == Token::Symbol('[') {
+                self.next();
+                let idx = self.parse_expr(0)?;
+                self.expect_symbol(']')?;
+                left = Expr::FunctionN {
+                    name: "\u{0}subscript".into(),
+                    args: vec![left, idx],
+                };
+            }
             while self.peek() == Token::Cast {
                 self.next();
                 let ty = self.parse_data_type()?;
@@ -2090,7 +2128,26 @@ impl Parser {
                     BinOp::Ge
                 }
                 (o, _) => o,
-            };            let right = self.parse_expr(prec + 1)?;
+            };
+            // `expr op ANY(array)` / `expr op ALL(array)`: the operator was
+            // just consumed, so the quantified comparison is built here.
+            if matches!(self.peek(), Token::Ident(k) if k == "any" || k == "all") {
+                let is_any = matches!(self.peek(), Token::Ident(k) if k == "any");
+                self.next(); // any / all
+                self.expect_symbol('(')?;
+                let arr = self.parse_expr(0)?;
+                self.expect_symbol(')')?;
+                left = Expr::FunctionN {
+                    name: if is_any { "\u{0}any".into() } else { "\u{0}all".into() },
+                    args: vec![
+                        left,
+                        arr,
+                        Expr::Literal(Value::Text(binop_text(op))),
+                    ],
+                };
+                continue;
+            }
+            let right = self.parse_expr(prec + 1)?;
             left = Expr::Binary { left: Box::new(left), op, right: Box::new(right) };
         }
         Ok(left)
@@ -2637,6 +2694,20 @@ fn is_reserved(kw: &str) -> bool {
             | "join" | "inner" | "left" | "right" | "on" | "as" | "when"
             | "then" | "else" | "end" | "case" | "asc" | "desc" | "returning"
     )
+}
+
+/// SQL spelling of a comparison operator, for quantified comparisons.
+fn binop_text(op: BinOp) -> String {
+    match op {
+        BinOp::Eq => "=",
+        BinOp::Ne => "<>",
+        BinOp::Lt => "<",
+        BinOp::Le => "<=",
+        BinOp::Gt => ">",
+        BinOp::Ge => ">=",
+        _ => "=",
+    }
+    .to_string()
 }
 
 fn precedence(op: BinOp) -> u8 {    match op {
