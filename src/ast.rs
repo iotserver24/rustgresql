@@ -59,6 +59,23 @@ pub enum Value {
     TimestampTz(String),
 }
 
+impl std::hash::Hash for Value {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        core::mem::discriminant(self).hash(state);
+        match self {
+            Value::Null => {}
+            Value::Int(i) => i.hash(state),
+            Value::Float(f) => f.to_bits().hash(state),
+            Value::Text(s) | Value::Uuid(s) | Value::Jsonb(s) | Value::TimestampTz(s) => {
+                s.hash(state)
+            }
+            Value::Bool(b) => b.hash(state),
+        }
+    }
+}
+
+impl Eq for Value {}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BinOp {
     Eq,
@@ -94,6 +111,20 @@ pub enum Expr {
         else_branch: Option<Box<Expr>>,
     },
     IsNull { expr: Box<Expr>, negated: bool },
+    /// expr IN (subquery or value list); negated = NOT IN
+    In {
+        expr: Box<Expr>,
+        subquery: Option<Box<Select>>,
+        values: Option<Vec<Expr>>,
+        negated: bool,
+    },
+    /// Window function: fn(args) OVER ([PARTITION BY ...] [ORDER BY ...])
+    WindowFn {
+        name: String,
+        args: Vec<Expr>,
+        partition_by: Vec<Expr>,
+        order_by: Vec<(String, bool)>,
+    },
     Star,
 }
 
@@ -107,6 +138,8 @@ pub enum SelectItem {
 pub struct Select {
     pub items: Vec<SelectItem>,
     pub from: Option<String>,
+    /// CTEs: WITH name AS (select), ... visible to this statement
+    pub ctes: Vec<(String, Vec<String>, Box<Select>)>,
     pub where_clause: Option<Expr>,
     pub order_by: Vec<(String, bool)>, // (column, ascending)
     pub limit: Option<i64>,
@@ -151,6 +184,11 @@ pub enum Statement {
         where_clause: Option<Expr>,
     },
     AlterTable(AlterTable),
+    /// WITH ctes BEFORE a non-SELECT statement (DELETE/UPDATE/INSERT)
+    WithStatement {
+        ctes: Vec<(String, Vec<String>, Box<Select>)>,
+        body: Box<Statement>,
+    },
     Begin,
     Commit,
     Rollback,

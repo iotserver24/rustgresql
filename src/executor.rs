@@ -27,11 +27,13 @@ struct Session {
     aborted: std::collections::HashSet<u64>,
     /// high water mark: all txn ids < snapshot are committed or aborted
     snapshot: u64,
+    /// materialized CTEs for the current statement (name -> table)
+    ctes: Vec<(String, Table)>,
 }
 
 impl Session {
     fn new() -> Self {
-        Session { txn: None, aborted: std::collections::HashSet::new(), snapshot: 0 }
+        Session { txn: None, aborted: std::collections::HashSet::new(), snapshot: 0, ctes: Vec::new() }
     }
 
     fn visible(&self, row: &Row) -> bool {
@@ -153,6 +155,66 @@ impl Executor {
                 })
             }
             Statement::NoOp(tag) => Ok(QueryResult::empty(tag)),
+            Statement::WithStatement { ctes, body } => {
+                // Materialize every CTE into session state, run the body,
+                // then drop them (statement-scoped, like Postgres).
+                let mut materialized = Vec::new();
+                for (name, cols, body_sel) in ctes {
+                    let r = self.select(body_sel, db)?;
+                    let types: Vec<String> = r.columns.iter().map(|(_, t)| t.clone()).collect();
+                    let values: Vec<Vec<Value>> = r
+                        .rows
+                        .iter()
+                        .map(|row| {
+                            row.iter()
+                                .map(|c| match c {
+                                    Some(s) => Value::Text(s.clone()),
+                                    None => Value::Null,
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    let col_names: Vec<String> = if !cols.is_empty() {
+                        cols.clone()
+                    } else {
+                        r.columns.iter().map(|(n, _)| n.clone()).collect()
+                    };
+                    materialized.push((
+                        name.clone(),
+                        Table {
+                            name: name.clone(),
+                            columns: col_names
+                                .into_iter()
+                                .zip(types)
+                                .map(|(n, t)| (n, type_from_name(&t), None))
+                                .collect(),
+                            rows: values
+                                .into_iter()
+                                .map(|v| Row { xmin: 0, xmax: 0, values: v })
+                                .collect(),
+                            next_oid: 1,
+                        },
+                    ));
+                }
+                self.session.ctes = materialized;
+                let result = match body.as_ref() {
+                    Statement::Select(sel) => {
+                        // SELECT handles its own ctes list; ours are already
+                        // materialized in session.ctes, drop any nested defs
+                        let mut s = sel.clone();
+                        s.ctes.clear();
+                        let r = self.select(&s, db);
+                        self.session.ctes.clear();
+                        r
+                    }
+                    other => {
+                        let r = self.execute(other, db);
+                        self.session.ctes.clear();
+                        r
+                    }
+                };
+                result
+            }
             Statement::BeginExtended => Ok(QueryResult::empty("")),
         }
     }
@@ -316,17 +378,215 @@ impl Executor {
         Ok(QueryResult::empty(&format!("INSERT 0 {count}")))
     }
 
+    /// Resolve uncorrelated IN (SELECT ...) into IN (value list) by running
+    /// the subquery once against the current database.
+    fn resolve_subqueries(&mut self, expr: &Expr, db: &Db) -> Result<Expr, String> {
+        match expr {
+            Expr::In { expr, subquery, values, negated } if subquery.is_some() => {
+                let sub = subquery.as_ref().unwrap();
+                let r = self.select(sub, db)?;
+                if r.columns.len() != 1 {
+                    return Err("subquery must return exactly one column".into());
+                }
+                let vals: Vec<Expr> = r
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        Expr::Literal(match &row[0] {
+                            Some(s) => Value::Text(s.clone()),
+                            None => Value::Null,
+                        })
+                    })
+                    .collect();
+                Ok(Expr::In { expr: expr.clone(), subquery: None, values: Some(vals), negated: *negated })
+            }
+            Expr::Binary { left, op, right } => Ok(Expr::Binary {
+                left: Box::new(self.resolve_subqueries(left, db)?),
+                op: *op,
+                right: Box::new(self.resolve_subqueries(right, db)?),
+            }),
+            Expr::Case { branches, else_branch } => {
+                let b = branches
+                    .iter()
+                    .map(|(c, v)| Ok((self.resolve_subqueries(c, db)?, self.resolve_subqueries(v, db)?)))
+                    .collect::<Result<Vec<_>, String>>()?;
+                let e = match else_branch {
+                    Some(x) => Some(Box::new(self.resolve_subqueries(x, db)?)),
+                    None => None,
+                };
+                Ok(Expr::Case { branches: b, else_branch: e })
+            }
+            Expr::IsNull { expr, negated } => Ok(Expr::IsNull {
+                expr: Box::new(self.resolve_subqueries(expr, db)?),
+                negated: *negated,
+            }),
+            other => Ok(other.clone()),
+        }
+    }
+
+    /// Window-function pass: computes row_number/rank/dense_rank/count OVER
+    /// for each SELECT item. Returns (column name/type pairs, per-row values).
+    fn compute_window_fns(
+        &self,
+        items: &[(SelectItem, Option<usize>)],
+        table_cols: &[(String, DataType, Option<Expr>)],
+        rows: &[Vec<Value>],
+    ) -> Result<(Vec<(String, String)>, Vec<Vec<Value>>), String> {
+        let mut names = Vec::new();
+        let mut computed: Vec<Vec<Value>> = Vec::new();
+        for (item, _) in items {
+            let (name, args, partition_by, order_by, out_name) = match item {
+                SelectItem::Expr { expr, alias } => match expr {
+                    Expr::WindowFn { name, args, partition_by, order_by } => {
+                        (name.clone(), args.clone(), partition_by.clone(), order_by.clone(), alias.clone().unwrap_or_else(|| name.clone()))
+                    }
+                    _ => continue,
+                },
+                SelectItem::Wildcard => continue,
+            };
+            let pkeys: Result<Vec<Vec<Value>>, String> = rows
+                .iter()
+                .map(|r| partition_by.iter().map(|e| eval(e, Some(table_cols), Some(r))).collect())
+                .collect();
+            let pkeys = pkeys?;
+            let okeys: Result<Vec<Vec<Value>>, String> = rows
+                .iter()
+                .map(|r| {
+                    order_by
+                        .iter()
+                        .map(|(c, _)| {
+                            let idx = table_cols.iter().position(|(n, _, _)| n == c);
+                            match idx {
+                                Some(i) => Ok(r.get(i).cloned().unwrap_or(Value::Null)),
+                                None => eval(&Expr::Column(c.clone()), Some(table_cols), Some(r)),
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let okeys = okeys?;
+            let mut partitions: std::collections::HashMap<Vec<Value>, Vec<usize>> =
+                std::collections::HashMap::new();
+            for (i, k) in pkeys.iter().enumerate() {
+                partitions.entry(k.clone()).or_default().push(i);
+            }
+            let mut out: Vec<Value> = vec![Value::Null; rows.len()];
+            for (_, mut idxs) in partitions {
+                if !order_by.is_empty() {
+                    idxs.sort_by(|&a, &b| {
+                        for (j, (_, asc)) in order_by.iter().enumerate() {
+                            let ord = cmp_values(okeys[a][j].clone(), okeys[b][j].clone());
+                            let ord = if *asc { ord } else { ord.reverse() };
+                            if ord != std::cmp::Ordering::Equal {
+                                return ord;
+                            }
+                        }
+                        std::cmp::Ordering::Equal
+                    });
+                }
+                let mut rank = 1usize;
+                let mut dense = 0usize;
+                let mut prev_key: Option<Vec<Value>> = None;
+                let mut assigned: Vec<(usize, Value)> = Vec::with_capacity(idxs.len());
+                for (pos, &i) in idxs.iter().enumerate() {
+                    let key: Vec<Value> = okeys[i].clone();
+                    let is_peer = prev_key.as_ref().map(|p| p == &key).unwrap_or(false);
+                    if !is_peer {
+                        rank = pos + 1;
+                        dense += 1;
+                    }
+                    let v = match name.as_str() {
+                        "row_number" => Value::Int((pos + 1) as i64),
+                        "rank" => Value::Int(rank as i64),
+                        "dense_rank" => Value::Int(dense as i64),
+                        "count" => Value::Int(idxs.len() as i64),
+                        other => return Err(format!("window function {other} not supported")),
+                    };
+                    assigned.push((i, v));
+                    prev_key = Some(key);
+                }
+                for (i, v) in assigned {
+                    out[i] = v;
+                }
+            }
+            let _ = args;
+            names.push((out_name, "int8".to_string()));
+            computed.push(out);
+        }
+        Ok((names, computed))
+    }
+
     fn select(&mut self, sel: &Select, db: &Db) -> Result<QueryResult, String> {
+        // 0. Materialize CTEs into temp tables visible only to this statement.
+        // We materialize into a side map consulted by get_table fallback.
+        let mut cte_tables: Vec<(String, Table)> = Vec::new();
+        for (name, cols, body) in &sel.ctes {
+            let r = self.select(body, db)?;
+            let types: Vec<String> = r.columns.iter().map(|(_, t)| t.clone()).collect();
+            let values: Vec<Vec<Value>> = r
+                .rows
+                .iter()
+                .map(|row| row.iter().map(|c| match c {
+                    Some(s) => Value::Text(s.clone()),
+                    None => Value::Null,
+                }).collect())
+                .collect();
+            let col_names: Vec<String> = if !cols.is_empty() {
+                cols.clone()
+            } else {
+                r.columns.iter().map(|(n, _)| n.clone()).collect()
+            };
+            cte_tables.push((
+                name.clone(),
+                Table {
+                    name: name.clone(),
+                    columns: col_names
+                        .into_iter()
+                        .zip(types)
+                        .map(|(n, t)| (n, type_from_name(&t), None))
+                        .collect(),
+                    rows: values
+                        .into_iter()
+                        .map(|v| Row { xmin: 0, xmax: 0, values: v })
+                        .collect(),
+                    next_oid: 1,
+                },
+            ));
+        }
+
+        // Resolve IN-subqueries in WHERE BEFORE taking the storage lock —
+        // the sub-executors lock themselves and the lock is not reentrant.
+        let where_resolved = match &sel.where_clause {
+            Some(w) => Some(self.resolve_subqueries(w, db)?),
+            None => None,
+        };
+
         let st = crate::storage::lock(db);
-        let table_cols = sel.from.as_ref().and_then(|t| st.get_table(t)).map(|t| t.columns.clone());
+        let session_ctes: Vec<(String, Table)> = self.session.ctes.clone();
+        let cte_lookup = move |name: &str| {
+            cte_tables
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, t)| t.clone())
+                .or_else(|| session_ctes.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone()))
+        };
+        let table_cols = sel
+            .from
+            .as_ref()
+            .and_then(|t| cte_lookup(t).or_else(|| st.get_table(t).cloned()))
+            .map(|t| t.columns.clone());
 
         // 1. Produce candidate rows (full table rows when FROM is present).
         let (col_names, col_types, rows): (Vec<String>, Vec<String>, Vec<Vec<Value>>) =
             match &sel.from {
                 Some(tname) => {
-                    let table = st
-                        .get_table(tname)
-                        .ok_or_else(|| format!("relation \"{tname}\" does not exist"))?;
+                    let table = match cte_lookup(tname) {
+                        Some(t) => t,
+                        None => st
+                            .get_table(tname)
+                            .cloned()
+                            .ok_or_else(|| format!("relation \"{tname}\" does not exist"))?,
+                    };
                     let visible: Vec<Vec<Value>> = table
                         .rows
                         .iter()
@@ -361,9 +621,9 @@ impl Executor {
                 }
             };
 
-        // 2. WHERE filters full table rows.
+        // 2. WHERE filters full table rows (subqueries pre-resolved above).
         let mut rows = rows;
-        if let Some(w) = &sel.where_clause {
+        if let Some(w) = &where_resolved {
             rows.retain(|vals| {
                 matches!(eval(w, table_cols.as_deref(), Some(vals)), Ok(Value::Bool(true)))
             });
@@ -412,7 +672,8 @@ impl Executor {
         // 6. Projection last.
         match &sel.from {
             Some(tname) => {
-                let table = st.get_table(tname).unwrap();
+                let table = cte_lookup(tname)
+                    .unwrap_or_else(|| st.get_table(tname).cloned().unwrap());
                 let mut items: Vec<(SelectItem, Option<usize>)> = Vec::new();
                 for item in &sel.items {
                     match item {
@@ -469,8 +730,11 @@ impl Executor {
                         (SelectItem::Wildcard, _) => unreachable!(),
                     })
                     .collect();
+                // Window functions: computed over the full filtered row set.
+                let (win_names, win_values) = self.compute_window_fns(&items, table_cols.as_deref().unwrap_or(&[]), &rows)?;
+                let has_window = !win_names.is_empty();
                 let mut out = Vec::new();
-                for vals in &rows {
+                for (ri, vals) in rows.iter().enumerate() {
                     let mut row = Vec::with_capacity(items.len());
                     for (item, idx) in &items {
                         let v = match item {
@@ -484,11 +748,19 @@ impl Executor {
                             }
                             SelectItem::Wildcard => unreachable!(),
                         };
-                        let _ = idx;
                         row.push(v);
+                    }
+                    if has_window {
+                        for wc in &win_values {
+                            row.push(wc[ri].clone());
+                        }
                     }
                     out.push(row);
                 }
+                let mut names = names;
+                let mut types = types;
+                names.extend(win_names.iter().map(|(n, _)| n.clone()));
+                types.extend(win_names.iter().map(|(_, t)| t.clone()));
                 let n = out.len();
                 Ok(QueryResult {
                     columns: names.into_iter().zip(types).collect(),
@@ -512,6 +784,12 @@ impl Executor {
     }
 
     fn delete(&mut self, table: &str, where_clause: Option<&Expr>, db: &Db) -> Result<QueryResult, String> {
+        // Resolve IN-subqueries first — they take the storage lock themselves
+        // (the lock is not reentrant), so this must happen before we lock.
+        let where_resolved = match where_clause {
+            Some(w) => Some(self.resolve_subqueries(w, db)?),
+            None => None,
+        };
         let mut st = crate::storage::lock(db);
         let txn = self.session.txn.unwrap_or_else(|| panic!("no txn"));
         let cols = st.get_table(table).map(|t| t.columns.clone());
@@ -520,7 +798,7 @@ impl Executor {
         let mut count = 0;
         for row in t.rows.iter_mut() {
             let visible = self.session.visible(row);
-            let matches = match where_clause {
+            let matches = match &where_resolved {
                 Some(w) => matches!(eval(w, Some(&cols), Some(&row.values)), Ok(Value::Bool(true))),
                 None => true,
             };
@@ -536,6 +814,7 @@ impl Executor {
         &mut self,
         table: &str,
         assignments: &[(String, Expr)],
+        from: Option<&Vec<(String, Option<String>)>>,
         where_clause: Option<&Expr>,
         db: &Db,
     ) -> Result<QueryResult, String> {
@@ -543,6 +822,54 @@ impl Executor {
         let txn = self.session.txn.unwrap_or_else(|| panic!("no txn"));
         let cols = st.get_table(table).map(|t| t.columns.clone());
         let cols = cols.ok_or_else(|| format!("relation \"{table}\" does not exist"))?;
+        // UPDATE ... FROM: build joined tuples (target row + first FROM table).
+        // FROM items are flattened into extended rows: target cols first, then
+        // each FROM table's cols. WHERE sees the combined tuple.
+        let from_data: Option<Vec<(Vec<(String, DataType, Option<Expr>)>, Vec<Vec<Value>>)>> =
+            match from {
+                Some(items) => {
+                    let mut out = Vec::new();
+                    for (tname, _alias) in items {
+                        let t = st
+                            .get_table(tname)
+                            .cloned()
+                            .ok_or_else(|| format!("relation \"{tname}\" does not exist"))?;
+                        let rows: Vec<Vec<Value>> = t
+                            .rows
+                            .iter()
+                            .filter(|r| self.session.visible(r))
+                            .map(|r| r.values.clone())
+                            .collect();
+                        out.push((t.columns.clone(), rows));
+                    }
+                    Some(out)
+                }
+                None => None,
+            };
+        // Combined "columns" view for expression evaluation
+        let mut combined_cols = cols.clone();
+        let mut from_rows_flat: Vec<Vec<Vec<Value>>> = Vec::new();
+        if let Some(fd) = &from_data {
+            for (fc, _) in fd {
+                combined_cols.extend(fc.clone());
+            }
+            // cartesian product across FROM tables (usually one)
+            let mut acc: Vec<Vec<Vec<Value>>> = vec![Vec::new()];
+            for (_, rows) in fd {
+                let mut next = Vec::new();
+                for base in &acc {
+                    for r in rows {
+                        let mut b = base.clone();
+                        b.push(r.clone());
+                        next.push(b);
+                    }
+                }
+                acc = next;
+            }
+            from_rows_flat = acc;
+        }
+        let _ = &from_rows_flat;
+
         let mut count = 0;
         // Copy-on-write like Postgres: mark old version dead, insert a new
         // version stamped with this txn. Rollback then just clears xmax.
@@ -550,20 +877,56 @@ impl Executor {
         let mut new_rows: Vec<Row> = Vec::new();
         for row in t.rows.iter_mut() {
             let visible = self.session.visible(row);
-            let matches = match where_clause {
-                Some(w) => matches!(eval(w, Some(&cols), Some(&row.values)), Ok(Value::Bool(true))),
-                None => true,
+            // With FROM: inner-join semantics — row must match at least one
+            // FROM row via WHERE on the combined tuple; first match wins
+            // (Postgres: multiple matches are "not readily predictable").
+            let (matches, joined): (bool, Option<Vec<Value>>) = match (&from_data, where_clause) {
+                (Some(_), Some(w)) => {
+                    let mut found = None;
+                    for combo in &from_rows_flat {
+                        // combo: vec of per-table rows; flatten
+                        let mut flat: Vec<Value> = row.values.clone();
+                        for part in combo {
+                            flat.extend(part.iter().cloned());
+                        }
+                        if matches!(eval(w, Some(&combined_cols), Some(&flat)), Ok(Value::Bool(true))) {
+                            found = Some(flat);
+                            break;
+                        }
+                    }
+                    (found.is_some(), found)
+                }
+                (Some(_), None) => {
+                    // no WHERE: cross join — first FROM row wins
+                    let first = from_rows_flat.first().map(|combo| {
+                        let mut flat: Vec<Value> = row.values.clone();
+                        for part in combo {
+                            flat.extend(part.iter().cloned());
+                        }
+                        flat
+                    });
+                    (first.is_some(), first)
+                }
+                (None, Some(w)) => (
+                    matches!(eval(w, Some(&cols), Some(&row.values)), Ok(Value::Bool(true))),
+                    None,
+                ),
+                (None, None) => (true, None),
             };
             if !(visible && matches) {
                 continue;
             }
+            // Evaluation context: joined tuple when FROM present.
+            let eval_cols: &[(String, DataType, Option<Expr>)] =
+                if from_data.is_some() { &combined_cols } else { &cols };
+            let eval_row: &Vec<Value> = joined.as_ref().unwrap_or(&row.values);
             let mut new_vals = row.values.clone();
             for (col, expr) in assignments {
                 let idx = cols
                     .iter()
                     .position(|(n, _, _)| n == col)
                     .ok_or_else(|| format!("column \"{col}\" does not exist"))?;
-                let v = eval(expr, Some(&cols), Some(&row.values))?;
+                let v = eval(expr, Some(eval_cols), Some(eval_row))?;
                 new_vals[idx] = coerce(v, &cols[idx].1)?;
             }
             row.xmax = txn;
@@ -582,6 +945,21 @@ impl Value {
             Value::Int(i) => *i,
             _ => 0,
         }
+    }
+}
+
+/// Map a Postgres type name back to our DataType (for CTE result columns).
+fn type_from_name(name: &str) -> DataType {
+    match name {
+        "int4" | "int" => DataType::Int,
+        "int8" | "bigint" => DataType::BigInt,
+        "float4" | "real" => DataType::Real,
+        "float8" => DataType::Double,
+        "bool" => DataType::Bool,
+        "uuid" => DataType::Uuid,
+        "jsonb" => DataType::Jsonb,
+        "timestamptz" => DataType::TimestampTz,
+        _ => DataType::Text,
     }
 }
 
@@ -818,6 +1196,40 @@ fn eval(
                 Some(e) => eval(e, cols, row),
                 None => Ok(Value::Null),
             }
+        }
+        Expr::In { expr, values, negated, .. } => {
+            // subqueries are pre-resolved into values by resolve_subqueries()
+            let vals = values.as_ref().ok_or("internal: unresolved subquery")?;
+            let v = eval(expr, cols, row)?;
+            // Three-valued logic per Postgres: NULL operand -> NULL; no match
+            // + any NULL in list -> NULL.
+            if v == Value::Null {
+                return Ok(Value::Null);
+            }
+            let mut saw_null = false;
+            let mut found = false;
+            for candidate in vals {
+                let c = eval(candidate, cols, row)?;
+                if c == Value::Null {
+                    saw_null = true;
+                } else if cmp_values(v.clone(), c.clone()) == std::cmp::Ordering::Equal {
+                    found = true;
+                    break;
+                }
+            }
+            let result = if found {
+                true
+            } else if saw_null {
+                return Ok(Value::Null);
+            } else {
+                false
+            };
+            Ok(Value::Bool(if *negated { !result } else { result }))
+        }
+        Expr::WindowFn { .. } => {
+            // Window functions are computed per result-set in select()'s
+            // window pass; eval on a single row cannot compute them.
+            Err("internal: window function reached row eval".into())
         }
         Expr::IsNull { expr, negated } => {
             let v = eval(expr, cols, row)?;

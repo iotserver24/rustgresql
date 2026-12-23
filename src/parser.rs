@@ -94,9 +94,8 @@ impl Parser {
 
     fn parse_statement(&mut self) -> Result<Statement, String> {
         match self.peek() {
-            Token::Ident(kw) if kw == "select" || kw == "values" || kw == "with" => {
-                self.parse_select()
-            }
+            Token::Ident(kw) if kw == "select" || kw == "values" => self.parse_select(),
+            Token::Ident(kw) if kw == "with" => self.parse_with(),
             Token::Ident(kw) if kw == "insert" => self.parse_insert(),
             Token::Ident(kw) if kw == "do" => {
                 // DO $$ ... $$ — procedural block; skip the body entirely.
@@ -613,6 +612,53 @@ impl Parser {
         Ok(Statement::Insert(Insert { table, columns, rows }))
     }
 
+    /// WITH [RECURSIVE] name [(cols)] AS (select) [, ...] before a primary
+    /// statement. Non-recursive only (RECURSIVE accepted, self-refs rejected
+    /// by the executor's name resolution).
+    fn parse_with(&mut self) -> Result<Statement, String> {
+        self.expect_keyword("with")?;
+        self.eat_keyword("recursive"); // accepted; not treated specially
+        let mut ctes = Vec::new();
+        loop {
+            let name = self.parse_ident()?;
+            let cols = if self.eat_symbol('(') {
+                let mut c = vec![self.parse_ident()?];
+                while self.eat_symbol(',') {
+                    c.push(self.parse_ident()?);
+                }
+                self.expect_symbol(')')?;
+                c
+            } else {
+                Vec::new()
+            };
+            self.expect_keyword("as")?;
+            self.eat_keyword("materialized") || self.eat_keyword("not") && self.eat_keyword("materialized");
+            self.expect_symbol('(')?;
+            let body = match self.parse_statement()? {
+                Statement::Select(s) => s,
+                _ => return Err("only SELECT allowed in CTE body (v1)".into()),
+            };
+            self.expect_symbol(')')?;
+            ctes.push((name, cols, Box::new(body)));
+            if self.eat_symbol(',') {
+                continue;
+            }
+            break;
+        }
+        // main statement: SELECT / INSERT / UPDATE / DELETE
+        let mut stmt = self.parse_statement()?;
+        if let Statement::Select(mut sel) = stmt {
+            ctes.extend(sel.ctes.drain(..)); // nested WITH merges (rare)
+            sel.ctes = ctes;
+            return Ok(Statement::Select(sel));
+        }
+        // attach CTEs to INSERT/UPDATE/DELETE via their select-less forms:
+        // wrap: run CTEs then the statement. We express this by a Select
+        // carrying the CTEs is wrong here; instead extend the statement enums.
+        // v1: support CTE + DELETE/UPDATE/INSERT by stashing in a wrapper.
+        Ok(Statement::WithStatement { ctes, body: Box::new(stmt) })
+    }
+
     fn parse_select(&mut self) -> Result<Statement, String> {
         self.expect_keyword("select")?;
         let mut items = Vec::new();        loop {
@@ -678,7 +724,7 @@ impl Parser {
             };
         }
         self.eat_symbol(';');
-        Ok(Statement::Select(Select { items, from, where_clause, order_by, limit, offset }))
+        Ok(Statement::Select(Select { items, from, ctes: Vec::new(), where_clause, order_by, limit, offset }))
     }
 
     fn parse_delete(&mut self) -> Result<Statement, String> {
@@ -802,37 +848,52 @@ impl Parser {
                 }
             }
             Token::Ident(name) => {
-                // function call?
+                // window function: fn(...) OVER ([PARTITION BY ...] [ORDER BY ...])
                 if self.eat_symbol('(') {
-                    if self.eat_symbol(')') {
-                        // zero-arg call: now(), gen_random_uuid()
-                        let mut e = Expr::Function { name, arg: Box::new(Expr::Star) };
-                        while self.peek() == Token::Cast {
-                            self.next();
-                            let ty = self.parse_data_type()?;
-                            e = Expr::Cast { expr: Box::new(e), ty };
-                        }
-                        return Ok(e);
-                    }
-                    // count(*) / sum(*) special case
-                    if self.eat_symbol('*') {
+                    let args = if self.eat_symbol(')') {
+                        Vec::new()
+                    } else if self.eat_symbol('*') {
                         self.expect_symbol(')')?;
-                        return Ok(Expr::Function { name, arg: Box::new(Expr::Star) });
+                        vec![]
+                    } else {
+                        let mut a = vec![self.parse_expr(0)?];
+                        while self.eat_symbol(',') {
+                            a.push(self.parse_expr(0)?);
+                        }
+                        self.expect_symbol(')')?;
+                        a
+                    };
+                    if self.eat_keyword("over") {
+                        self.expect_symbol('(')?;
+                        let mut partition_by = Vec::new();
+                        let mut order_by = Vec::new();
+                        if self.eat_keyword("partition") {
+                            self.expect_keyword("by")?;
+                            loop {
+                                partition_by.push(self.parse_expr(0)?);
+                                if self.eat_symbol(',') {
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                        if self.eat_keyword("order") {
+                            self.expect_keyword("by")?;
+                            loop {
+                                let c = self.parse_ident()?;
+                                let asc = if self.eat_keyword("desc") { false } else { self.eat_keyword("asc"); true };
+                                order_by.push((c, asc));
+                                if self.eat_symbol(',') {
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                        self.expect_symbol(')')?;
+                        return Ok(Expr::WindowFn { name, args, partition_by, order_by });
                     }
-                    // multi-arg: fold args left-to-right with a synthetic
-                    // arg-list node
-                    let mut args = vec![self.parse_expr(0)?];
-                    while self.eat_symbol(',') {
-                        args.push(self.parse_expr(0)?);
-                    }
-                    self.expect_symbol(')')?;
-                    let mut e = Expr::FunctionN { name, args };
-                    while self.peek() == Token::Cast {
-                        self.next();
-                        let ty = self.parse_data_type()?;
-                        e = Expr::Cast { expr: Box::new(e), ty };
-                    }
-                    return Ok(e);
+                    // zero-arg call: now(), gen_random_uuid()
+                    return Ok(Expr::Function { name, arg: Box::new(Expr::Star) });
                 } else if self.peek() == Token::Symbol('.') {
                     self.next();
                     let field = self.parse_ident()?;
@@ -859,9 +920,54 @@ impl Parser {
                     left = Expr::IsNull { expr: Box::new(left), negated };
                     continue;
                 }
+                Token::Ident(kw) if kw == "in" => {
+                    self.next();
+                    self.expect_symbol('(')?;
+                    // subquery or value list
+                    if matches!(self.peek(), Token::Ident(s) if s == "select" || s == "with")
+                        || self.peek() == Token::Ident("select".into())
+                    {
+                        let sub = match self.parse_statement()? {
+                            Statement::Select(s) => s,
+                            _ => return Err("only SELECT allowed in IN (subquery)".into()),
+                        };
+                        self.expect_symbol(')')?;
+                        left = Expr::In { expr: Box::new(left), subquery: Some(Box::new(sub)), values: None, negated: false };
+                    } else {
+                        let mut vals = vec![self.parse_expr(0)?];
+                        while self.eat_symbol(',') {
+                            vals.push(self.parse_expr(0)?);
+                        }
+                        self.expect_symbol(')')?;
+                        left = Expr::In { expr: Box::new(left), subquery: None, values: Some(vals), negated: false };
+                    }
+                    // trailing NOT IN handled by pre-check below; direct NOT after IN is invalid
+                    continue;
+                }
                 Token::Ident(kw) if kw == "not" => {
-                    // NOT here belongs to the caller (NOT NULL constraint,
-                    // NOT IN...) — end this expression.
+                    // NOT IN: peek past 'not' for 'in'
+                    if self.toks.get(self.pos + 1) == Some(&Token::Ident("in".into())) {
+                        self.next(); // not
+                        self.next(); // in
+                        self.expect_symbol('(')?;
+                        if self.peek() == Token::Ident("select".into()) {
+                            let sub = match self.parse_statement()? {
+                                Statement::Select(s) => s,
+                                _ => return Err("only SELECT allowed in IN (subquery)".into()),
+                            };
+                            self.expect_symbol(')')?;
+                            left = Expr::In { expr: Box::new(left), subquery: Some(Box::new(sub)), values: None, negated: true };
+                        } else {
+                            let mut vals = vec![self.parse_expr(0)?];
+                            while self.eat_symbol(',') {
+                                vals.push(self.parse_expr(0)?);
+                            }
+                            self.expect_symbol(')')?;
+                            left = Expr::In { expr: Box::new(left), subquery: None, values: Some(vals), negated: true };
+                        }
+                        continue;
+                    }
+                    // NOT here belongs to the caller (NOT NULL constraint) — end this expression.
                     break;
                 }
                 Token::Symbol('=') => BinOp::Eq,
