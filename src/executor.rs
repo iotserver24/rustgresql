@@ -3328,6 +3328,21 @@ fn eval_aggregate(
                     if non_null.is_empty() {
                         return Ok(Value::Null);
                     }
+                    // Exact decimal accumulation when the column is numeric:
+                    // summing money through f64 loses cents.
+                    if non_null.iter().any(|v| matches!(v, Value::Numeric(_))) {
+                        let mut acc = Decimal { digits: 0, scale: 0 };
+                        for v in &non_null {
+                            let d = match v {
+                                Value::Numeric(d) => *d,
+                                Value::Int(i) => Decimal { digits: *i as i128, scale: 0 },
+                                Value::Float(f) => Decimal::parse(&format_float(*f))?,
+                                o => return Err(format!("sum requires numbers, got {o:?}")),
+                            };
+                            acc = acc.add(d).ok_or("numeric value out of range")?;
+                        }
+                        return Ok(Value::Numeric(acc));
+                    }
                     let mut sum = 0f64;
                     for v in &non_null {
                         sum += as_f64(v)?;
@@ -4104,6 +4119,63 @@ fn arith(l: Value, r: Value, op: BinOp) -> Result<Value, String> {
     if l == Value::Null || r == Value::Null {
         return Ok(Value::Null);
     }
+    // Exact decimal arithmetic whenever a NUMERIC is involved: money must
+    // not pick up binary-float error (0.1 + 0.2 is exactly 0.3).
+    let numeric = matches!(l, Value::Numeric(_)) || matches!(r, Value::Numeric(_));
+    if numeric {
+        let to_dec = |v: &Value| -> Result<Decimal, String> {
+            match v {
+                Value::Numeric(d) => Ok(*d),
+                Value::Int(i) => Ok(Decimal { digits: *i as i128, scale: 0 }),
+                Value::Float(f) => Decimal::parse(&format_float(*f)),
+                Value::Text(s) => Decimal::parse(s),
+                other => Err(format!("expected a number, got {other:?}")),
+            }
+        };
+        let a = to_dec(&l)?;
+        let b = to_dec(&r)?;
+        let res = match op {
+            BinOp::Add => a.add(b),
+            BinOp::Sub => a.sub(b),
+            BinOp::Mul => a.mul(b),
+            BinOp::Div => {
+                if b.digits == 0 {
+                    return Err("division by zero".into());
+                }
+                a.div(b)
+            }
+            BinOp::Mod => {
+                if b.digits == 0 {
+                    return Err("division by zero".into());
+                }
+                a.rem(b)
+            }
+            BinOp::Pow => {
+                // Integer exponent only, like PostgreSQL's numeric ^ int.
+                let e = b.digits;
+                if b.scale != 0 {
+                    return Ok(Value::Float(a.to_f64().powf(b.to_f64())));
+                }
+                let mut acc = Decimal { digits: 1, scale: 0 };
+                let mut n = e.abs();
+                while n > 0 {
+                    acc = acc.mul(a).ok_or("numeric value out of range")?;
+                    n -= 1;
+                }
+                if e < 0 {
+                    let one = Decimal { digits: 1, scale: 0 };
+                    return Ok(Value::Numeric(
+                        one.div(acc).ok_or("numeric value out of range")?,
+                    ));
+                }
+                Some(acc)
+            }
+            _ => None,
+        };
+        return res
+            .map(Value::Numeric)
+            .ok_or_else(|| "numeric value out of range".to_string());
+    }
     let float = matches!(l, Value::Float(_)) || matches!(r, Value::Float(_));
     match (l, r) {
         (Value::Int(a), Value::Int(b)) => Ok(Value::Int(match op {
@@ -4168,6 +4240,7 @@ fn as_f64(v: &Value) -> Result<f64, String> {
     match v {
         Value::Int(i) => Ok(*i as f64),
         Value::Float(f) => Ok(*f),
+        Value::Numeric(d) => Ok(d.to_f64()),
         v => Err(format!("expected a number, got {v:?}")),
     }
 }
@@ -4180,6 +4253,20 @@ pub fn cmp_values(a: Value, b: Value) -> std::cmp::Ordering {
         (Value::Int(a), Value::Float(b)) => (a as f64).partial_cmp(&b).unwrap_or(Ordering::Equal),
         (Value::Float(a), Value::Int(b)) => a.partial_cmp(&(b as f64)).unwrap_or(Ordering::Equal),
         (Value::Float(a), Value::Float(b)) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
+        (Value::Numeric(a), Value::Numeric(b)) => a.cmp_decimal(&b),
+        (Value::Numeric(a), Value::Int(b)) => {
+            a.cmp_decimal(&Decimal { digits: b as i128, scale: 0 })
+        }
+        (Value::Int(a), Value::Numeric(b)) => {
+            Decimal { digits: a as i128, scale: 0 }.cmp_decimal(&b)
+        }
+        (Value::Numeric(a), Value::Float(b)) => a
+            .to_f64()
+            .partial_cmp(&b)
+            .unwrap_or(Ordering::Equal),
+        (Value::Float(a), Value::Numeric(b)) => a
+            .partial_cmp(&b.to_f64())
+            .unwrap_or(Ordering::Equal),
         (Value::Text(a), Value::Text(b)) => a.cmp(&b),
         (Value::Bool(a), Value::Bool(b)) => a.cmp(&b),
         _ => Ordering::Equal,
@@ -4234,6 +4321,56 @@ fn coerce(v: Value, ty: &DataType) -> Result<Value, String> {
         }
         (Value::TimestampTz(t), DataType::Text) => Value::Text(t),
         (Value::TimestampTz(t), DataType::TimestampTz) => Value::TimestampTz(t),
+        // NUMERIC conversions: exact from text/int; a float is expanded with
+        // its shortest round-trip representation rather than the binary noise.
+        (Value::Text(s), DataType::Numeric) => Value::Numeric(Decimal::parse(&s)?),
+        (Value::Int(i), DataType::Numeric) => {
+            Value::Numeric(Decimal { digits: i as i128, scale: 0 })
+        }
+        (Value::Numeric(d), DataType::Numeric) => Value::Numeric(d),
+        (Value::Numeric(d), DataType::Text) => Value::Text(d.to_string()),
+        (Value::Numeric(d), DataType::Double) | (Value::Numeric(d), DataType::Real) => {
+            Value::Float(d.to_f64())
+        }
+        (Value::Float(f), DataType::Numeric) => {
+            Value::Numeric(Decimal::parse(&format_float(f))?)
+        }
+        (Value::Numeric(d), DataType::Int) => {
+            let rounded = Decimal { digits: d.digits, scale: d.scale };
+            let as_int = if rounded.scale == 0 {
+                rounded.digits
+            } else {
+                // Round half away from zero, like PostgreSQL's numeric -> int.
+                let mut q = rounded.digits;
+                let mut drop = rounded.scale;
+                while drop > 0 {
+                    let rem = q % 10;
+                    q /= 10;
+                    if rem.abs() >= 5 {
+                        q += if q < 0 { -1 } else { 1 };
+                    }
+                    drop -= 1;
+                }
+                q
+            };
+            if as_int < i32::MIN as i128 || as_int > i32::MAX as i128 {
+                return Err(format!("integer out of range for int4: {d}"));
+            }
+            Value::Int(as_int as i64)
+        }
+        (Value::Numeric(d), DataType::BigInt) => {
+            let mut q = d.digits;
+            let mut drop = d.scale;
+            while drop > 0 {
+                let rem = q % 10;
+                q /= 10;
+                if rem.abs() >= 5 {
+                    q += if q < 0 { -1 } else { 1 };
+                }
+                drop -= 1;
+            }
+            Value::Int(q as i64)
+        }
         (v, t) => return Err(format!("cannot store {v:?} in column of type {t:?}")),
     })
 }
@@ -4324,6 +4461,7 @@ pub fn format_value(v: Value) -> Option<String> {
         Value::Uuid(u) => Some(u),
         Value::Jsonb(j) => Some(j),
         Value::TimestampTz(t) => Some(t),
+        Value::Numeric(d) => Some(d.to_string()),
     }
 }
 
@@ -4347,6 +4485,7 @@ fn infer_type(v: &Value) -> String {
         Value::Uuid(_) => "uuid".into(),
         Value::Jsonb(_) => "jsonb".into(),
         Value::TimestampTz(_) => "timestamptz".into(),
+        Value::Numeric(_) => "numeric".into(),
     }
 }
 

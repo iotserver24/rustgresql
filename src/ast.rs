@@ -11,6 +11,8 @@ pub enum DataType {
     Uuid,
     Jsonb,
     TimestampTz,
+    /// Exact decimal; scale comes from the value's own precision.
+    Numeric,
 }
 
 impl DataType {
@@ -25,6 +27,7 @@ impl DataType {
             DataType::Uuid => "uuid",
             DataType::Jsonb => "jsonb",
             DataType::TimestampTz => "timestamptz",
+            DataType::Numeric => "numeric",
         }
     }
 }
@@ -94,6 +97,239 @@ pub enum Value {
     /// Timestamp with time zone, stored as UTC in Postgres format
     /// "2026-12-23 09:12:00.123+00".
     TimestampTz(String),
+    /// Exact decimal (NUMERIC/DECIMAL), stored as a scaled integer so money
+    /// values never pick up binary-float error: 0.1 + 0.2 is exactly 0.3.
+    Numeric(Decimal),
+}
+
+/// Fixed-point decimal: `digits` scaled by 10^-`scale`.
+///
+/// i128 gives 38 significant digits, which matches PostgreSQL's NUMERIC
+/// guarantee for the magnitudes application data uses (money, quantities,
+/// rates). Values outside that range are rejected at parse time rather than
+/// silently rounded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd)]
+pub struct Decimal {
+    pub digits: i128,
+    pub scale: u32,
+}
+
+impl Decimal {
+    pub fn parse(s: &str) -> Result<Decimal, String> {
+        let s = s.trim();
+        if s.is_empty() {
+            return Err("invalid input syntax for type numeric: \"\"".into());
+        }
+        let (neg, rest) = match s.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, s.strip_prefix('+').unwrap_or(s)),
+        };
+        if rest.eq_ignore_ascii_case("nan") {
+            return Err("numeric NaN is not supported".into());
+        }
+        // Accept an exponent (1e5, 1.5e-3), as PostgreSQL does.
+        let (mantissa, exp) = match rest.find(['e', 'E']) {
+            Some(i) => {
+                let e: i32 = rest[i + 1..]
+                    .parse()
+                    .map_err(|_| format!("invalid numeric: {s}"))?;
+                (&rest[..i], e)
+            }
+            None => (rest, 0),
+        };
+        let (int_part, frac_part) = match mantissa.split_once('.') {
+            Some((i, f)) => (i, f),
+            None => (mantissa, ""),
+        };
+        if int_part.is_empty() && frac_part.is_empty() {
+            return Err(format!("invalid numeric: {s}"));
+        }
+        if !int_part.bytes().all(|b| b.is_ascii_digit())
+            || !frac_part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(format!("invalid numeric: {s}"));
+        }
+        let mut digits: i128 = 0;
+        for b in int_part.bytes().chain(frac_part.bytes()) {
+            digits = digits
+                .checked_mul(10)
+                .and_then(|d| d.checked_add((b - b'0') as i128))
+                .ok_or_else(|| format!("numeric value out of range: {s}"))?;
+        }
+        let mut scale = frac_part.len() as i32 - exp;
+        if scale < 0 {
+            for _ in 0..(-scale) {
+                digits = digits
+                    .checked_mul(10)
+                    .ok_or_else(|| format!("numeric value out of range: {s}"))?;
+            }
+            scale = 0;
+        }
+        // Keep the literal's own scale: PostgreSQL prints a value stored as
+        // 1.0 back as "1.0", not "1".
+        Ok(Decimal { digits: if neg { -digits } else { digits }, scale: scale as u32 })
+    }
+
+    /// Trim trailing fractional zeros so equal values compare equal
+    /// (1.10 and 1.1 are the same number).
+    fn normalize(&mut self) {
+        while self.scale > 0 && self.digits % 10 == 0 {
+            self.digits /= 10;
+            self.scale -= 1;
+        }
+    }
+
+    fn rescale(&self, scale: u32) -> Option<i128> {
+        if self.scale == scale {
+            return Some(self.digits);
+        }
+        if self.scale < scale {
+            let mut d = self.digits;
+            for _ in 0..(scale - self.scale) {
+                d = d.checked_mul(10)?;
+            }
+            Some(d)
+        } else {
+            // Losing digits: PostgreSQL rounds half away from zero.
+            let mut d = self.digits;
+            let drop = self.scale - scale;
+            for _ in 0..drop {
+                let rem = d % 10;
+                d /= 10;
+                if rem.abs() >= 5 {
+                    d += if d < 0 { -1 } else { 1 };
+                }
+            }
+            Some(d)
+        }
+    }
+
+    pub fn add(self, other: Decimal) -> Option<Decimal> {
+        let scale = self.scale.max(other.scale);
+        let a = self.rescale(scale)?;
+        let b = other.rescale(scale)?;
+        Some(Decimal { digits: a.checked_add(b)?, scale })
+    }
+
+    pub fn sub(self, other: Decimal) -> Option<Decimal> {
+        let scale = self.scale.max(other.scale);
+        let a = self.rescale(scale)?;
+        let b = other.rescale(scale)?;
+        Some(Decimal { digits: a.checked_sub(b)?, scale })
+    }
+
+    pub fn mul(self, other: Decimal) -> Option<Decimal> {
+        Some(Decimal {
+            digits: self.digits.checked_mul(other.digits)?,
+            scale: self.scale + other.scale,
+        })
+    }
+
+    /// Numeric division with PostgreSQL's result scale.
+    ///
+    /// value = a.digits/10^s1 ÷ b.digits/10^s2, computed at scale `rscale`
+    /// where rscale = 16 - 4*floor(log10|q| / 4), floored at the operands'
+    /// own scales. That reproduces PostgreSQL: 10.00/4 -> 16 places,
+    /// 1/3 and 1.5/2.5 -> 20, 100/7 -> 16.
+    pub fn div(self, other: Decimal) -> Option<Decimal> {
+        if other.digits == 0 {
+            return None;
+        }
+        const MIN_SIG: i32 = 16;
+        // Approximate magnitude to pick the scale, then make it exact below.
+        let approx = if other.to_f64() == 0.0 {
+            0.0
+        } else {
+            self.to_f64() / other.to_f64()
+        };
+        let bweight = if approx == 0.0 || !approx.is_finite() {
+            0
+        } else {
+            (approx.abs().log10() / 4.0).floor() as i32
+        };
+        let mut rscale = MIN_SIG - 4 * bweight;
+        rscale = rscale.max(self.scale as i32).max(other.scale as i32).max(0);
+
+        // digits = round(a.digits * 10^(s2 + rscale) / (b.digits * 10^s1))
+        let mut num = self.digits;
+        for _ in 0..(other.scale as i32 + rscale) {
+            num = num.checked_mul(10)?;
+        }
+        let mut den = other.digits;
+        for _ in 0..self.scale {
+            den = den.checked_mul(10)?;
+        }
+        let mut q = num.checked_div(den)?;
+        let rem = num.checked_rem(den)?;
+        // Round half away from zero.
+        if rem.abs().saturating_mul(2) >= den.abs() {
+            q += if (q < 0) != (rem < 0) { -1 } else { 1 };
+        }
+        Some(Decimal { digits: q, scale: rscale as u32 })
+    }
+
+    pub fn rem(self, other: Decimal) -> Option<Decimal> {
+        if other.digits == 0 {
+            return None;
+        }
+        let scale = self.scale.max(other.scale);
+        let a = self.rescale(scale)?;
+        let b = other.rescale(scale)?;
+        Some(Decimal { digits: a % b, scale })
+    }
+
+    pub fn neg(self) -> Decimal {
+        Decimal { digits: -self.digits, scale: self.scale }
+    }
+
+    pub fn to_f64(self) -> f64 {
+        self.digits as f64 / 10f64.powi(self.scale as i32)
+    }
+
+    pub fn cmp_decimal(&self, other: &Decimal) -> std::cmp::Ordering {
+        let scale = self.scale.max(other.scale);
+        match (self.rescale(scale), other.rescale(scale)) {
+            (Some(a), Some(b)) => a.cmp(&b),
+            // Out-of-range rescale: fall back to float comparison.
+            _ => self
+                .to_f64()
+                .partial_cmp(&other.to_f64())
+                .unwrap_or(std::cmp::Ordering::Equal),
+        }
+    }
+}
+
+impl std::fmt::Display for Decimal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.scale == 0 {
+            return write!(f, "{}", self.digits);
+        }
+        let neg = self.digits < 0;
+        let mag = self.digits.unsigned_abs().to_string();
+        let scale = self.scale as usize;
+        let padded = if mag.len() <= scale {
+            format!("{}{}", "0".repeat(scale - mag.len() + 1), mag)
+        } else {
+            mag
+        };
+        let split = padded.len() - scale;
+        let out = format!("{}.{}", &padded[..split], &padded[split..]);
+        if neg {
+            write!(f, "-{out}")
+        } else {
+            write!(f, "{out}")
+        }
+    }
+}
+
+impl std::hash::Hash for Decimal {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Normalised values hash by their canonical form.
+        let mut d = *self;
+        d.normalize();
+        d.digits.hash(state);
+        d.scale.hash(state);
+    }
 }
 
 impl std::hash::Hash for Value {
@@ -106,6 +342,7 @@ impl std::hash::Hash for Value {
             Value::Text(s) | Value::Uuid(s) | Value::Jsonb(s) | Value::TimestampTz(s) => {
                 s.hash(state)
             }
+            Value::Numeric(d) => d.hash(state),
             Value::Bool(b) => b.hash(state),
         }
     }
@@ -137,6 +374,13 @@ impl Ord for Value {
             (Value::Jsonb(a), Value::Jsonb(b)) => a.cmp(b),
             (Value::TimestampTz(a), Value::TimestampTz(b)) => a.cmp(b),
             (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+            (Value::Numeric(a), Value::Numeric(b)) => a.cmp_decimal(b),
+            (Value::Numeric(a), Value::Int(b)) => {
+                a.cmp_decimal(&Decimal { digits: *b as i128, scale: 0 })
+            }
+            (Value::Int(a), Value::Numeric(b)) => {
+                Decimal { digits: *a as i128, scale: 0 }.cmp_decimal(b)
+            }
             // mixed types: order by discriminant (stable, total)
             (a, b) => discriminant_rank(a).cmp(&discriminant_rank(b)),
         }
@@ -156,6 +400,7 @@ fn discriminant_rank(v: &Value) -> u8 {
         Value::Int(_) => 2,
         Value::Float(_) => 3,
         Value::Text(_) => 4,
+        Value::Numeric(_) => 6,
         Value::Uuid(_) => 5,
         Value::Jsonb(_) => 6,
         Value::TimestampTz(_) => 7,

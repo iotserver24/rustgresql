@@ -384,7 +384,7 @@ impl Parser {
                 self.eat_keyword("precision");
                 DataType::Double
             }
-            "decimal" | "numeric" => DataType::Double,
+            "decimal" | "numeric" => DataType::Numeric,
             "text" | "varchar" | "char" | "character" | "string" => DataType::Text,
             "bool" | "boolean" => DataType::Bool,
             "uuid" => DataType::Uuid,
@@ -1390,9 +1390,22 @@ impl Parser {
     fn parse_expr(&mut self, min_prec: u8) -> Result<Expr, String> {
         let mut left = match self.next() {
             Token::Int(n) => Expr::Literal(Value::Int(n)),
-            Token::Number(s) => Expr::Literal(Value::Float(
-                s.parse().map_err(|_| format!("bad number: {s}"))?,
-            )),
+            Token::Number(s) => {
+                // A decimal literal with more significant digits than f64 can
+                // hold becomes an exact NUMERIC, as in PostgreSQL; otherwise it
+                // stays a float so `1.5 + 1.5` prints 3.0.
+                let sig = s.chars().filter(|c| c.is_ascii_digit()).count();
+                if sig > 15 {
+                    Expr::Literal(Value::Numeric(
+                        crate::ast::Decimal::parse(&s)
+                            .map_err(|e| format!("bad number: {e}"))?,
+                    ))
+                } else {
+                    Expr::Literal(Value::Float(
+                        s.parse().map_err(|_| format!("bad number: {s}"))?,
+                    ))
+                }
+            }
             Token::Str(s) => {
                 let mut e = Expr::Literal(Value::Text(s));
                 // immediate cast: '...'::type

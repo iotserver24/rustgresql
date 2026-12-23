@@ -136,3 +136,25 @@ INSERT INTO agg VALUES ('a', 1), ('a', 2), ('b', 3), (NULL, 4);
 SELECT g, count(*), sum(v) FROM agg GROUP BY g ORDER BY g;
 SELECT count(*) FROM agg;
 SELECT count(v) FROM agg;
+
+---
+
+-- NUMERIC: exact decimal arithmetic, not binary float
+CREATE TABLE num1 (id int, amount numeric);
+INSERT INTO num1 VALUES (1, 19.99), (2, 0.01), (3, 1234567890123456789.55);
+SELECT amount FROM num1 ORDER BY id;
+SELECT sum(amount) FROM num1;
+SELECT 0.1::numeric + 0.2::numeric;
+SELECT 1.005::numeric * 3;
+SELECT 10.00::numeric / 4;
+SELECT 1::numeric / 3;
+SELECT 1.5::numeric / 2.5;
+
+---
+
+-- NUMERIC: division by zero errors, comparison across scales
+CREATE TABLE num2 (a numeric);
+INSERT INTO num2 VALUES (1.0);
+SELECT a = 1.00 FROM num2;
+SELECT 1::numeric / 0;
+SELECT * FROM num2 ORDER BY a;

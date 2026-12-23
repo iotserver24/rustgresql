@@ -714,3 +714,46 @@ fn scalar_functions_and_operators() {
     let tags = td.exec("SELECT initcap('hello world');");
     assert_eq!(tags[0], "SELECT 1 | [[Some(\"Hello World\")]]");
 }
+
+#[test]
+fn numeric_is_exact_not_float() {
+    let mut td = TestDb::new();
+    // The classic float error must not appear: numeric is an exact decimal.
+    let tags = td.exec("SELECT 0.1::numeric + 0.2::numeric;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"0.3\")]]");
+    // Money-style multiplication stays exact.
+    let tags = td.exec("SELECT 1.005::numeric * 3;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"3.015\")]]");
+    // Values beyond f64's 15-16 significant digits survive.
+    let tags = td.exec("SELECT 1234567890123456789.55 * 2;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"2469135780246913579.10\")]]");
+    // PostgreSQL's division scale rule.
+    let tags = td.exec("SELECT 10.00::numeric / 4;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"2.5000000000000000\")]]");
+    let tags = td.exec("SELECT 1::numeric / 3;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"0.33333333333333333333\")]]");
+    let tags = td.exec("SELECT 1.5::numeric / 2.5;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"0.60000000000000000000\")]]");
+    // Equal values with different scale are equal.
+    let tags = td.exec("SELECT 1.0::numeric = 1.00::numeric;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"t\")]]");
+    // Division by zero is an error, not infinity.
+    let bad = parser::parse("SELECT 1::numeric / 0;").unwrap();
+    assert!(td.ex.execute(&bad[0], &td.db).is_err());
+}
+
+#[test]
+fn numeric_column_stores_exactly() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE money (id int, amount numeric);");
+    td.exec("INSERT INTO money VALUES (1, 19.99), (2, 0.01), (3, 1234567890123456789.55);");
+    let tags = td.exec("SELECT amount FROM money ORDER BY id;");
+    assert_eq!(
+        tags[0],
+        "SELECT 3 | [[Some(\"19.99\")], [Some(\"0.01\")], [Some(\"1234567890123456789.55\")]]"
+    );
+    // Summing money must not drift. The expected value is PostgreSQL 18's
+    // own answer for these inputs.
+    let tags = td.exec("SELECT sum(amount) FROM money;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"1234567890123456809.55\")]]");
+}

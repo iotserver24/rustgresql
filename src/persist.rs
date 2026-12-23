@@ -27,6 +27,8 @@ fn quote_value(v: &Value) -> String {
         Value::Uuid(s) => format!("'{s}'::uuid"),
         Value::Jsonb(s) => format!("'{}'::jsonb", s.replace('\'', "''")),
         Value::TimestampTz(s) => format!("'{s}'::timestamptz"),
+        // Explicit numeric typing keeps the exact scale on replay.
+        Value::Numeric(d) => format!("'{d}'::numeric"),
     }
 }
 
@@ -41,6 +43,7 @@ fn type_name(t: &DataType) -> String {
         DataType::Uuid => "uuid".into(),
         DataType::Jsonb => "jsonb".into(),
         DataType::TimestampTz => "timestamptz".into(),
+        DataType::Numeric => "numeric".into(),
     }
 }
 
