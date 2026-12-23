@@ -2,7 +2,7 @@
 
 A PostgreSQL-compatible database engine written in Rust — same wire protocol, same semantics, new architecture built for speed.
 
-## Status: v0.1 (working prototype)
+## Status: v0.2 (working prototype, real-schema compatible)
 
 `psql` connects and runs real SQL:
 
@@ -35,9 +35,74 @@ test=> SELECT * FROM users WHERE id >= 2 ORDER BY id DESC;
 - `ORDER BY`, `LIMIT`/`OFFSET`, column aliases, type coercion with Postgres semantics
 - **Drizzle migrations: 61/61 pass** against the real Anisurge app schema
 
-## What's next
+## Benchmarks (vs PostgreSQL 18.7, measured — not estimated)
 
-GROUP BY/HAVING, JOINs, prepared statements, UNIQUE + index enforcement, foreign keys, WAL crash recovery, then the performance work: vectorized execution and io_uring-based I/O.
+Methodology: both servers on the same machine, real `psql` clients over the real wire protocol, byte-for-byte output diffing, zero errors required. Benchmarks live in `scripts/` and are re-runnable.
+
+**Fair benchmark** — 500 queries over **one persistent connection** (2,000-row table: DDL + 8 batched inserts + 200 `count(*)` + 200 filtered/ordered selects + 100 updates). This measures the *engine*, because `psql` process startup (~30–40 ms per invocation) dominates naive per-command benchmarks:
+
+| Engine | Total | Per query | Errors | Output |
+|---|---|---|---|---|
+| **rustgres v0.2** | 1,003 ms | 2.0 ms | 0 | identical to PG |
+| PostgreSQL 18.7 | **271 ms** | **0.54 ms** | 0 | reference |
+| Gap | 3.7x | | | |
+
+**Connection setup** (the classic 40 ms Nagle/delayed-ACK trap — fixed here the same way libpq always did it):
+
+| Phase | rustgres | PostgreSQL 18 |
+|---|---|---|
+| TCP connect | 3.8 ms | 0.1 ms |
+| Startup → ReadyForQuery | **0.3 ms** | 2.8 ms |
+| **Total handshake** | **4.1 ms** | **3.2 ms** |
+
+**Memory** (RSS during the fair benchmark):
+
+| rustgres | PostgreSQL 18 |
+|---|---|
+| **~31 MB** | ~40+ MB (shared_buffers etc.) |
+
+**Progression** — every optimization is measured against the same workload:
+
+| Version | Time (naive bench) | Change |
+|---|---|---|
+| v0.1 debug | 746 ms | baseline |
+| v0.1 + TCP_NODELAY + batched writes | 69 ms | **10.8x** (removed 40 ms Nagle stall per message batch + per-row syscalls) |
+| v0.2 (fair bench adopted) | 1,003 ms vs 271 ms | honest measurement adopted; 3.7x gap is the new target |
+
+**Where the remaining 3.7x goes** (profiled): every query is re-parsed and re-planned from scratch (no prepared statements / plan cache), every scan is a full table scan (no indexes), and the executor evaluates row-at-a-time (no vectorization). Each of these is a measurable next step.
+
+## Advantages of the architecture
+
+- **No process-per-connection** — Postgres forks an OS process per connection; rustgres uses async tasks (tokio), so 10k idle connections cost kilobytes, not gigabytes.
+- **Memory safety without the C footguns** — the entire engine is safe Rust; the bug classes that made Postgres history (buffer overruns, use-after-free in the planner) are unrepresentable.
+- **Thin wire layer** — responses batched into single writes; no catalog lookups during connection setup (Postgres reads ~239 catalog pages on a fresh connection).
+- **In-memory MVCC with copy-on-write** — no VACUUM needed, no bloat, no autovacuum storms.
+
+## Roadmap
+
+**Phase 1 — Compatibility (done ✅):** wire protocol, core SQL, real-schema migrations 61/61, CI on every push.
+
+**Phase 2 — Performance (in progress 🚧):** target ≥3x faster than PostgreSQL
+- [ ] Prepared statements: parse/plan once, execute many (extended protocol with real Bind params)
+- [ ] Index structures: B-tree with unique enforcement (indexed lookups are where PG still wins big)
+- [ ] GROUP BY / HAVING / JOINs (hash + nested loop)
+- [ ] Vectorized execution: operate on column batches, not row-at-a-time
+- [ ] Statement-plan cache keyed by query text
+
+**Phase 3 — Code quality (planned):** target >80% test coverage
+- [ ] Differential fuzzing vs real Postgres (SQLancer / sqllogictest corpus)
+- [ ] Remove dead code, dedupe parser/executor paths
+- [ ] Benchmark suite in CI (regression gate on every commit)
+
+**Phase 4 — Release 1.0.0 (planned):**
+- [ ] Docker image (multi-stage build, scratch/distroless final layer)
+- [ ] WAL + crash recovery (durability before the 1.0 tag)
+- [ ] On-disk storage (currently in-memory)
+
+**Phase 5 — SQL→Rust native compilation (the 8x goal):**
+- [ ] AOT compiler: turn an app's SQL queries into typed Rust functions at build time — no parser, no planner, no dynamic dispatch on the hot path
+- [ ] Highest concurrency (thread-per-core, shared-nothing), lowest RAM, lowest CPU
+- [ ] 0-error target: differential-tested against PostgreSQL continuously
 
 ## Building
 
