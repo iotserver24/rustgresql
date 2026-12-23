@@ -1462,7 +1462,16 @@ impl Parser {
                 };
                 // Recognised actions must be parsed before the generic
                 // skip-to-boundary consumes their tokens.
-                if name == "attach"
+                if name == "owner" {
+                    self.next();
+                    self.expect_keyword("to")?;
+                    let role = self.parse_ident()?;
+                    actions.push(AlterAction::Owner { role });
+                    if self.eat_symbol(',') {
+                        continue;
+                    }
+                    break;
+                } else if name == "attach"
                     && matches!(self.peek_nth(1), Token::Ident(k) if k == "partition")
                 {
                     self.next(); // attach

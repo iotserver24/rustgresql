@@ -71,6 +71,9 @@ pub enum AlterAction {
     AttachPartition { child: String, bound: crate::ast::PartitionBound },
     /// ALTER TABLE parent DETACH PARTITION child
     DetachPartition { child: String },
+    /// ALTER TABLE name OWNER TO role. Roles are not a separate catalog yet;
+    /// the statement succeeds and the recorded owner stays the bootstrap role.
+    Owner { role: String },
     /// DROP CONSTRAINT [IF EXISTS] name
     DropConstraint { name: String, if_exists: bool },
     /// Anything we parse but cannot apply (ENABLE TRIGGER, OWNER TO, ...).

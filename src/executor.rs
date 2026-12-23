@@ -1015,6 +1015,11 @@ impl Executor {
                     let mut st = crate::storage::lock(db);
                     st.partition_of.remove(child);
                 }
+                AlterAction::Owner { .. } => {
+                    if crate::storage::lock(db).get_table(&at.table).is_none() {
+                        return Err(format!("relation \"{}\" does not exist", at.table));
+                    }
+                }
                 AlterAction::Unsupported { sql } => {
                     return Err(format!("ALTER TABLE {sql} is not supported"));
                 }
@@ -6042,6 +6047,8 @@ fn eval(
                     "current_schema" => Ok(Value::Text("public".into())),
                     "current_user" | "session_user" => Ok(Value::Text("postgres".into())),
                     "pg_backend_pid" => Ok(Value::Int(std::process::id() as i64)),
+                    "getdatabaseencoding" => Ok(Value::Text("UTF8".into())),
+                    "pg_numa_available" => Ok(Value::Bool(false)),
                     o => Err(format!("function {o} does not exist")),
                 };
             }
@@ -6196,6 +6203,9 @@ fn eval(
                     Value::Null => Value::Null,
                     o => return Err(format!("function {name} requires text, got {o:?}")),
                 }),
+                "pg_relation_size" | "pg_table_size" | "pg_indexes_size" | "pg_total_relation_size" => {
+                    Ok(Value::Int(0))
+                }
                 _ => Err(format!("function {name} does not exist")),
             }
         }
@@ -6622,6 +6632,26 @@ fn eval(
                     }
                     _ => Value::Null,
                 }),
+                "pg_notify" => Ok(Value::Null),
+                "pg_input_is_valid" => {
+                    let text = match vals.first() {
+                        Some(Value::Text(s)) => s.as_str(),
+                        Some(Value::Null) | None => return Ok(Value::Bool(false)),
+                        Some(o) => return Ok(Value::Bool(!format!("{o:?}").is_empty())),
+                    };
+                    let ty = match vals.get(1) {
+                        Some(Value::Text(s)) => s.to_ascii_lowercase(),
+                        _ => return Ok(Value::Bool(false)),
+                    };
+                    let ok = match ty.as_str() {
+                        "integer" | "int" | "int4" | "int8" | "bigint" => text.parse::<i64>().is_ok(),
+                        "boolean" | "bool" => matches!(text, "true" | "false" | "t" | "f"),
+                        "text" | "varchar" | "name" => true,
+                        "numeric" => text.parse::<f64>().is_ok() || text.eq_ignore_ascii_case("nan"),
+                        _ => !text.is_empty(),
+                    };
+                    Ok(Value::Bool(ok))
+                }
                 _ => Err(format!("function {name} does not exist")),
             }
         }

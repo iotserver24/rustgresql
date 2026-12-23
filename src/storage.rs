@@ -391,6 +391,12 @@ impl Storage {
                             Value::Bool(false), // attnotnull: derived separately
                             Value::Bool(false), // attisdropped
                             Value::Int(0),      // attndims
+                            // attstorage: 'p' plain for fixed types, 'x' extended for the rest.
+                            Value::Text(match cty {
+                                DataType::Int | DataType::BigInt | DataType::Real
+                                | DataType::Double | DataType::Bool | DataType::Numeric => "p".into(),
+                                _ => "x".into(),
+                            }),
                         ]);
                     }
                 }
@@ -403,6 +409,7 @@ impl Storage {
                         ("attnotnull", "bool"),
                         ("attisdropped", "bool"),
                         ("attndims", "int2"),
+                        ("attstorage", "text"),
                     ],
                     rows,
                 )

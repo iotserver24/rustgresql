@@ -901,3 +901,11 @@ ALTER TABLE ap ATTACH PARTITION ap_lo FOR VALUES FROM (0) TO (10);
 INSERT INTO ap VALUES (5);
 SELECT v FROM ap;
 SELECT v FROM ap_lo;
+
+---
+
+-- Builtins the official suite calls before any real work
+SELECT getdatabaseencoding();
+CREATE TABLE own_t (own_id int);
+ALTER TABLE own_t OWNER TO postgres;
+SELECT attstorage FROM pg_attribute WHERE attname = 'own_id';
