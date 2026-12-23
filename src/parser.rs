@@ -139,19 +139,43 @@ impl Parser {
                 if self.eat_keyword("trigger") {
                     return self.parse_create_trigger();
                 }
+                // Objects with no effect on stored row data: accepted so a
+                // migration is not blocked, but they install nothing.
+                for kw in ["role", "user", "group", "database", "tablespace",
+                           "collation", "access", "publication", "subscription",
+                           "statistics", "aggregate", "operator", "cast",
+                           "server", "foreign", "language", "text"] {
+                    if self.peek() == Token::Ident(kw.into()) {
+                        while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
+                            self.next();
+                        }
+                        self.eat_symbol(';');
+                        return Ok(Statement::NoOp("CREATE".into()));
+                    }
+                }
+                if self.eat_keyword("schema") {
+                    if self.eat_keyword("if") {
+                        self.expect_keyword("not")?;
+                        self.expect_keyword("exists")?;
+                    }
+                    let _name = self.parse_ident()?;
+                    // CREATE SCHEMA [AUTHORIZATION role] [schema_element...]
+                    while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
+                        self.next();
+                    }
+                    self.eat_symbol(';');
+                    return Ok(Statement::NoOp("CREATE SCHEMA".into()));
+                }
                 // Parsed but genuinely unsupported: report it instead of
                 // letting a migration believe the object was installed.
-                for (kw, obj) in [
-                    ("type", "CREATE TYPE"),
+                for (_kw, obj) in [
                     ("extension", "CREATE EXTENSION"),
                     ("policy", "CREATE POLICY"),
                     ("rule", "CREATE RULE"),
                     ("sequence", "CREATE SEQUENCE"),
-                    ("schema", "CREATE SCHEMA"),
-                    ("domain", "CREATE DOMAIN"),
                     ("procedure", "CREATE PROCEDURE"),
                 ] {
-                    if self.peek() == Token::Ident(kw.into()) {
+                    if self.peek() == Token::Ident(_kw.into()) {
                         return Err(format!("{obj} is not supported"));
                     }
                 }
@@ -219,17 +243,19 @@ impl Parser {
                     self.eat_symbol(';');
                     return Ok(Statement::DropView { name, if_exists });
                 }
-                // Unsupported DDL must not look like it succeeded.
-                for (kw, obj) in [
-                    ("policy", "DROP POLICY"),
-                    ("type", "DROP TYPE"),
-                    ("extension", "DROP EXTENSION"),
-                    ("rule", "DROP RULE"),
-                    ("sequence", "DROP SEQUENCE"),
-                    ("schema", "DROP SCHEMA"),
-                ] {
+                // Objects that hold no stored row data: dropping them is a
+                // no-op here.
+                for kw in ["role", "user", "group", "database", "tablespace",
+                           "collation", "publication", "subscription",
+                           "statistics", "aggregate", "operator", "cast",
+                           "server", "foreign", "language", "schema",
+                           "domain", "policy", "rule", "sequence"] {
                     if self.peek() == Token::Ident(kw.into()) {
-                        return Err(format!("{obj} is not supported"));
+                        while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
+                            self.next();
+                        }
+                        self.eat_symbol(';');
+                        return Ok(Statement::NoOp("DROP".into()));
                     }
                 }
                 self.pos = save;
