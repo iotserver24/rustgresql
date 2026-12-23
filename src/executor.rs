@@ -1816,6 +1816,31 @@ impl Executor {
             let eval_cols: &[(String, DataType, Option<Expr>)] =
                 if from_data.is_some() { &combined_cols } else { &cols };
             let eval_row: &Vec<Value> = joined.as_ref().unwrap_or(&row.values);
+            // In-place when no explicit-transaction snapshot can still need
+            // the old version: statements are serialized by the storage lock,
+            // so the only consumers of old versions are open explicit txns
+            // (counted by open_snapshots). Autocommit statements never revisit
+            // the old version once this statement completes. In-place writes
+            // assign columns directly — no full-row clone.
+            let in_place = snapshots == 0 && from_data.is_none();
+            if in_place {
+                // Stage new values in a small vec (assignments are few) so the
+                // eval borrow of row.values ends before mutation.
+                let mut staged: Vec<(usize, Value)> = Vec::with_capacity(assignments.len());
+                for (col, expr) in assignments {
+                    let idx = cols
+                        .iter()
+                        .position(|(n, _, _)| n == col)
+                        .ok_or_else(|| format!("column \"{col}\" does not exist"))?;
+                    let v = eval(expr, Some(eval_cols), Some(eval_row))?;
+                    staged.push((idx, coerce(v, &cols[idx].1)?));
+                }
+                for (idx, v) in staged {
+                    row.values[idx] = v;
+                }
+                count += 1;
+                continue;
+            }
             let mut new_vals = row.values.clone();
             for (col, expr) in assignments {
                 let idx = cols
@@ -1824,17 +1849,6 @@ impl Executor {
                     .ok_or_else(|| format!("column \"{col}\" does not exist"))?;
                 let v = eval(expr, Some(eval_cols), Some(eval_row))?;
                 new_vals[idx] = coerce(v, &cols[idx].1)?;
-            }
-            // In-place when no explicit-transaction snapshot can still need
-            // the old version: statements are serialized by the storage lock,
-            // so the only consumers of old versions are open explicit txns
-            // (counted by open_snapshots). Autocommit statements never revisit
-            // the old version once this statement completes.
-            let in_place = snapshots == 0;
-            if in_place {
-                row.values = new_vals;
-                count += 1;
-                continue;
             }
             row.xmax = txn;
             new_rows.push(Row { xmin: txn, xmax: 0, values: new_vals });

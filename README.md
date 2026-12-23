@@ -52,20 +52,19 @@ Methodology: both servers on the same machine, real `psql` clients over the real
 
 | Class | rustgres | PostgreSQL 18 | Winner |
 |---|---|---|---|
-| DDL (create + inserts + index) | **33 ms** | 48 ms | rustgres 1.45x |
-| INSERTs | **27 ms** | 51 ms | **rustgres 1.9x** |
-| count(*) | **34 ms** | 54 ms | rustgres 1.6x |
-| filtered SELECTs | **62 ms** | 71 ms | rustgres 1.15x |
-| UPDATEs | **137 ms** | 139 ms | ~parity |
-| **All classes combined** | **293 ms** | **363 ms** | **rustgres 1.24x** |
+| DDL (create + inserts + index) | ~33 ms | ~45 ms | rustgres 1.4x |
+| INSERTs | **34 ms** | 47 ms | rustgres 1.4x |
+| count(*) | **35 ms** | 51 ms | rustgres 1.5x |
+| filtered SELECTs | **64 ms** | 59 ms | ~parity |
+| UPDATEs | **43 ms** | 124 ms | **rustgres 2.9x** |
 
 **Fair benchmark** — 500 queries over **one persistent connection** (2,000-row table: DDL + 8 batched inserts + 200 `count(*)` + 200 filtered/ordered selects + 100 updates). Measures the *engine* under a mixed read/write load — `psql` process startup (~30–40 ms per invocation) dominates naive per-command benchmarks:
 
 | Engine | Total | Per query | Errors | RSS |
 |---|---|---|---|---|
-| **rustgres v0.4** | **149 ms** | **0.30 ms** | 0 | **4.1 MB** |
-| PostgreSQL 18.7 | 307 ms | 0.61 ms | 0 | ~40 MB |
-| Gap | **2.06x faster** | | | **~10x less** |
+| **rustgres v0.4** | **149–178 ms** | **0.30–0.36 ms** | 0 | **3.9–4.1 MB** |
+| PostgreSQL 18.7 | 293–307 ms | 0.59–0.61 ms | 0 | ~40 MB |
+| Gap | **1.65–2.06x faster** | | | **~10x less** |
 
 The 100 UPDATEs hit 1,000 rows each; rustgres runs them in place when no explicit transaction holds an older snapshot (MVCC-correct — explicit transactions force copy-on-write), so dead-version cleanup never dominates the run.
 
