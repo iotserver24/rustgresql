@@ -11,10 +11,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       clang cmake protobuf-compiler zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# The runtime PATH does not inherit ENV, and rustup proxies need RUSTUP_HOME.
-# Link the real toolchain binaries so rustc/cargo work with no env at all.
-RUN TC=$(rustc --print sysroot)/bin \
- && for f in "$TC"/*; do ln -sf "$f" "/usr/local/bin/$(basename "$f")"; done
+# The base image's toolchain ships without rustfmt/clippy; add them (full path:
+# ENV PATH is not applied to RUN steps) before linking so they get linked too.
+RUN /usr/local/cargo/bin/rustup component add rustfmt clippy
+# E2B's builder does not apply ENV PATH to RUN steps, and rustup proxies need
+# RUSTUP_HOME. Link the real toolchain binaries so rustc/cargo work with no env.
+RUN for f in /usr/local/rustup/toolchains/*/bin/*; do \
+      ln -sf "$f" "/usr/local/bin/$(basename "$f")"; \
+    done
 RUN { \
       echo 'export RUSTUP_HOME=/usr/local/rustup'; \
       echo 'export CARGO_HOME=/usr/local/cargo'; \
