@@ -498,6 +498,10 @@ pub enum Expr {
     DistinctAgg { name: String, arg: Box<Expr> },
     /// aggregate FILTER (WHERE cond): the aggregate sees only matching rows.
     FilterAgg { agg: Box<Expr>, cond: Box<Expr> },
+    /// EXTRACT(field FROM source) — field is the SQL keyword name.
+    Extract { field: String, source: Box<Expr> },
+    /// date_trunc(unit, source)
+    DateTrunc { unit: String, source: Box<Expr> },
     Cast { expr: Box<Expr>, ty: DataType },
     Case {
         branches: Vec<(Expr, Expr)>,

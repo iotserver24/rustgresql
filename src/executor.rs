@@ -1927,6 +1927,14 @@ impl Executor {
                 name: name.clone(),
                 arg: Box::new(self.resolve_subqueries(arg, db)?),
             }),
+            Expr::Extract { field, source } => Ok(Expr::Extract {
+                field: field.clone(),
+                source: Box::new(self.resolve_subqueries(source, db)?),
+            }),
+            Expr::DateTrunc { unit, source } => Ok(Expr::DateTrunc {
+                unit: unit.clone(),
+                source: Box::new(self.resolve_subqueries(source, db)?),
+            }),
             Expr::FunctionN { name, args } => Ok(Expr::FunctionN {
                 name: name.clone(),
                 args: args
@@ -3817,6 +3825,9 @@ fn expr_needs_correlation(e: &Expr, prefixes: &[String]) -> bool {
         }
         Expr::FunctionN { args, .. } => args.iter().any(|a| expr_needs_correlation(a, prefixes)),
         Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => expr_needs_correlation(expr, prefixes),
+        Expr::Extract { source, .. } | Expr::DateTrunc { source, .. } => {
+            expr_needs_correlation(source, prefixes)
+        }
         Expr::Case { branches, else_branch } => {
             branches
                 .iter()
@@ -3873,6 +3884,9 @@ fn for_each_column(e: &Expr, f: &mut impl FnMut(&str)) {
         }
         Expr::FunctionN { args, .. } => args.iter().for_each(|a| for_each_column(a, f)),
         Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => for_each_column(expr, f),
+        Expr::Extract { source, .. } | Expr::DateTrunc { source, .. } => {
+            for_each_column(source, f)
+        }
         Expr::Case { branches, else_branch } => {
             for (c, v) in branches {
                 for_each_column(c, f);
@@ -3959,6 +3973,14 @@ fn rewrite_corr_expr(e: &Expr, prefixes: &[String], nodes: &mut Vec<Expr>) -> Ex
             expr: Box::new(rewrite_corr_expr(expr, prefixes, nodes)),
             ty: ty.clone(),
         },
+        Expr::Extract { field, source } => Expr::Extract {
+            field: field.clone(),
+            source: Box::new(rewrite_corr_expr(source, prefixes, nodes)),
+        },
+        Expr::DateTrunc { unit, source } => Expr::DateTrunc {
+            unit: unit.clone(),
+            source: Box::new(rewrite_corr_expr(source, prefixes, nodes)),
+        },
         Expr::IsNull { expr, negated } => Expr::IsNull {
             expr: Box::new(rewrite_corr_expr(expr, prefixes, nodes)),
             negated: *negated,
@@ -4041,6 +4063,14 @@ fn subst_outer_literals(
         Expr::Cast { expr, ty } => Expr::Cast {
             expr: Box::new(subst_outer_literals(expr, prefixes, cols, row)),
             ty: ty.clone(),
+        },
+        Expr::Extract { field, source } => Expr::Extract {
+            field: field.clone(),
+            source: Box::new(subst_outer_literals(source, prefixes, cols, row)),
+        },
+        Expr::DateTrunc { unit, source } => Expr::DateTrunc {
+            unit: unit.clone(),
+            source: Box::new(subst_outer_literals(source, prefixes, cols, row)),
         },
         Expr::IsNull { expr, negated } => Expr::IsNull {
             expr: Box::new(subst_outer_literals(expr, prefixes, cols, row)),
@@ -5141,6 +5171,18 @@ fn eval(
                         None => Value::Null,
                     })
                 }
+                // date_trunc(unit, value)
+                "date_trunc" => {
+                    let unit = match vals.first() {
+                        Some(Value::Text(u)) => u.clone(),
+                        Some(Value::Null) | None => return Ok(Value::Null),
+                        o => return Err(format!("date_trunc unit must be text, got {o:?}")),
+                    };
+                    match vals.get(1) {
+                        Some(v) => date_trunc_value(&unit, v),
+                        None => Err("date_trunc expects two arguments".into()),
+                    }
+                }
                 // mod(a, b)
                 "mod" => match (vals.first(), vals.get(1)) {
                     (Some(Value::Int(a)), Some(Value::Int(b))) => {
@@ -5304,6 +5346,14 @@ fn eval(
             let v = eval(expr, cols, row)?;
             let is_null = v == Value::Null;
             Ok(Value::Bool(if *negated { !is_null } else { is_null }))
+        }
+        Expr::Extract { field, source } => {
+            let v = eval(source, cols, row)?;
+            extract_field(field, &v)
+        }
+        Expr::DateTrunc { unit, source } => {
+            let v = eval(source, cols, row)?;
+            date_trunc_value(unit, &v)
         }
         // a IS [NOT] DISTINCT FROM b — NULL-safe comparison: two NULLs are
         // not distinct from each other.
@@ -5851,6 +5901,184 @@ fn parse_timestamptz(s: &str) -> Option<Value> {
         out_secs % 60,
         millis
     )))
+}
+
+/// Split a canonical timestamp ("YYYY-MM-DD HH:MM:SS.mmm+00") into parts.
+fn ts_parts(t: &str) -> Option<(i64, u32, u32, u32, u32, u32, f64)> {
+    let t = t.trim();
+    let (date, rest) = match t.find([' ', 'T']) {
+        Some(i) => (&t[..i], &t[i + 1..]),
+        None => (t, "0:0:0"),
+    };
+    let mut d = date.split('-');
+    let y: i64 = d.next()?.parse().ok()?;
+    let mo: u32 = d.next()?.parse().ok()?;
+    let dd: u32 = d.next()?.parse().ok()?;
+    // Strip any trailing zone offset before splitting the time.
+    let time_end = rest
+        .find(['+', 'Z', 'z'])
+        .or_else(|| rest.rfind('-').filter(|&i| i > 0))
+        .unwrap_or(rest.len());
+    let time = &rest[..time_end];
+    let mut tp = time.split(':');
+    let h: u32 = tp.next().unwrap_or("0").parse().ok()?;
+    let mi: u32 = tp.next().unwrap_or("0").parse().ok()?;
+    let sec: f64 = tp.next().unwrap_or("0").parse().ok()?;
+    Some((y, mo, dd, h, mi, sec.floor() as u32, sec.fract()))
+}
+
+/// EXTRACT(field FROM source) — PostgreSQL's field set for date/time values.
+fn extract_field(field: &str, v: &Value) -> Result<Value, String> {
+    let text = match v {
+        Value::Null => return Ok(Value::Null),
+        Value::TimestampTz(t) => t.clone(),
+        Value::Text(t) => t.clone(),
+        other => format_value(other.clone()).unwrap_or_default(),
+    };
+    let Some((y, mo, d, h, mi, sec, frac)) = ts_parts(&text) else {
+        return Err(format!("invalid date/time value: \"{text}\""));
+    };
+    // PostgreSQL's EXTRACT returns numeric with 6 decimal places for the
+    // fields that can carry a fraction (second, epoch, milliseconds, ...).
+    let dec = |n: f64| -> Value {
+        Value::Numeric(Decimal { digits: (n * 1_000_000.0).round() as i128, scale: 6 })
+    };
+    Ok(match field.to_ascii_lowercase().as_str() {
+        "year" => Value::Int(y),
+        "month" => Value::Int(mo as i64),
+        "day" => Value::Int(d as i64),
+        "hour" => Value::Int(h as i64),
+        "minute" => Value::Int(mi as i64),
+        // PostgreSQL returns numeric for seconds, including the fraction.
+        "second" => dec(sec as f64 + frac),
+        "quarter" => Value::Int(((mo - 1) / 3 + 1) as i64),
+        "week" => Value::Int(iso_week(y, mo, d)),
+        "doy" => Value::Int(day_of_year(y, mo, d)),
+        "dow" => Value::Int(day_of_week(y, mo, d)),
+        "isodow" => Value::Int(iso_dow(y, mo, d) as i64),
+        "epoch" => dec(epoch_seconds(y, mo, d, h, mi, sec, frac) as f64),
+        "century" => Value::Int((y as f64 / 100.0).ceil() as i64),
+        "decade" => Value::Int(y.div_euclid(10)),
+        "millennium" => Value::Int((y as f64 / 1000.0).ceil() as i64),
+        "milliseconds" => dec((sec as f64 + frac) * 1000.0),
+        "microseconds" => dec((sec as f64 + frac) * 1_000_000.0),
+        other => return Err(format!("unit \"{other}\" not recognized for EXTRACT")),
+    })
+}
+
+/// date_trunc(unit, value): zero out everything finer than the unit.
+fn date_trunc_value(unit: &str, v: &Value) -> Result<Value, String> {
+    let text = match v {
+        Value::Null => return Ok(Value::Null),
+        Value::TimestampTz(t) => t.clone(),
+        Value::Text(t) => t.clone(),
+        other => format_value(other.clone()).unwrap_or_default(),
+    };
+    let Some((y, mo, d, h, mi, sec, frac)) = ts_parts(&text) else {
+        return Err(format!("invalid date/time value: \"{text}\""));
+    };
+    let (ty, tmo, td, th, tmi, tsec, tfrac) = match unit.to_ascii_lowercase().as_str() {
+        "millennium" => {
+            let base = ((y as f64 / 1000.0).ceil() as i64 - 1) * 1000 + 1;
+            (base, 1, 1, 0, 0, 0, 0.0)
+        }
+        "century" => (((y as f64 / 100.0).ceil() as i64 - 1) * 100 + 1, 1, 1, 0, 0, 0, 0.0),
+        "decade" => (y.div_euclid(10) * 10, 1, 1, 0, 0, 0, 0.0),
+        "year" => (y, 1, 1, 0, 0, 0, 0.0),
+        "quarter" => (y, ((mo - 1) / 3) * 3 + 1, 1, 0, 0, 0, 0.0),
+        "month" => (y, mo, 1, 0, 0, 0, 0.0),
+        "week" => {
+            // Truncate to Monday of the ISO week.
+            let back = iso_dow(y, mo, d) - 1;
+            let (wy, wm, wd) = add_days_civil(y, mo, d, -(back as i64));
+            (wy, wm, wd, 0, 0, 0, 0.0)
+        }
+        "day" => (y, mo, d, 0, 0, 0, 0.0),
+        "hour" => (y, mo, d, h, 0, 0, 0.0),
+        "minute" => (y, mo, d, h, mi, 0, 0.0),
+        "second" => (y, mo, d, h, mi, sec, 0.0),
+        "milliseconds" => {
+            let ms = (frac * 1000.0).trunc() / 1000.0;
+            (y, mo, d, h, mi, sec, ms)
+        }
+        "microseconds" => (y, mo, d, h, mi, sec, frac),
+        other => return Err(format!("unit \"{other}\" not recognized for date_trunc")),
+    };
+    let millis = (tfrac * 1000.0).round() as u32;
+    Ok(Value::TimestampTz(format!(
+        "{ty:04}-{tmo:02}-{td:02} {th:02}:{tmi:02}:{tsec:02}.{millis:03}+00"
+    )))
+}
+
+/// Days since the Unix epoch for a civil date (proleptic Gregorian).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let mp = ((m + 9) % 12) as i64;
+    let doy = ((153 * mp + 2) / 5 + d as i64 - 1) as i64;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Inverse of days_from_civil.
+fn add_days_civil(y: i64, m: u32, d: u32, delta: i64) -> (i64, u32, u32) {
+    let days = days_from_civil(y, m, d) + delta;
+    civil_from_days(days)
+}
+
+fn epoch_seconds(y: i64, mo: u32, d: u32, h: u32, mi: u32, sec: u32, frac: f64) -> f64 {
+    days_from_civil(y, mo, d) as f64 * 86400.0
+        + h as f64 * 3600.0
+        + mi as f64 * 60.0
+        + sec as f64
+        + frac
+}
+
+/// Day of week, Sunday = 0 (PostgreSQL's `dow`).
+fn day_of_week(y: i64, mo: u32, d: u32) -> i64 {
+    // 1970-01-01 was a Thursday (4).
+    (days_from_civil(y, mo, d) + 4).rem_euclid(7)
+}
+
+/// ISO day of week, Monday = 1 ... Sunday = 7 (PostgreSQL's `isodow`).
+fn iso_dow(y: i64, mo: u32, d: u32) -> u32 {
+    let dw = day_of_week(y, mo, d);
+    if dw == 0 {
+        7
+    } else {
+        dw as u32
+    }
+}
+
+fn day_of_year(y: i64, mo: u32, d: u32) -> i64 {
+    days_from_civil(y, mo, d) - days_from_civil(y, 1, 1) + 1
+}
+
+/// ISO-8601 week number.
+fn iso_week(y: i64, mo: u32, d: u32) -> i64 {
+    let day = day_of_year(y, mo, d);
+    let dow = iso_dow(y, mo, d) as i64;
+    let week = (day - dow + 10) / 7;
+    if week < 1 {
+        // Belongs to the last week of the previous year.
+        let py = y - 1;
+        let pdays = if is_leap(py) { 366 } else { 365 };
+        return iso_week(py, 12, 31).max(1).min(pdays / 7 + 1);
+    }
+    if week > 52 {
+        // Check whether it rolls into week 1 of the next year.
+        let rest = day - dow + 10 - 7 * week;
+        let ydays = if is_leap(y) { 366 } else { 365 };
+        if rest >= ydays - 3 {
+            return 1;
+        }
+    }
+    week
+}
+
+fn is_leap(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
 }
 
 pub fn format_value(v: Value) -> Option<String> {

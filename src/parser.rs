@@ -1662,6 +1662,17 @@ impl Parser {
                     } else if self.eat_symbol('*') {
                         self.expect_symbol(')')?;
                         Box::new(Expr::Star)
+                    } else if name == "extract" {
+                        // EXTRACT(field FROM source): the field is a bare
+                        // keyword, not an expression, so parse it directly.
+                        let field = match self.next() {
+                            Token::Ident(f) => f,
+                            t => return Err(format!("EXTRACT expects a field name, got {t:?}")),
+                        };
+                        self.expect_keyword("from")?;
+                        let source = self.parse_expr(0)?;
+                        self.expect_symbol(')')?;
+                        return Ok(Expr::Extract { field, source: Box::new(source) });
                     } else if name == "position" {
                         // position(substring IN string) -> strpos(string, substring).
                         // The needle is parsed without operators so the `in`

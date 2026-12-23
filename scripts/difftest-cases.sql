@@ -593,3 +593,25 @@ CREATE TABLE iss (v int);
 INSERT INTO iss VALUES (1), (2);
 INSERT INTO isu SELECT v FROM iss;
 SELECT v FROM isu ORDER BY v;
+
+---
+
+-- EXTRACT over timestamps and dates
+CREATE TABLE ex (t timestamptz);
+INSERT INTO ex VALUES ('2020-03-15 13:45:30+00'), ('2021-12-31 23:59:59+00');
+SELECT EXTRACT(YEAR FROM t), EXTRACT(MONTH FROM t), EXTRACT(DAY FROM t) FROM ex ORDER BY t;
+SELECT EXTRACT(HOUR FROM t), EXTRACT(MINUTE FROM t), EXTRACT(SECOND FROM t) FROM ex ORDER BY t;
+SELECT EXTRACT(DOW FROM t), EXTRACT(DOY FROM t), EXTRACT(QUARTER FROM t) FROM ex ORDER BY t;
+SELECT EXTRACT(EPOCH FROM t) FROM ex ORDER BY t;
+
+---
+
+-- date_trunc at several units
+CREATE TABLE dtr (t timestamptz);
+INSERT INTO dtr VALUES ('2020-03-15 13:45:30.123+00');
+SELECT date_trunc('year', t) FROM dtr;
+SELECT date_trunc('month', t) FROM dtr;
+SELECT date_trunc('day', t) FROM dtr;
+SELECT date_trunc('hour', t) FROM dtr;
+SELECT date_trunc('minute', t) FROM dtr;
+SELECT date_trunc('second', t) FROM dtr;
