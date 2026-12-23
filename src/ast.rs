@@ -494,12 +494,20 @@ pub enum Expr {
     FunctionN { name: String, args: Vec<Expr> },
     /// count(DISTINCT x) / sum(DISTINCT x) / avg(DISTINCT x)
     DistinctAgg { name: String, arg: Box<Expr> },
+    /// aggregate FILTER (WHERE cond): the aggregate sees only matching rows.
+    FilterAgg { agg: Box<Expr>, cond: Box<Expr> },
     Cast { expr: Box<Expr>, ty: DataType },
     Case {
         branches: Vec<(Expr, Expr)>,
         else_branch: Option<Box<Expr>>,
     },
     IsNull { expr: Box<Expr>, negated: bool },
+    /// a IS [NOT] DISTINCT FROM b — NULL-safe comparison.
+    IsDistinct {
+        left: Box<Expr>,
+        right: Box<Expr>,
+        negated: bool,
+    },
     /// expr IN (subquery or value list); negated = NOT IN
     In {
         expr: Box<Expr>,
@@ -542,13 +550,21 @@ pub struct Select {
     pub distinct: bool,
 }
 
-/// select_body UNION [ALL] select_body [UNION [ALL] ...] — left-assoc chain;
-/// UNION dedups its operands, UNION ALL appends.
+/// Set operator joining two SELECT arms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOp {
+    Union,
+    UnionAll,
+    Intersect,
+    Except,
+}
+
+/// select_body UNION [ALL] select_body [UNION [ALL] ...] — left-assoc chain.
 #[derive(Debug, Clone)]
 pub struct CompoundSelect {
     pub first: Box<Select>,
-    /// (all, select) pairs applied left to right.
-    pub rest: Vec<(bool, Box<Select>)>,
+    /// (operator, select) pairs applied left to right.
+    pub rest: Vec<(SetOp, Box<Select>)>,
 }
 
 #[derive(Debug, Clone)]

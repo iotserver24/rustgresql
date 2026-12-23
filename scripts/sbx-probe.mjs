@@ -40,14 +40,18 @@ $RG -c "CREATE TABLE wf (g text, v int); INSERT INTO wf VALUES ('a',1),('a',2),(
 $PG -c "CREATE TABLE wf (g text, v int); INSERT INTO wf VALUES ('a',1),('a',2),('b',3);" >/dev/null 2>&1
 $RG -c "CREATE TABLE hv (g text, v int); INSERT INTO hv VALUES ('a',1),('a',2),('b',5),('c',1);" >/dev/null 2>&1
 $PG -c "CREATE TABLE hv (g text, v int); INSERT INTO hv VALUES ('a',1),('a',2),('b',5),('c',1);" >/dev/null 2>&1
-$RG -c "CREATE TABLE dg2 (v int);" >/dev/null 2>&1
-$RG -c "INSERT INTO dg2 VALUES (1),(2),2,5,1;" >/dev/null 2>&1
-$PG -c "CREATE TABLE dg2 (v int);" >/dev/null 2>&1
-$PG -c "INSERT INTO dg2 VALUES (1),(2),2,5,1;" >/dev/null 2>&1
-run "SELECT sum(DISTINCT v), avg(DISTINCT v) FROM dg2"
-run "SELECT avg(v) FROM dg2"
-run "SELECT 8::numeric / 3"
-run "SELECT avg(x) FROM (VALUES (1),(2),(5)) t(x)"
+$RG -c "CREATE TABLE ua (v int); CREATE TABLE ub (v int);" >/dev/null 2>&1
+$RG -c "INSERT INTO ua VALUES (1),(2),(3); INSERT INTO ub VALUES (2),(3),(4);" >/dev/null 2>&1
+$PG -c "CREATE TABLE ua (v int); CREATE TABLE ub (v int);" >/dev/null 2>&1
+$PG -c "INSERT INTO ua VALUES (1),(2),(3); INSERT INTO ub VALUES (2),(3),(4);" >/dev/null 2>&1
+$RG -c "CREATE TABLE bl (v int); INSERT INTO bl VALUES (1),(NULL),(3);" >/dev/null 2>&1
+$PG -c "CREATE TABLE bl (v int); INSERT INTO bl VALUES (1),(NULL),(3);" >/dev/null 2>&1
+run "SELECT v FROM ua UNION SELECT v FROM ub ORDER BY v"
+run "SELECT v FROM ua INTERSECT SELECT v FROM ub ORDER BY v"
+run "SELECT v FROM ua EXCEPT SELECT v FROM ub ORDER BY v"
+run "SELECT v FROM bl ORDER BY v"
+run "SELECT v FROM bl ORDER BY v DESC"
+run "SELECT CASE v WHEN 1 THEN 'a' WHEN 2 THEN 'b' ELSE 'o' END FROM bl ORDER BY v"
 echo ALL_DONE`;
 await sbx.files.write('/home/user/probe.sh', script);
 await sbx.commands.run('chmod +x /home/user/probe.sh', 15000);

@@ -1256,26 +1256,42 @@ impl Parser {
             };
         }
         self.eat_symbol(';');
-        let sel = Select { items, from, ctes: Vec::new(), where_clause, group_by, having, order_by, limit, offset, distinct };
-        // UNION [ALL] / UNION DISTINCT chains: collect all right sides
-        // left-assoc (ORDER BY/LIMIT between UNION arms is not supported).
-        // parse_statement greedily consumes a whole chain into CompoundSelect,
-        // so flatten nested compounds into one flat chain.
-        let mut rest: Vec<(bool, Box<Select>)> = Vec::new();
-        while self.eat_keyword("union") {
-            let all = self.eat_keyword("all");
-            if !all {
-                self.eat_keyword("distinct");
-            }
+        let mut sel = Select { items, from, ctes: Vec::new(), where_clause, group_by, having, order_by, limit: limit.clone(), offset: offset.clone(), distinct };
+        // Set-operation chain: UNION [ALL], INTERSECT, EXCEPT, left-assoc.
+        // The trailing ORDER BY/LIMIT of the last arm sorts the WHOLE
+        // compound result (that is where PostgreSQL applies it), so it is
+        // lifted out of the arm it was parsed into.
+        let mut rest: Vec<(crate::ast::SetOp, Box<Select>)> = Vec::new();
+        loop {
+            use crate::ast::SetOp;
+            let op = if self.eat_keyword("union") {
+                if self.eat_keyword("all") {
+                    SetOp::UnionAll
+                } else {
+                    self.eat_keyword("distinct");
+                    SetOp::Union
+                }
+            } else if self.eat_keyword("intersect") {
+                self.eat_keyword("all") || self.eat_keyword("distinct");
+                SetOp::Intersect
+            } else if self.eat_keyword("except") {
+                self.eat_keyword("all") || self.eat_keyword("distinct");
+                SetOp::Except
+            } else {
+                break;
+            };
             match self.parse_statement()? {
-                Statement::Select(s) => rest.push((all, Box::new(s))),
+                Statement::Select(mut s) => {
+                    lift_trailing_order(&mut s, &mut sel);
+                    rest.push((op, Box::new(s)));
+                }
                 Statement::CompoundSelect(inner) => {
-                    // The nested parse consumed the rest of the chain; splice
-                    // this arm's flag in front of its remaining arms.
-                    rest.push((all, inner.first));
+                    let mut first = *inner.first;
+                    lift_trailing_order(&mut first, &mut sel);
+                    rest.push((op, Box::new(first)));
                     rest.extend(inner.rest);
                 }
-                _ => return Err("expected SELECT after UNION".into()),
+                _ => return Err("expected SELECT after a set operator".into()),
             }
         }
         if rest.is_empty() {
@@ -1524,14 +1540,30 @@ impl Parser {
                 Expr::Function { name: "now".into(), arg: Box::new(Expr::Star) }
             }
             Token::Ident(kw) if kw == "case" => {
-                // CASE [WHEN cond THEN val]... [ELSE val] END
-                // (the 'case' token is already consumed by the match)
+                // Two forms:
+                //   CASE WHEN cond THEN val ... [ELSE val] END
+                //   CASE operand WHEN value THEN val ... [ELSE val] END
+                // The second is desugared into `operand = value` tests, which
+                // is exactly PostgreSQL's definition.
+                let operand = if self.peek() == Token::Ident("when".into()) {
+                    None
+                } else {
+                    Some(self.parse_expr(0)?)
+                };
                 let mut branches: Vec<(Expr, Expr)> = Vec::new();
                 let mut else_branch: Option<Expr> = None;
                 while self.eat_keyword("when") {
-                    let cond = self.parse_expr(0)?;
+                    let raw = self.parse_expr(0)?;
                     self.expect_keyword("then")?;
                     let val = self.parse_expr(0)?;
+                    let cond = match &operand {
+                        Some(op) => Expr::Binary {
+                            left: Box::new(op.clone()),
+                            op: BinOp::Eq,
+                            right: Box::new(raw),
+                        },
+                        None => raw,
+                    };
                     branches.push((cond, val));
                 }
                 if self.eat_keyword("else") {
@@ -1622,6 +1654,34 @@ impl Parser {
                         self.expect_symbol(')')?;
                         Box::new(a)
                     };
+                    // Aggregate FILTER (WHERE cond): only matching rows feed
+                    // the aggregate. Only meaningful for aggregates, which is
+                    // exactly where PostgreSQL allows it.
+                    let filtered: Option<Box<Expr>> = if self.eat_keyword("filter") {
+                        self.expect_symbol('(')?;
+                        self.expect_keyword("where")?;
+                        let cond = self.parse_expr(0)?;
+                        self.expect_symbol(')')?;
+                        let agg = match *arg.clone() {
+                            Expr::DistinctAgg { name: an, arg: aa } => Expr::DistinctAgg {
+                                name: an,
+                                arg: aa,
+                            },
+                            other => Expr::Function {
+                                name: name.clone(),
+                                arg: Box::new(other),
+                            },
+                        };
+                        Some(Box::new(Expr::FilterAgg {
+                            agg: Box::new(agg),
+                            cond: Box::new(cond),
+                        }))
+                    } else {
+                        None
+                    };
+                    if let Some(f) = filtered {
+                        return Ok(*f);
+                    }
                     if self.eat_keyword("over") {
                         self.expect_symbol('(')?;
                         let mut partition_by = Vec::new();
@@ -1687,6 +1747,16 @@ impl Parser {
                 Token::Ident(kw) if kw == "is" => {
                     self.next();
                     let negated = self.eat_keyword("not");
+                    if self.eat_keyword("distinct") {
+                        self.expect_keyword("from")?;
+                        let right = self.parse_expr(7)?;
+                        left = Expr::IsDistinct {
+                            left: Box::new(left),
+                            right: Box::new(right),
+                            negated,
+                        };
+                        continue;
+                    }
                     self.expect_keyword("null")?;
                     left = Expr::IsNull { expr: Box::new(left), negated };
                     continue;
@@ -2356,6 +2426,8 @@ fn is_reserved(kw: &str) -> bool {
         kw,
         "from" | "where" | "order" | "limit" | "offset" | "group"
             | "having" | "by" | "and" | "or" | "is" | "not" | "union"
+            | "intersect" | "except" | "all" | "distinct" | "filter" | "over"
+            | "nulls" | "first" | "last"
             | "select" | "insert" | "update" | "delete" | "into" | "values"
             | "join" | "inner" | "left" | "right" | "on" | "as" | "when"
             | "then" | "else" | "end" | "case" | "asc" | "desc" | "returning"
@@ -2371,5 +2443,19 @@ fn precedence(op: BinOp) -> u8 {    match op {
         BinOp::Mul | BinOp::Div | BinOp::Mod => 5,
         BinOp::Pow => 6,
         BinOp::Concat => 4,
+    }
+}
+
+/// PostgreSQL applies a set operation's trailing ORDER BY / LIMIT / OFFSET to
+/// the combined result, not to the arm it was written after.
+fn lift_trailing_order(arm: &mut Select, compound: &mut Select) {
+    if !arm.order_by.is_empty() {
+        compound.order_by = std::mem::take(&mut arm.order_by);
+    }
+    if arm.limit.is_some() {
+        compound.limit = arm.limit.take();
+    }
+    if arm.offset.is_some() {
+        compound.offset = arm.offset.take();
     }
 }

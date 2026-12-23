@@ -251,36 +251,88 @@ impl Executor {
             Statement::Insert(ins) => self.insert(ins, db),
             Statement::Select(sel) => self.select(sel, db),
             Statement::CompoundSelect(cs) => {
-                // Execute all arms left to right; UNION ALL appends, UNION
-                // dedups the accumulated set.
+                // Set operations, left-assoc. UNION keeps one copy of each
+                // row, UNION ALL appends, INTERSECT keeps rows present on
+                // both sides, EXCEPT removes them.
+                use crate::ast::SetOp;
                 let first = self.select(&cs.first, db)?;
-                let mut columns = first.columns;
+                let columns = first.columns;
                 let mut rows = first.rows;
-                for (_, sel) in &cs.rest {
+                for (op, sel) in &cs.rest {
                     let r = self.select(sel, db)?;
                     if columns.len() != r.columns.len() {
                         return Err(format!(
-                            "each UNION query must have the same number of columns ({} vs {})",
-                            columns.len(), r.columns.len()
+                            "each set-operation query must have the same number of columns ({} vs {})",
+                            columns.len(),
+                            r.columns.len()
                         ));
                     }
-                    // Column names come from the first arm (Postgres behavior);
-                    // later arms' names are ignored.
-                    for row in r.rows {
-                        rows.push(row);
-                    }
-                }
-                // UNION (without ALL) dedups the whole result; ALL arms don't.
-                // Simple v1 semantics: any non-ALL arm makes the result distinct.
-                let has_distinct = cs.rest.iter().any(|(all, _)| !all);
-                if has_distinct {
-                    let mut deduped: Vec<Vec<Option<String>>> = Vec::new();
-                    for row in rows {
-                        if !deduped.contains(&row) {
-                            deduped.push(row);
+                    // Column names come from the first arm (Postgres behavior).
+                    match op {
+                        SetOp::UnionAll => rows.extend(r.rows),
+                        SetOp::Union => {
+                            rows.extend(r.rows);
+                            rows = dedup_opt_rows(rows);
+                        }
+                        SetOp::Intersect => {
+                            let mut out: Vec<Vec<Option<String>>> = Vec::new();
+                            for row in rows {
+                                if r.rows.contains(&row) && !out.contains(&row) {
+                                    out.push(row);
+                                }
+                            }
+                            rows = out;
+                        }
+                        SetOp::Except => {
+                            let mut out: Vec<Vec<Option<String>>> = Vec::new();
+                            for row in rows {
+                                if !r.rows.contains(&row) && !out.contains(&row) {
+                                    out.push(row);
+                                }
+                            }
+                            rows = out;
                         }
                     }
-                    rows = deduped;
+                }
+                // Trailing ORDER BY / LIMIT / OFFSET apply to the whole
+                // result; sort by the first arm's column names.
+                if !cs.first.order_by.is_empty() {
+                    let names: Vec<String> = columns.iter().map(|(n, _)| n.clone()).collect();
+                    let keys: Vec<(Option<usize>, bool)> = cs
+                        .first
+                        .order_by
+                        .iter()
+                        .map(|(c, asc)| (names.iter().position(|n| n == c), *asc))
+                        .collect();
+                    rows.sort_by(|a, b| {
+                        for (idx, asc) in &keys {
+                            let (x, y) = match idx {
+                                Some(i) => (
+                                    a.get(*i).cloned().unwrap_or(None),
+                                    b.get(*i).cloned().unwrap_or(None),
+                                ),
+                                None => (None, None),
+                            };
+                            // NULLs sort last for ASC in PostgreSQL.
+                            let ord = match (&x, &y) {
+                                (None, None) => std::cmp::Ordering::Equal,
+                                (None, Some(_)) => std::cmp::Ordering::Greater,
+                                (Some(_), None) => std::cmp::Ordering::Less,
+                                (Some(p), Some(q)) => p.cmp(q),
+                            };
+                            let ord = if *asc { ord } else { ord.reverse() };
+                            if ord != std::cmp::Ordering::Equal {
+                                return ord;
+                            }
+                        }
+                        std::cmp::Ordering::Equal
+                    });
+                }
+                if let Some(o) = cs.first.offset {
+                    rows.drain(..(o as usize).min(rows.len()));
+                }
+                if let Some(l) = cs.first.limit {
+                    rows.truncate(l as usize);
                 }
                 let n = rows.len();
                 Ok(QueryResult { columns, rows, tag: format!("SELECT {n}") })
@@ -1878,8 +1930,7 @@ impl Executor {
                 if !order_by.is_empty() {
                     idxs.sort_by(|&a, &b| {
                         for (j, (_, asc)) in order_by.iter().enumerate() {
-                            let ord = cmp_values(okeys[a][j].clone(), okeys[b][j].clone());
-                            let ord = if *asc { ord } else { ord.reverse() };
+                            let ord = sort_cmp(&okeys[a][j], &okeys[b][j], *asc);
                             if ord != std::cmp::Ordering::Equal {
                                 return ord;
                             }
@@ -2371,11 +2422,11 @@ impl Executor {
             let asc_flags: Vec<bool> = sel.order_by.iter().map(|(_, a)| *a).collect();
             rows.sort_by(|a, b| {
                 for (j, &asc) in asc_flags.iter().enumerate() {
-                    let ord = cmp_values(
-                        key_idx[j].and_then(|i| a.get(i)).cloned().unwrap_or(Value::Null),
-                        key_idx[j].and_then(|i| b.get(i)).cloned().unwrap_or(Value::Null),
+                    let ord = sort_cmp(
+                        &key_idx[j].and_then(|i| a.get(i)).cloned().unwrap_or(Value::Null),
+                        &key_idx[j].and_then(|i| b.get(i)).cloned().unwrap_or(Value::Null),
+                        asc,
                     );
-                    let ord = if asc { ord } else { ord.reverse() };
                     if ord != std::cmp::Ordering::Equal {
                         return ord;
                     }
@@ -2398,7 +2449,8 @@ impl Executor {
         let is_aggregate = sel.items.iter().any(|it| matches!(it,
             SelectItem::Expr { expr: Expr::Function { name, .. }, .. }
             if matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max"))
-            || matches!(it, SelectItem::Expr { expr: Expr::DistinctAgg { .. }, .. }));
+            || matches!(it, SelectItem::Expr { expr: Expr::DistinctAgg { .. }, .. })
+            || matches!(it, SelectItem::Expr { expr: Expr::FilterAgg { .. }, .. }));
         let rows = if !sel.group_by.is_empty() || sel.having.is_some() {
             let table_cols_ref = table_cols.clone().unwrap_or_default();
             // Compute group keys once per row (no re-eval per group).
@@ -2471,11 +2523,11 @@ impl Executor {
                 let asc_flags: Vec<bool> = sel.order_by.iter().map(|(_, a)| *a).collect();
                 out.sort_by(|a, b| {
                     for (j, &asc) in asc_flags.iter().enumerate() {
-                        let ord = cmp_values(
-                            key_idx[j].and_then(|i| a.get(i)).cloned().unwrap_or(Value::Null),
-                            key_idx[j].and_then(|i| b.get(i)).cloned().unwrap_or(Value::Null),
+                        let ord = sort_cmp(
+                            &key_idx[j].and_then(|i| a.get(i)).cloned().unwrap_or(Value::Null),
+                            &key_idx[j].and_then(|i| b.get(i)).cloned().unwrap_or(Value::Null),
+                            asc,
                         );
-                        let ord = if asc { ord } else { ord.reverse() };
                         if ord != std::cmp::Ordering::Equal {
                             return ord;
                         }
@@ -3417,6 +3469,20 @@ impl Value {
 // (the value differs per row), so they are rewritten into references to extra
 // result columns computed per row.
 //
+/// De-duplicate text rows (compound SELECT results are already rendered).
+fn dedup_opt_rows(mut rows: Vec<Vec<Option<String>>>) -> Vec<Vec<Option<String>>> {
+    let mut seen: Vec<Vec<Option<String>>> = Vec::with_capacity(rows.len());
+    rows.retain(|r| {
+        if seen.contains(r) {
+            false
+        } else {
+            seen.push(r.clone());
+            true
+        }
+    });
+    rows
+}
+
 /// SELECT DISTINCT: keep the first row of each distinct value tuple.
 /// Comparison uses the engine's own ordering, so NULLs collapse to a single
 /// row as in PostgreSQL.
@@ -3469,6 +3535,12 @@ fn expr_needs_correlation(e: &Expr, prefixes: &[String]) -> bool {
         Expr::Function { arg, .. } | Expr::DistinctAgg { arg, .. } => {
             expr_needs_correlation(arg, prefixes)
         }
+        Expr::FilterAgg { agg, cond } => {
+            expr_needs_correlation(agg, prefixes) || expr_needs_correlation(cond, prefixes)
+        }
+        Expr::IsDistinct { left, right, .. } => {
+            expr_needs_correlation(left, prefixes) || expr_needs_correlation(right, prefixes)
+        }
         Expr::FunctionN { args, .. } => args.iter().any(|a| expr_needs_correlation(a, prefixes)),
         Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => expr_needs_correlation(expr, prefixes),
         Expr::Case { branches, else_branch } => {
@@ -3517,6 +3589,14 @@ fn for_each_column(e: &Expr, f: &mut impl FnMut(&str)) {
             for_each_column(right, f);
         }
         Expr::Function { arg, .. } | Expr::DistinctAgg { arg, .. } => for_each_column(arg, f),
+        Expr::FilterAgg { agg, cond } => {
+            for_each_column(agg, f);
+            for_each_column(cond, f);
+        }
+        Expr::IsDistinct { left, right, .. } => {
+            for_each_column(left, f);
+            for_each_column(right, f);
+        }
         Expr::FunctionN { args, .. } => args.iter().for_each(|a| for_each_column(a, f)),
         Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => for_each_column(expr, f),
         Expr::Case { branches, else_branch } => {
@@ -3838,6 +3918,17 @@ fn eval_aggregate(
 ) -> Result<Value, String> {
     let _ = items;
     match expr {
+        // aggregate FILTER (WHERE cond): only matching rows feed the
+        // aggregate.
+        Expr::FilterAgg { agg, cond } => {
+            let mut kept: Vec<Vec<Value>> = Vec::with_capacity(grp.len());
+            for row in grp {
+                if matches!(eval(cond, Some(cols), Some(row)), Ok(Value::Bool(true))) {
+                    kept.push(row.clone());
+                }
+            }
+            eval_aggregate(agg, items, cols, key, &kept)
+        }
         // count(DISTINCT x) etc: distinct values only, then the ordinary
         // aggregate over that smaller set.
         Expr::DistinctAgg { name, arg } => {
@@ -4406,6 +4497,9 @@ fn eval(
         Expr::DistinctAgg { name, .. } => {
             Err(format!("aggregate {name}(DISTINCT ...) used outside an aggregate context"))
         }
+        Expr::FilterAgg { .. } => {
+            Err("aggregate FILTER (WHERE ...) used outside an aggregate context".into())
+        }
         Expr::Column(name) => {
             let cols = cols.ok_or_else(|| format!("column \"{name}\" does not exist"))?;
             // Exact match first. Failing that, retry the bare column name (a
@@ -4933,6 +5027,18 @@ fn eval(
             let is_null = v == Value::Null;
             Ok(Value::Bool(if *negated { !is_null } else { is_null }))
         }
+        // a IS [NOT] DISTINCT FROM b — NULL-safe comparison: two NULLs are
+        // not distinct from each other.
+        Expr::IsDistinct { left, right, negated } => {
+            let a = eval(left, cols, row)?;
+            let b = eval(right, cols, row)?;
+            let distinct = match (&a, &b) {
+                (Value::Null, Value::Null) => false,
+                (Value::Null, _) | (_, Value::Null) => true,
+                _ => cmp_values(a, b) != std::cmp::Ordering::Equal,
+            };
+            Ok(Value::Bool(if *negated { !distinct } else { distinct }))
+        }
         Expr::Binary { left, op, right } => {
             // AND/OR short-circuit
             if *op == BinOp::And {
@@ -5240,6 +5346,26 @@ fn as_f64(v: &Value) -> Result<f64, String> {
         Value::Float(f) => Ok(*f),
         Value::Numeric(d) => Ok(d.to_f64()),
         v => Err(format!("expected a number, got {v:?}")),
+    }
+}
+
+/// Sort comparator with PostgreSQL's NULL placement: NULLs sort last for
+/// ASC and first for DESC (i.e. NULL is treated as larger than any value, and
+/// DESC reverses that along with everything else). `cmp_values` returns
+/// Equal for NULL operands, which is right for equality but useless for
+/// ordering, so ordering must go through this function.
+pub fn sort_cmp(a: &Value, b: &Value, asc: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let ord = match (a, b) {
+        (Value::Null, Value::Null) => Ordering::Equal,
+        (Value::Null, _) => Ordering::Greater,
+        (_, Value::Null) => Ordering::Less,
+        _ => cmp_values(a.clone(), b.clone()),
+    };
+    if asc {
+        ord
+    } else {
+        ord.reverse()
     }
 }
 

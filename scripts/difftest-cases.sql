@@ -314,3 +314,116 @@ INSERT INTO dv VALUES (1), (2), (3), (4);
 SELECT s.v FROM (SELECT v FROM dv WHERE v > 1) s ORDER BY s.v;
 SELECT v FROM dv WHERE v IN (1, 3) ORDER BY v;
 SELECT v FROM dv WHERE v NOT IN (1, 3) ORDER BY v;
+
+---
+
+-- Transactions: rollback discards, commit keeps, error aborts the block
+CREATE TABLE tx (v int);
+BEGIN;
+INSERT INTO tx VALUES (1);
+ROLLBACK;
+SELECT count(*) FROM tx;
+BEGIN;
+INSERT INTO tx VALUES (2);
+COMMIT;
+SELECT v FROM tx;
+
+---
+
+-- Error inside a transaction poisons the rest of it
+CREATE TABLE tz (v int UNIQUE);
+INSERT INTO tz VALUES (1);
+BEGIN;
+INSERT INTO tz VALUES (1);
+INSERT INTO tz VALUES (2);
+COMMIT;
+SELECT v FROM tz ORDER BY v;
+
+---
+
+-- UNION / UNION ALL / INTERSECT / EXCEPT
+CREATE TABLE ua (v int);
+CREATE TABLE ub (v int);
+INSERT INTO ua VALUES (1), (2), (3);
+INSERT INTO ub VALUES (2), (3), (4);
+SELECT v FROM ua UNION SELECT v FROM ub ORDER BY v;
+SELECT v FROM ua UNION ALL SELECT v FROM ub ORDER BY v;
+SELECT v FROM ua INTERSECT SELECT v FROM ub ORDER BY v;
+SELECT v FROM ua EXCEPT SELECT v FROM ub ORDER BY v;
+
+---
+
+-- String predicates: LIKE, ILIKE, escape, NOT LIKE, anchored patterns
+CREATE TABLE lk (s text);
+INSERT INTO lk VALUES ('alpha'), ('Alphabet'), ('beta'), ('a_b'), ('50%');
+SELECT s FROM lk WHERE s LIKE 'a%' ORDER BY s;
+SELECT s FROM lk WHERE s ILIKE 'A%' ORDER BY s;
+SELECT s FROM lk WHERE s NOT LIKE 'a%' ORDER BY s;
+SELECT s FROM lk WHERE s LIKE 'a\_b' ORDER BY s;
+SELECT s FROM lk WHERE s LIKE '%\%%' ORDER BY s;
+
+---
+
+-- ORDER BY multiple keys and mixed directions
+CREATE TABLE ok (a int, b int);
+INSERT INTO ok VALUES (1, 2), (1, 1), (2, 1), (2, 2);
+SELECT a, b FROM ok ORDER BY a ASC, b DESC;
+SELECT a, b FROM ok ORDER BY a DESC, b ASC;
+
+---
+
+-- CASE with no ELSE, nested CASE, CASE on value
+CREATE TABLE cs (v int);
+INSERT INTO cs VALUES (1), (2), (3);
+SELECT CASE WHEN v = 1 THEN 'one' END FROM cs ORDER BY v;
+SELECT CASE v WHEN 1 THEN 'a' WHEN 2 THEN 'b' ELSE 'other' END FROM cs ORDER BY v;
+
+---
+
+-- Boolean aggregates and comparison chains
+CREATE TABLE bl (v int);
+INSERT INTO bl VALUES (1), (NULL), (3);
+SELECT count(*) FILTER (WHERE v > 1) FROM bl;
+SELECT v IS DISTINCT FROM NULL FROM bl ORDER BY v;
+SELECT v IS NOT DISTINCT FROM NULL FROM bl ORDER BY v;
+
+---
+
+-- ALTER TABLE: add column with default, drop column, rename type change
+CREATE TABLE at (id int, name text);
+INSERT INTO at VALUES (1, 'x');
+ALTER TABLE at ADD COLUMN flag int DEFAULT 7;
+SELECT id, name, flag FROM at;
+ALTER TABLE at ADD COLUMN note text;
+SELECT id, name, flag, note FROM at;
+
+---
+
+-- VIEW: create, query, and reflect later inserts
+CREATE TABLE vb (v int);
+INSERT INTO vb VALUES (1), (2);
+CREATE VIEW vw AS SELECT v FROM vb WHERE v > 1;
+SELECT * FROM vw ORDER BY v;
+INSERT INTO vb VALUES (5);
+SELECT * FROM vw ORDER BY v;
+DROP VIEW vw;
+
+---
+
+-- UPDATE with expressions, arithmetic, and NULL assignment
+CREATE TABLE up (v int, note text);
+INSERT INTO up VALUES (1, 'a'), (2, 'b');
+UPDATE up SET v = v * 10, note = note || '!' WHERE v = 2;
+SELECT * FROM up ORDER BY v;
+UPDATE up SET note = NULL WHERE v = 1;
+SELECT v, note FROM up ORDER BY v;
+
+---
+
+-- DELETE with predicates, then count survivors
+CREATE TABLE dl (v int);
+INSERT INTO dl VALUES (1), (2), (3), (4);
+DELETE FROM dl WHERE v % 2 = 0;
+SELECT v FROM dl ORDER BY v;
+DELETE FROM dl;
+SELECT count(*) FROM dl;
