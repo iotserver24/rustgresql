@@ -29,6 +29,9 @@ const PARAMS: &[(&str, &str)] = &[
 ];
 
 pub async fn handle_connection(socket: TcpStream, db: Db) -> Result<(), String> {
+    // Disable Nagle: our request/response pattern otherwise suffers ~40ms
+    // delayed-ACK stalls per message batch on Linux loopback.
+    socket.set_nodelay(true).map_err(|e| e.to_string())?;
     let (reader, mut writer) = socket.into_split();
     let mut reader = BufReader::new(reader);
     let mut len_buf = [0u8; 4];
@@ -71,24 +74,29 @@ pub async fn handle_connection(socket: TcpStream, db: Db) -> Result<(), String> 
         break;
     }
 
+    // Build the entire startup response (auth + params + key data + ready)
+    // as ONE buffer: a fresh connection is latency-sensitive and 15 separate
+    // TCP writes cost far more than the bytes themselves.
+    let mut startup = Vec::with_capacity(512);
     // AuthenticationOk
-    write_msg(&mut writer, b'R', &(0i32).to_be_bytes()).await?;
+    push_msg(&mut startup, b'R', &(0i32).to_be_bytes());
     // ParameterStatus
     for (k, v) in PARAMS {
-        let mut body = Vec::new();
+        let mut body = Vec::with_capacity(k.len() + v.len() + 2);
         body.extend_from_slice(k.as_bytes());
         body.push(0);
         body.extend_from_slice(v.as_bytes());
         body.push(0);
-        write_msg(&mut writer, b'S', &body).await?;
+        push_msg(&mut startup, b'S', &body);
     }
     // BackendKeyData (dummy)
-    let mut key = Vec::new();
+    let mut key = Vec::with_capacity(8);
     key.extend_from_slice(&1234i32.to_be_bytes());
     key.extend_from_slice(&5678i32.to_be_bytes());
-    write_msg(&mut writer, b'K', &key).await?;
+    push_msg(&mut startup, b'K', &key);
     // ReadyForQuery (idle)
-    write_msg(&mut writer, b'Z', b"I").await?;
+    push_msg(&mut startup, b'Z', b"I");
+    writer.write_all(&startup).await.map_err(|e| e.to_string())?;
 
     let mut executor = Executor::new();
     loop {
@@ -207,6 +215,10 @@ async fn write_result(
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
     result: &QueryResult,
 ) -> Result<(), String> {
+    // Entire response (RowDescription + all DataRows + CommandComplete) is
+    // appended into ONE buffer: large results otherwise cost 2+ syscalls
+    // per row, which dominates latency for wide scans.
+    let mut out = Vec::with_capacity(1024);
     if !result.columns.is_empty() {
         // RowDescription
         let mut body = Vec::new();
@@ -221,7 +233,7 @@ async fn write_result(
             body.extend_from_slice(&(-1i32).to_be_bytes()); // type modifier
             body.extend_from_slice(&0i16.to_be_bytes()); // text format
         }
-        write_msg(writer, b'T', &body).await?;
+        push_msg(&mut out, b'T', &body);
         // DataRow
         for row in &result.rows {
             let mut body = Vec::new();
@@ -235,15 +247,16 @@ async fn write_result(
                     None => body.extend_from_slice(&(-1i32).to_be_bytes()),
                 }
             }
-            write_msg(writer, b'D', &body).await?;
+            push_msg(&mut out, b'D', &body);
         }
     }
     // CommandComplete
     let tag = result.tag.as_bytes();
     let mut body = tag.to_vec();
     body.push(0);
-    write_msg(writer, b'C', &body).await?;
-    Ok(())
+    push_msg(&mut out, b'C', &body);
+    // one syscall for the whole result
+    writer.write_all(&out).await.map_err(|e| e.to_string())
 }
 
 fn type_oid(ty: &str) -> u32 {
@@ -259,6 +272,13 @@ fn type_oid(ty: &str) -> u32 {
         "timestamptz" => 1184,
         _ => 25,
     }
+}
+
+/// Append one tagged message to an in-progress buffer (no syscall).
+fn push_msg(buf: &mut Vec<u8>, tag: u8, body: &[u8]) {
+    buf.push(tag);
+    buf.extend_from_slice(&((body.len() as i32) + 4).to_be_bytes());
+    buf.extend_from_slice(body);
 }
 
 async fn write_msg(
