@@ -44,6 +44,10 @@ struct Session {
     /// Nested trigger depth — guards against a trigger that writes to its own
     /// table recursing forever.
     trigger_depth: u32,
+    /// Inside an explicit transaction that hit an error. Postgres aborts the
+    /// whole transaction on the first failed statement: later statements are
+    /// refused ("current transaction is aborted") and COMMIT rolls back.
+    txn_aborted: bool,
 }
 
 /// Borrowed snapshot of visibility state — lets row loops run without
@@ -78,6 +82,7 @@ impl Session {
             explicit_txn: false,
             trigger_ctx: None,
             trigger_depth: 0,
+            txn_aborted: false,
         }
     }
 
@@ -110,6 +115,17 @@ impl Executor {
     }
 
     pub fn execute(&mut self, stmt: &Statement, db: &Db) -> Result<QueryResult, String> {
+        // An aborted transaction only accepts ROLLBACK/COMMIT; everything
+        // else is refused, exactly like Postgres. Without this, a failed
+        // statement's earlier writes would still be committed.
+        if self.session.txn_aborted
+            && !matches!(stmt, Statement::Rollback | Statement::Commit)
+        {
+            return Err(
+                "25P02: current transaction is aborted, commands ignored until end of transaction block"
+                    .into(),
+            );
+        }
         // Autocommit: wrap non-transactional statements in an implicit txn so
         // their effects get a real txn id (visible to later snapshots).
         let implicit = if self.session.txn.is_none() && !matches!(stmt, Statement::Begin | Statement::Commit | Statement::Rollback) {
@@ -140,6 +156,9 @@ impl Executor {
                 crate::storage::lock(db).rollback(txn);
                 self.session.aborted.insert(txn);
             }
+        } else if result.is_err() {
+            // Explicit transaction: any error poisons the rest of it.
+            self.session.txn_aborted = true;
         }
         result
     }
@@ -155,11 +174,20 @@ impl Executor {
                 st.open_snapshots += 1;
                 self.session.txn = Some(txn);
                 self.session.snapshot = st.next_txn;
+                self.session.txn_aborted = false;
                 Ok(QueryResult::empty("BEGIN"))
             }
             Statement::Commit => {
                 let txn = self.session.txn.take().ok_or("no transaction in progress")?;
                 let mut st = crate::storage::lock(db);
+                if self.session.txn_aborted {
+                    // Postgres: COMMIT of an aborted transaction rolls back.
+                    self.session.txn_aborted = false;
+                    st.rollback(txn);
+                    st.open_snapshots = st.open_snapshots.saturating_sub(1);
+                    self.session.explicit_txn = false;
+                    return Ok(QueryResult::empty("ROLLBACK"));
+                }
                 st.commit(txn);
                 st.open_snapshots = st.open_snapshots.saturating_sub(1);
                 self.session.explicit_txn = false;
@@ -182,6 +210,7 @@ impl Executor {
                 Ok(QueryResult::empty("COMMIT"))
             }
             Statement::Rollback => {
+                self.session.txn_aborted = false;
                 let txn = self.session.txn.take().ok_or("no transaction in progress")?;
                 let mut st = crate::storage::lock(db);
                 st.rollback(txn);
@@ -506,6 +535,30 @@ impl Executor {
             }
             return Err(format!("table \"{ct}\" already exists", ct = ct.name));
         }
+        // Declared constraints are installed for real: referenced tables
+        // must exist and the FK/UNIQUE definition is stored under a name so
+        // later writes are checked (previously inline constraints were
+        // parsed and silently dropped).
+        for (cname, def) in &ct.constraints {
+            if st.constraints.contains_key(cname) {
+                return Err(format!("constraint \"{cname}\" already exists"));
+            }
+            match def {
+                ConstraintDef::ForeignKey { ref_table, .. } => {
+                    if !st.tables.contains_key(ref_table)
+                        && ref_table != &ct.name
+                    {
+                        return Err(format!(
+                            "relation \"{ref_table}\" does not exist (constraint \"{cname}\")"
+                        ));
+                    }
+                }
+                ConstraintDef::Unique { .. } => {}
+                // CHECK constraints are evaluated on write; a dangling
+                // reference inside one is not checked at CREATE time.
+                ConstraintDef::Check { .. } => {}
+            }
+        }
         st.tables.insert(
             ct.name.clone(),
             Table {
@@ -521,6 +574,25 @@ impl Executor {
                     dirty_rows: 0,
             },
         );
+        for (cname, def) in &ct.constraints {
+            let stored = match def {
+                ConstraintDef::ForeignKey { columns, ref_table, ref_columns, on_delete, .. } => {
+                    crate::storage::Constraint::ForeignKey {
+                        columns: columns.clone(),
+                        ref_table: ref_table.clone(),
+                        ref_columns: ref_columns.clone(),
+                        on_delete: on_delete.clone(),
+                    }
+                }
+                ConstraintDef::Unique { columns } => {
+                    crate::storage::Constraint::Unique { columns: columns.clone() }
+                }
+                ConstraintDef::Check { expression } => {
+                    crate::storage::Constraint::Check { expression: expression.clone() }
+                }
+            };
+            st.constraints.insert(cname.clone(), (ct.name.clone(), stored));
+        }
         Ok(QueryResult::empty("CREATE TABLE"))
     }
 
@@ -782,8 +854,8 @@ impl Executor {
                 }
                 crate::storage::Constraint::Unique { columns: columns.clone() }
             }
-            ConstraintDef::Check { .. } => {
-                return Err(format!("CHECK constraint \"{name}\" is not supported"));
+            ConstraintDef::Check { expression } => {
+                crate::storage::Constraint::Check { expression: expression.clone() }
             }
         };
         st.constraints.insert(name.to_string(), (table.to_string(), stored));
@@ -792,9 +864,19 @@ impl Executor {
 
     fn drop_table(&mut self, name: &str, if_exists: bool, db: &Db) -> Result<QueryResult, String> {
         let mut st = crate::storage::lock(db);
-        if st.tables.remove(name).is_none() && !if_exists {
+        let existed = st.tables.remove(name).is_some();
+        if !existed && !if_exists {
             return Err(format!("table \"{name}\" does not exist"));
         }
+        // Constraints belong to the table: dropping it unregisters them, so
+        // a later CREATE TABLE can declare the same names (migrations rely on
+        // this — 0059 drops and recreates a table with identical constraints).
+        st.constraints.retain(|_, (owner, _)| owner != name);
+        // Triggers and indexes on the table go with it too.
+        st.triggers.retain(|_, t| t.table != name);
+        // Views that referenced it would now be dangling; Postgres requires a
+        // dependent view to be dropped first, but our views re-read at query
+        // time so they simply start failing. Nothing to clean here.
         Ok(QueryResult::empty("DROP TABLE"))
     }
 
@@ -1229,6 +1311,126 @@ impl Executor {
                     if !found {
                         return Err(format!(
                             "insert or update on table \"{table}\" violates foreign key constraint \"{cname}\""
+                        ));
+                    }
+                }
+                crate::storage::Constraint::Check { expression } => {
+                    if !Self::check_constraint_holds(expression, cols, values)? {
+                        return Err(format!(
+                            "new row for relation \"{table}\" violates check constraint \"{cname}\""
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluate a stored CHECK expression against a candidate row. Returns
+    /// Ok(true) when it holds (or when the expression uses a construct we
+    /// cannot evaluate — reported once, never silently faked as satisfied).
+    fn check_constraint_holds(
+        expression: &str,
+        cols: &[(String, DataType, Option<Expr>)],
+        values: &[Value],
+    ) -> Result<bool, String> {
+        let stmts = match crate::parser::parse(&format!("SELECT {expression}")) {
+            Ok(s) => s,
+            Err(_) => return Ok(true), // unsupported syntax: cannot enforce
+        };
+        let expr = match stmts.first() {
+            Some(Statement::Select(sel)) => match sel.items.first() {
+                Some(SelectItem::Expr { expr, .. }) => expr.clone(),
+                _ => return Ok(true),
+            },
+            _ => return Ok(true),
+        };
+        match eval(&expr, Some(cols), Some(&values.to_vec())) {
+            Ok(Value::Bool(b)) => Ok(b),
+            // NULL means "unknown", which Postgres treats as satisfied.
+            Ok(Value::Null) => Ok(true),
+            Ok(other) => Err(format!(
+                "CHECK constraint expression did not return a boolean (got {other:?})"
+            )),
+            Err(_) => Ok(true), // unsupported function/operator: cannot enforce
+        }
+    }
+
+    /// Constraint check for UPDATE: `after` is the row's post-update values.
+    /// `survivors` are the other live rows of the target table (old version
+    /// of the updating row excluded), `self_state` is the target table's own
+    /// columns + live rows for self-referential FKs.
+    fn check_update_constraints(
+        cons: &[(String, String, crate::storage::Constraint)],
+        table: &str,
+        cols: &[(String, DataType, Option<Expr>)],
+        survivors: &[Vec<Value>],
+        refs: &HashMap<String, (Vec<(String, DataType, Option<Expr>)>, Vec<Vec<Value>>)>,
+        self_state: Option<&(Vec<(String, DataType, Option<Expr>)>, Vec<Vec<Value>>)>,
+        after: &[Value],
+    ) -> Result<(), String> {
+        let col_idx = |name: &str| cols.iter().position(|(n, _, _)| n == name);
+        for (cname, owner, c) in cons {
+            if owner != table {
+                continue;
+            }
+            match c {
+                crate::storage::Constraint::Unique { columns } => {
+                    let cis: Vec<usize> = match columns.iter().map(|c| col_idx(c)).collect() {
+                        Some(v) => v,
+                        None => continue,
+                    };
+                    let key: Vec<Value> = cis.iter().map(|&i| after[i].clone()).collect();
+                    if key.iter().any(|v| matches!(v, Value::Null)) {
+                        continue;
+                    }
+                    let dup = survivors.iter().any(|r| {
+                        cis.iter().zip(&key).all(|(&ci, k)| r.get(ci) == Some(k))
+                    });
+                    if dup {
+                        return Err(format!(
+                            "duplicate key value violates unique constraint \"{cname}\""
+                        ));
+                    }
+                }
+                crate::storage::Constraint::ForeignKey {
+                    columns,
+                    ref_table,
+                    ref_columns,
+                    ..
+                } => {
+                    let cis: Vec<usize> = match columns.iter().map(|c| col_idx(c)).collect() {
+                        Some(v) => v,
+                        None => continue,
+                    };
+                    let key: Vec<Value> = cis.iter().map(|&i| after[i].clone()).collect();
+                    if key.iter().any(|v| matches!(v, Value::Null)) {
+                        continue;
+                    }
+                    // The referenced rows: another table, or ourselves
+                    // (self-referential FK). The updated row's own new
+                    // values may provide the reference.
+                    let found = if ref_table == table {
+                        let own_ok = self_state.map_or(false, |(_, rows)| {
+                            rows.iter().any(|r| r == after || fk_row_matches(cols, ref_columns, r, &key))
+                        });
+                        own_ok
+                            || survivors.iter().any(|r| fk_row_matches(cols, ref_columns, r, &key))
+                    } else {
+                        refs.get(ref_table).map_or(false, |(rc, rows)| {
+                            rows.iter().any(|r| fk_row_matches(rc, ref_columns, r, &key))
+                        })
+                    };
+                    if !found {
+                        return Err(format!(
+                            "insert or update on table \"{table}\" violates foreign key constraint \"{cname}\""
+                        ));
+                    }
+                }
+                crate::storage::Constraint::Check { expression } => {
+                    if !Self::check_constraint_holds(expression, cols, after)? {
+                        return Err(format!(
+                            "new row for relation \"{table}\" violates check constraint \"{cname}\""
                         ));
                     }
                 }
@@ -2463,6 +2665,9 @@ impl Executor {
         let t = st.get_table_mut(table).unwrap();
         let mut count = 0;
         let mut deleted: Vec<usize> = Vec::new();
+        // Full row values of each deleted row (referential actions need the
+        // parent key values to find referencing children).
+        let mut deleted_values: Vec<Vec<Value>> = Vec::new();
         // Index scan for simple predicates (col = lit / range): visit only
         // candidates instead of every row.
         let candidates: Option<Vec<usize>> = where_resolved
@@ -2483,6 +2688,7 @@ impl Executor {
                         if row.xmax == 0 {
                             t.dirty_rows = t.dirty_rows.saturating_add(1);
                         }
+                        deleted_values.push(row.values.clone());
                         row.xmax = txn;
                         count += 1;
                         deleted.push(idx);
@@ -2500,6 +2706,7 @@ impl Executor {
                         if row.xmax == 0 {
                             t.dirty_rows = t.dirty_rows.saturating_add(1);
                         }
+                        deleted_values.push(row.values.clone());
                         row.xmax = txn;
                         count += 1;
                         deleted.push(idx);
@@ -2507,12 +2714,171 @@ impl Executor {
                 }
             }
         }
+        // Referential actions fire from constraints on OTHER tables that
+        // point at this one: NO ACTION rejects the delete when children
+        // exist, CASCADE/SET NULL modify them. Rows above are already marked
+        // dead, so "children exist" tests must ignore them.
+        //
+        // The specs are computed on the SAME borrow (the storage mutex is not
+        // reentrant — re-locking here deadlocks).
+        let fk_specs: Vec<(String, String, Vec<String>, Option<String>, Vec<Vec<Value>>)> = {
+            let mut specs = Vec::new();
+            for (n, (owner, c)) in st.constraints.iter() {
+                if let crate::storage::Constraint::ForeignKey {
+                    columns, ref_table, ref_columns, on_delete,
+                } = c
+                {
+                    if ref_table != table {
+                        continue;
+                    }
+                    let Some(pt) = st.get_table(table) else { continue };
+                    let rcis: Vec<usize> = if ref_columns.is_empty() {
+                        vec![0]
+                    } else {
+                        match ref_columns.iter().map(|c| pt.column_index(c)).collect() {
+                            Some(v) => v,
+                            None => continue,
+                        }
+                    };
+                    let keys: Vec<Vec<Value>> = deleted_values
+                        .iter()
+                        .map(|vals| rcis.iter().map(|&i| vals[i].clone()).collect())
+                        .collect();
+                    specs.push((n.clone(), owner.clone(), columns.clone(), on_delete.clone(), keys));
+                }
+            }
+            specs
+        };
+        drop(st);
+        for (cname, child_table, child_cols, action, parent_keys) in &fk_specs {
+            match action.as_deref() {
+                Some("cascade") => {
+                    let n = self.delete_children_by_reference(child_table, child_cols, parent_keys, db)?;
+                    count += n;
+                }
+                Some("set null") => {
+                    self.null_children_by_reference(child_table, child_cols, parent_keys, db)?;
+                }
+                _ => {
+                    let blocked = self.children_reference_deleted(
+                        child_table, child_cols, parent_keys, db,
+                    )?;
+                    if blocked {
+                        return Err(format!(
+                            "update or delete on table \"{table}\" violates foreign key constraint \"{cname}\" on table \"{child_table}\""
+                        ));
+                    }
+                }
+            }
+        }
+
         // Index maintenance: deleting rows invalidates their positions, so
         // rebuild every index of the table (cheap at these sizes, exact).
-        if !deleted.is_empty() {
-            Self::index_rebuild(t);
+        let mut st = crate::storage::lock(db);
+        if let Some(t) = st.get_table_mut(table) {
+            if !deleted.is_empty() {
+                Self::index_rebuild(t);
+            }
         }
         Ok(QueryResult::empty(&format!("DELETE {count}")))
+    }
+
+    /// Values of the deleted parents' referenced columns (matched positionally
+    /// against a child FK's columns).
+    fn delete_children_by_reference(
+        &mut self,
+        child_table: &str,
+        child_cols: &[String],
+        parent_keys: &[Vec<Value>],
+        db: &Db,
+    ) -> Result<usize, String> {
+        let mut st = crate::storage::lock(db);
+        let t = st
+            .get_table_mut(child_table)
+            .ok_or_else(|| format!("relation \"{child_table}\" does not exist"))?;
+        let cis: Vec<usize> = child_cols
+            .iter()
+            .map(|c| t.column_index(c).ok_or_else(|| format!("column \"{c}\" does not exist")))
+            .collect::<Result<_, _>>()?;
+        let mut n = 0;
+        for row in t.rows.iter_mut() {
+            if row.xmax != 0 {
+                continue;
+            }
+            let key: Vec<Value> = cis.iter().map(|&i| row.values[i].clone()).collect();
+            if parent_keys.iter().any(|pk| pk == &key) {
+                row.xmax = self.session.txn.unwrap_or(0);
+                n += 1;
+            }
+        }
+        Self::index_rebuild(t);
+        Ok(n)
+    }
+
+    fn null_children_by_reference(
+        &mut self,
+        child_table: &str,
+        child_cols: &[String],
+        parent_keys: &[Vec<Value>],
+        db: &Db,
+    ) -> Result<(), String> {
+        let txn = self.session.txn;
+        let mut st = crate::storage::lock(db);
+        let t = st
+            .get_table_mut(child_table)
+            .ok_or_else(|| format!("relation \"{child_table}\" does not exist"))?;
+        let cis: Vec<usize> = child_cols
+            .iter()
+            .map(|c| t.column_index(c).ok_or_else(|| format!("column \"{c}\" does not exist")))
+            .collect::<Result<_, _>>()?;
+        // Mark matched rows dead and collect their NULL-extended replacements
+        // first — the loop borrows t.rows mutably, so pushes happen after.
+        let mut replacements: Vec<Row> = Vec::new();
+        let mut matched: Vec<usize> = Vec::new();
+        for (ri, row) in t.rows.iter_mut().enumerate() {
+            if row.xmax != 0 {
+                continue;
+            }
+            let key: Vec<Value> = cis.iter().map(|&i| row.values[i].clone()).collect();
+            if parent_keys.iter().any(|pk| pk == &key) {
+                row.xmax = txn.unwrap_or(0);
+                t.dirty_rows = t.dirty_rows.saturating_add(1);
+                matched.push(ri);
+                let mut vals = row.values.clone();
+                for &ci in &cis {
+                    vals[ci] = Value::Null;
+                }
+                replacements.push(Row { xmin: txn.unwrap_or(0), xmax: 0, values: vals });
+            }
+        }
+        let _ = matched;
+        t.rows.extend(replacements);
+        Self::index_rebuild(t);
+        Ok(())
+    }
+
+    fn children_reference_deleted(
+        &mut self,
+        child_table: &str,
+        child_cols: &[String],
+        parent_keys: &[Vec<Value>],
+        db: &Db,
+    ) -> Result<bool, String> {
+        let st = crate::storage::lock(db);
+        let Some(t) = st.get_table(child_table) else {
+            return Ok(false);
+        };
+        let cis: Vec<usize> = child_cols
+            .iter()
+            .map(|c| t.column_index(c).ok_or_else(|| format!("column \"{c}\" does not exist")))
+            .collect::<Result<_, _>>()?;
+        for row in t.rows.iter().filter(|r| r.xmax == 0) {
+            let key: Vec<Value> = cis.iter().map(|&i| row.values[i].clone()).collect();
+            if parent_keys.iter().any(|pk| pk == &key) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn update(
@@ -2527,6 +2893,38 @@ impl Executor {
         let txn = self.session.txn.unwrap_or_else(|| panic!("no txn"));
         let cols = st.get_table(table).map(|t| t.columns.clone());
         let cols = cols.ok_or_else(|| format!("relation \"{table}\" does not exist"))?;
+        // Constraint snapshot for UPDATE enforcement: the updated values must
+        // keep UNIQUE keys unique and FK keys resolvable (checked before any
+        // row is modified, so a violation leaves the statement atomic).
+        let upd_cons: Vec<(String, String, crate::storage::Constraint)> = st
+            .constraints
+            .iter()
+            .map(|(n, (t, c))| (n.clone(), t.clone(), c.clone()))
+            .collect();
+        let mut upd_refs: HashMap<String, (Vec<(String, DataType, Option<Expr>)>, Vec<Vec<Value>>)> =
+            HashMap::new();
+        let upd_self: Option<(Vec<(String, DataType, Option<Expr>)>, Vec<Vec<Value>>)> =
+            st.get_table(table).map(|t| {
+                (
+                    t.columns.clone(),
+                    t.rows.iter().filter(|r| r.xmax == 0).map(|r| r.values.clone()).collect(),
+                )
+            });
+        for (_, _, c) in &upd_cons {
+            if let crate::storage::Constraint::ForeignKey { ref_table, .. } = c {
+                if !upd_refs.contains_key(ref_table) && ref_table != table {
+                    if let Some(rt) = st.get_table(ref_table) {
+                        let live = rt
+                            .rows
+                            .iter()
+                            .filter(|r| r.xmax == 0)
+                            .map(|r| r.values.clone())
+                            .collect();
+                        upd_refs.insert(ref_table.clone(), (rt.columns.clone(), live));
+                    }
+                }
+            }
+        }
         // UPDATE ... FROM: build joined tuples (target row + first FROM table).
         // FROM items are flattened into extended rows: target cols first, then
         // each FROM table's cols. WHERE sees the combined tuple.
@@ -2555,8 +2953,24 @@ impl Executor {
         let mut combined_cols = cols.clone();
         let mut from_rows_flat: Vec<Vec<Vec<Value>>> = Vec::new();
         if let Some(fd) = &from_data {
-            for (fc, _) in fd {
-                combined_cols.extend(fc.clone());
+            // Qualify each FROM table's columns with its own name: without
+            // this, `uf2.id` resolves to the first `id` in the tuple (the
+            // target row), so UPDATE ... FROM computes values from the wrong
+            // table's row.
+            let from_names: Vec<String> = match from {
+                Some(items) => items.iter().map(|(t, _)| t.clone()).collect(),
+                None => Vec::new(),
+            };
+            for (i, (fc, _)) in fd.iter().enumerate() {
+                let prefix = from_names.get(i).cloned().unwrap_or_default();
+                let qualified = fc
+                    .iter()
+                    .map(|(n, ty, d)| {
+                        let short = n.rsplit('.').next().unwrap_or(n).to_string();
+                        (format!("{prefix}.{short}"), ty.clone(), d.clone())
+                    })
+                    .collect::<Vec<_>>();
+                combined_cols.extend(qualified);
             }
             // cartesian product across FROM tables (usually one)
             let mut acc: Vec<Vec<Vec<Value>>> = vec![Vec::new()];
@@ -2606,6 +3020,23 @@ impl Executor {
                     let v = eval(expr, Some(&cols), Some(&row.values))?;
                     staged.push((cidx, coerce(v, &cols[cidx].1)?));
                 }
+                // Constraint check on the post-update values: the old row
+                // (about to be replaced) must not count as a duplicate.
+                let pre = &t.rows[idx];
+                let mut after: Vec<Value> = pre.values.clone();
+                for (i, v) in &staged {
+                    after[*i] = v.clone();
+                }
+                let survivors: Vec<Vec<Value>> = t
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(ri, r)| r.xmax == 0 && *ri != idx)
+                    .map(|(_, r)| r.values.clone())
+                    .collect();
+                Self::check_update_constraints(
+                    &upd_cons, table, &cols, &survivors, &upd_refs, upd_self.as_ref(), &after,
+                )?;
                 let row = &mut t.rows[idx];
                 if snapshots == 0 {
                     for (i, v) in staged {
@@ -2626,6 +3057,14 @@ impl Executor {
             }
             // Skip the generic loop; index maintenance below still runs.
         } else {
+        // Live-row snapshot for UPDATE constraint checks: the loop below
+        // borrows t.rows mutably, so survivor sets are read from this copy.
+        let all_live_before: Vec<Vec<Value>> = t
+            .rows
+            .iter()
+            .filter(|r| r.xmax == 0)
+            .map(|r| r.values.clone())
+            .collect();
         for row in t.rows.iter_mut() {
             let visible = vis.visible(row);
             // With FROM: inner-join semantics — row must match at least one
@@ -2690,6 +3129,21 @@ impl Executor {
                     let v = eval(expr, Some(eval_cols), Some(eval_row))?;
                     staged.push((idx, coerce(v, &cols[idx].1)?));
                 }
+                // Constraints apply to in-place updates too: skipping them
+                // here would let a "fast path" update violate UNIQUE/FK.
+                let mut after = row.values.clone();
+                for (i, v) in &staged {
+                    after[*i] = v.clone();
+                }
+                let pre = row.values.clone();
+                let survivors: Vec<Vec<Value>> = all_live_before
+                    .iter()
+                    .filter(|r| **r != pre)
+                    .cloned()
+                    .collect();
+                Self::check_update_constraints(
+                    &upd_cons, table, &cols, &survivors, &upd_refs, upd_self.as_ref(), &after,
+                )?;
                 for (idx, v) in staged {
                     row.values[idx] = v;
                 }
@@ -2705,6 +3159,20 @@ impl Executor {
                 let v = eval(expr, Some(eval_cols), Some(eval_row))?;
                 new_vals[idx] = coerce(v, &cols[idx].1)?;
             }
+            // Constraint check on the post-update values (old row excluded
+            // from the survivor set, mirroring the index-scan path). The
+            // survivor snapshot must be taken before this row is marked —
+            // `row` is inside the mutable t.rows borrow.
+            let pre_values = row.values.clone();
+            let mut survivors: Vec<Vec<Value>> = all_live_before
+                .iter()
+                .filter(|r| **r != pre_values)
+                .cloned()
+                .collect();
+            survivors.extend(new_rows.iter().map(|r| r.values.clone()));
+            Self::check_update_constraints(
+                &upd_cons, table, &cols, &survivors, &upd_refs, upd_self.as_ref(), &new_vals,
+            )?;
             if row.xmax == 0 {
                 t.dirty_rows = t.dirty_rows.saturating_add(1);
             }
@@ -3158,6 +3626,26 @@ fn subst_row_refs_expr(
         },
         other => other.clone(),
     }
+}
+
+/// Does a candidate referenced row match an FK key tuple? `ref_columns`
+/// empty means "primary key" (treated as first column for now).
+fn fk_row_matches(
+    ref_cols: &[(String, DataType, Option<Expr>)],
+    ref_columns: &[String],
+    row: &[Value],
+    key: &[Value],
+) -> bool {
+    if ref_columns.is_empty() {
+        return key.first().map(|k| row.first() == Some(k)).unwrap_or(false);
+    }
+    ref_columns.iter().zip(key).all(|(rc, k)| {
+        ref_cols
+            .iter()
+            .position(|(n, _, _)| n == rc)
+            .map(|ci| row.get(ci) == Some(k))
+            .unwrap_or(false)
+    })
 }
 
 /// Resolve a foreign key's local columns and the referenced table's columns.

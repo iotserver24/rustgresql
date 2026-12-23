@@ -416,7 +416,11 @@ async fn run_simple_query(
         parser::parse(sql).map_err(|e| format!("42601: {e}"))?
     };
     if stmts.is_empty() {
-        write_msg(writer, b'I', &[]).await?; // EmptyQueryResponse
+        // EmptyQueryResponse, then ReadyForQuery like any other simple query
+        // (libpq blocks until the Z message; skipping it hangs clients).
+        write_msg(writer, b'I', &[]).await?;
+        let status = if executor.in_txn() { 'T' } else { 'I' };
+        write_msg(writer, b'Z', &[status as u8]).await?;
         return Ok(());
     }
     for stmt in &stmts {

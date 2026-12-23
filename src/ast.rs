@@ -293,6 +293,10 @@ pub struct CreateTable {
     pub name: String,
     pub columns: Vec<ColumnDef>,
     pub if_not_exists: bool,
+    /// Constraints declared inline (column-level REFERENCES and table-level
+    /// UNIQUE/FOREIGN KEY). Previously parsed-and-skipped, so migrations
+    /// declared integrity rules that were never installed.
+    pub constraints: Vec<(String, ConstraintDef)>,
 }
 
 #[derive(Debug, Clone)]

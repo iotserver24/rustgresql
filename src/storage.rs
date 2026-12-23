@@ -164,6 +164,8 @@ pub enum Constraint {
         on_delete: Option<String>,
     },
     Unique { columns: Vec<String> },
+    /// CHECK (expression) — stored as SQL text and evaluated on every write.
+    Check { expression: String },
 }
 
 #[derive(Default)]

@@ -322,6 +322,26 @@ impl Parser {
             "uuid" => DataType::Uuid,
             "jsonb" => DataType::Jsonb,
             "json" => DataType::Jsonb,
+            // OID and the reg* aliases are 32-bit unsigned identifiers.
+            // Regression-suite catalog queries use them heavily; modelling
+            // them as int keeps comparisons and output working.
+            "oid" | "regproc" | "regprocedure" | "regoper" | "regoperator"
+            | "regclass" | "regtype" | "regrole" | "regnamespace" | "regconfig"
+            | "regdictionary" | "xid" | "cid" | "tid" => DataType::Int,
+            // Untyped/informational types the catalogs expose as text.
+            "name" | "char" | "bpchar" | "cstring" | "pg_node_tree" | "aclitem"
+            | "anyelement" | "anyarray" | "anytype" | "anyenum" | "record"
+            | "void" | "unknown" => DataType::Text,
+            "tinyint" | "smallint" | "int2" | "smallserial" | "serial2" => DataType::Int,
+            "serial" | "serial4" | "bigserial" | "serial8" => DataType::BigInt,
+            "inet" | "cidr" | "macaddr" | "macaddr8" | "bit" | "varbit"
+            | "bit varying" | "money" | "point" | "line" | "lseg" | "box"
+            | "path" | "polygon" | "circle" | "pg_lsn" | "tsvector" | "tsquery"
+            | "xml" | "bytea" | "interval" | "date" | "time" | "timetz"
+            | "int4range" | "int8range" | "numrange" | "tsrange" | "tstzrange"
+            | "daterange" | "int4multirange" | "int8multirange"
+            | "nummultirange" | "tsmultirange" | "tstzmultirange"
+            | "datemultirange" => DataType::Text,
             "timestamp" | "timestamptz" => {
                 if base == "timestamp" {
                     // timestamp with time zone / timestamptz
@@ -360,39 +380,40 @@ impl Parser {
         let name = self.parse_ident()?;
         self.expect_symbol('(')?;
         let mut columns = Vec::new();
+        let mut constraints: Vec<(String, ConstraintDef)> = Vec::new();
+        let mut autoname = 0usize;
         loop {
-            // Table-level constraint? (CONSTRAINT name ... | UNIQUE(...) | PRIMARY KEY(...))
+            // Table-level constraint: named or auto. UNIQUE/FOREIGN KEY are
+            // stored and enforced; CHECK is rejected rather than skipped
+            // (a skipped constraint is a false success).
             if self.peek() == Token::Ident("constraint".into())
                 || self.peek() == Token::Ident("unique".into())
                 || self.peek() == Token::Ident("primary".into())
                 || self.peek() == Token::Ident("foreign".into())
                 || self.peek() == Token::Ident("check".into())
             {
-                // skip to the next comma at depth 0 or the closing paren
-                let mut depth = 0i32;
-                loop {
-                    match self.next() {
-                        Token::Symbol('(') => depth += 1,
-                        Token::Symbol(')') if depth == 0 => {
-                            // consumed the final ')'
-                            return Ok(Statement::CreateTable(CreateTable {
-                                name,
-                                columns,
-                                if_not_exists,
-                            }));
-                        }
-                        Token::Symbol(')') => depth -= 1,
-                        Token::Symbol(',') if depth == 0 => break,
-                        Token::Eof => return Err("unterminated CREATE TABLE".into()),
-                        _ => {}
-                    }
+                let cname = if self.eat_keyword("constraint") {
+                    self.parse_ident()?
+                } else {
+                    autoname += 1;
+                    format!("{name}_c{autoname}")
+                };
+                let def = match self.parse_constraint_def()? {
+                    Some(d) => d,
+                    None => return Err("unsupported constraint in CREATE TABLE".into()),
+                };
+                constraints.push((cname, def));
+                if self.eat_symbol(',') {
+                    continue;
                 }
-                continue;
+                break;
             }
             let col = self.parse_ident()?;
             let ty = self.parse_data_type()?;
-            // column constraints: capture DEFAULT, skip the rest
+            // column constraints: capture DEFAULT and any declared
+            // UNIQUE/PRIMARY KEY/CHECK, then keep going.
             let mut default = None;
+            let mut pending_cname: Option<String> = None;
             loop {
                 if self.eat_keyword("not") {
                     self.expect_keyword("null")?;
@@ -401,43 +422,97 @@ impl Parser {
                     if self.eat_symbol('(') {
                         self.skip_parens()?;
                     }
+                    // Column-level PRIMARY KEY implies UNIQUE.
+                    autoname += 1;
+                    let cname = pending_cname.take()
+                        .unwrap_or_else(|| format!("{name}_{col}_pkey{autoname}"));
+                    constraints.push((
+                        cname,
+                        ConstraintDef::Unique { columns: vec![col.clone()] },
+                    ));
                 } else if self.eat_keyword("unique") {
                     if self.eat_symbol('(') {
                         self.skip_parens()?;
                     }
+                    // Column-level UNIQUE used to be parsed and dropped, so
+                    // the rule was never enforced.
+                    autoname += 1;
+                    let cname = pending_cname.take()
+                        .unwrap_or_else(|| format!("{name}_{col}_key{autoname}"));
+                    constraints.push((
+                        cname,
+                        ConstraintDef::Unique { columns: vec![col.clone()] },
+                    ));
                 } else if self.eat_keyword("default") {
                     default = Some(self.parse_default_expr()?);
                 } else if self.eat_keyword("references") {
-                    // possibly schema-qualified: "public"."chat_rooms"
-                    self.next(); // table name
-                    // skip .qualifier chains
-                    while self.eat_symbol('.') {
-                        self.next();
-                    }
-                    if self.eat_symbol('(') {
-                        self.skip_parens()?;
-                    }
-                    // ON DELETE/UPDATE actions
+                    // Column-level FK: store it as a real constraint instead
+                    // of skipping (skipping silently drops the integrity rule).
+                    let ref_table = self.parse_qualified_name()?;
+                    let ref_columns = if self.peek() == Token::Symbol('(') {
+                        self.parse_paren_idents()?
+                    } else {
+                        Vec::new()
+                    };
+                    let mut on_delete = None;
+                    let mut on_update = None;
                     while self.eat_keyword("on") {
-                        self.next(); // delete|update
-                        while self.eat_keyword("cascade")
-                            || self.eat_keyword("restrict")
-                            || self.eat_keyword("no")
-                            || self.eat_keyword("set")
-                            || self.eat_keyword("action")
-                            || self.eat_keyword("null")
-                            || self.eat_keyword("default")
-                        {
-                            // consume action words (no action, set null, etc.)
-                        }
+                        let which = if self.eat_keyword("delete") {
+                            &mut on_delete
+                        } else if self.eat_keyword("update") {
+                            &mut on_update
+                        } else {
+                            break;
+                        };
+                        let action = if self.eat_keyword("cascade") {
+                            "cascade"
+                        } else if self.eat_keyword("restrict") {
+                            "restrict"
+                        } else if self.eat_keyword("set") {
+                            if self.eat_keyword("null") {
+                                "set null"
+                            } else {
+                                self.expect_keyword("default")?;
+                                "set default"
+                            }
+                        } else if self.eat_keyword("no") {
+                            self.expect_keyword("action")?;
+                            "no action"
+                        } else {
+                            return Err("expected a referential action".into());
+                        };
+                        *which = Some(action.to_string());
                     }
+                    autoname += 1;
+                    constraints.push((
+                        format!("{name}_{col}_f{autoname}"),
+                        ConstraintDef::ForeignKey {
+                            columns: vec![col.clone()],
+                            ref_table,
+                            ref_columns,
+                            on_delete,
+                            on_update,
+                        },
+                    ));
                 } else if self.eat_keyword("check") {
+                    // Column-level CHECK: store its text so it is evaluated on
+                    // writes (skipping it made the constraint decorative).
                     self.expect_symbol('(')?;
+                    let start = self.pos;
                     self.skip_parens()?;
+                    let text = self.tokens_to_text(start, self.pos - 1);
+                    autoname += 1;
+                    let cname = pending_cname.take()
+                        .unwrap_or_else(|| format!("{name}_{col}_check{autoname}"));
+                    constraints.push((
+                        cname,
+                        ConstraintDef::Check { expression: text },
+                    ));
                 } else if self.eat_keyword("constraint") {
-                    // CONSTRAINT <name> <constraint...> — skip the name, then
-                    // keep looping so the following UNIQUE/PRIMARY/... is consumed
-                    self.next();
+                    // Named column constraint: take the name, then keep
+                    // looping so the following UNIQUE/PRIMARY/CHECK is
+                    // consumed and captured under that name.
+                    pending_cname = Some(self.parse_ident()?);
                 } else {
                     break;
                 }
@@ -449,7 +524,7 @@ impl Parser {
             break;
         }
         self.expect_symbol(')')?;
-        Ok(Statement::CreateTable(CreateTable { name, columns, if_not_exists }))
+        Ok(Statement::CreateTable(CreateTable { name, columns, if_not_exists, constraints }))
     }
 
     /// DEFAULT expression: a literal, a bare function call like now() or
@@ -743,9 +818,13 @@ impl Parser {
             return Ok(Some(ConstraintDef::Unique { columns }));
         }
         if self.eat_keyword("check") {
+            // Keep the expression text: it is evaluated on every write to the
+            // table, so the constraint is real rather than decorative.
             self.expect_symbol('(')?;
+            let start = self.pos;
             self.skip_parens()?;
-            return Ok(Some(ConstraintDef::Check { expression: String::new() }));
+            let text = self.tokens_to_text(start, self.pos - 1);
+            return Ok(Some(ConstraintDef::Check { expression: text }));
         }
         if self.eat_keyword("primary") {
             self.expect_keyword("key")?;
@@ -811,6 +890,11 @@ impl Parser {
             false
         };
         let name = self.parse_ident()?;
+        // DROP TABLE ... [CASCADE | RESTRICT]. We have no cross-table
+        // dependency tracking to restrict on, so CASCADE and RESTRICT both
+        // drop the table (its own constraints/triggers go with it).
+        self.eat_keyword("cascade") || self.eat_keyword("restrict");
+        self.eat_symbol(';');
         Ok(Statement::DropTable { name, if_exists })
     }
 
@@ -1325,6 +1409,15 @@ impl Parser {
         };
 
         loop {
+            // Postgres cast binds tighter than any binary operator and can
+            // also end the expression (`col::text` with nothing after it), so
+            // it is handled at the top of the loop rather than inside the
+            // operator match (where a trailing cast was silently dropped).
+            while self.peek() == Token::Cast {
+                self.next();
+                let ty = self.parse_data_type()?;
+                left = Expr::Cast { expr: Box::new(left), ty };
+            }
             let op = match self.peek() {
                 Token::Ident(kw) if kw == "and" => BinOp::And,
                 Token::Ident(kw) if kw == "or" => BinOp::Or,
@@ -1396,12 +1489,6 @@ impl Parser {
                 Token::Symbol('|') | Token::Concat => BinOp::Concat,
                 _ => break,
             };
-            // Postgres cast: expr::TypeName binds tighter than any binary op
-            if self.peek() == Token::Cast {
-                self.next();
-                let ty = self.parse_data_type()?;
-                left = Expr::Cast { expr: Box::new(left), ty };
-            }
             let prec = precedence(op);
             if prec < min_prec {
                 break;
@@ -1829,6 +1916,28 @@ fn parse_exists_leaf(text: &str) -> Result<Expr, String> {
         values: None,
         negated,
     })
+}
+
+impl Parser {
+    /// Render a token slice back to SQL text (for storing CHECK expressions).
+    fn tokens_to_text(&self, start: usize, end: usize) -> String {
+        self.toks[start..end]
+            .iter()
+            .map(|t| match t {
+                Token::Ident(s) => s.clone(),
+                Token::QuotedIdent(s) => format!("\"{s}\""),
+                Token::Int(n) => n.to_string(),
+                Token::Number(n) => n.clone(),
+                Token::Str(s) => format!("'{}'", s.replace('\'', "''")),
+                Token::Symbol(c) => c.to_string(),
+                Token::Cast => "::".to_string(),
+                Token::Concat => "||".to_string(),
+                Token::DollarQuoted(s) => format!("$${s}$$"),
+                other => format!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 }
 
 fn parse_many(sql: &[String]) -> Result<Vec<Statement>, String> {

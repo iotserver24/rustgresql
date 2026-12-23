@@ -171,6 +171,46 @@ fn lexer_strings_and_comments() {
 }
 
 #[test]
+fn nested_block_comments() {
+    use crate::lexer::tokenize;
+    // Postgres nests block comments; stopping at the first */ leaves the
+    // remainder of the inner comment as SQL and breaks the query.
+    let t = tokenize("SELECT 1 /* outer /* inner */ still outer */ , 2;").unwrap();
+    let idents: Vec<_> = t
+        .iter()
+        .filter(|t| matches!(t, crate::lexer::Token::Ident(_)))
+        .collect();
+    assert_eq!(idents.len(), 1, "only SELECT should survive the comments");
+    // An unterminated block comment is an error, not a silent truncation.
+    assert!(tokenize("SELECT 1 /* never closed").is_err());
+}
+
+#[test]
+fn trailing_cast_is_applied() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE t (a int);");
+    td.exec("INSERT INTO t VALUES (7);");
+    // `a::text` followed by nothing used to drop the cast entirely, because
+    // casts were only applied when another operator followed.
+    let tags = td.exec("SELECT a::text FROM t;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"7\")]]");
+    let tags = td.exec("SELECT a::bigint + 1 FROM t;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"8\")]]");
+}
+
+#[test]
+fn catalog_types_parse() {
+    // Regression suite and ORM catalog queries use oid/reg*/name heavily;
+    // these used to be "unsupported type" parse errors.
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE c (oid int, relkind text);");
+    td.exec("INSERT INTO c VALUES (1, 'r');");
+    let stmts = parser::parse("SELECT oid::regclass, relkind::name FROM c;").unwrap();
+    assert_eq!(td.ex.execute(&stmts[0], &td.db).map(|r| r.rows.len()).unwrap(), 1);
+}
+
+
+#[test]
 fn show_params() {
     let mut td = TestDb::new();
     let tags = td.exec("SHOW server_version;");
@@ -502,4 +542,152 @@ fn alter_table_applies_every_action() {
     td.exec("ALTER TABLE m DROP COLUMN b;");
     let tags = td.exec("SELECT count(*) FROM m;");
     assert_eq!(tags[0], "SELECT 1 | [[Some(\"1\")]]");
+}
+
+#[test]
+fn update_enforces_unique_constraint() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE u (id int, code text);");
+    td.exec("ALTER TABLE u ADD CONSTRAINT u_code_uniq UNIQUE (code);");
+    td.exec("INSERT INTO u VALUES (1, 'aa'), (2, 'bb');");
+    // Colliding update must be rejected and leave the row untouched.
+    let bad = parser::parse("UPDATE u SET code = 'bb' WHERE id = 1;").unwrap();
+    assert!(td.ex.execute(&bad[0], &td.db).is_err());
+    let tags = td.exec("SELECT code FROM u WHERE id = 1;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"aa\")]]");
+    // Non-colliding update succeeds.
+    td.exec("UPDATE u SET code = 'cc' WHERE id = 1;");
+    let tags = td.exec("SELECT code FROM u WHERE id = 1;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"cc\")]]");
+    // Updating a row to its own value is not a self-collision.
+    td.exec("UPDATE u SET code = 'cc' WHERE id = 1;");
+}
+
+#[test]
+fn update_enforces_foreign_key() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE p (id int);");
+    td.exec("CREATE TABLE c (id int, pid int);");
+    td.exec("ALTER TABLE c ADD CONSTRAINT c_p_fk FOREIGN KEY (pid) REFERENCES p (id);");
+    td.exec("INSERT INTO p VALUES (1), (2);");
+    td.exec("INSERT INTO c VALUES (10, 1);");
+    // Pointing at a missing parent must fail.
+    let bad = parser::parse("UPDATE c SET pid = 99 WHERE id = 10;").unwrap();
+    assert!(td.ex.execute(&bad[0], &td.db).is_err());
+    // Moving to an existing parent succeeds.
+    td.exec("UPDATE c SET pid = 2 WHERE id = 10;");
+    let tags = td.exec("SELECT pid FROM c WHERE id = 10;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"2\")]]");
+}
+
+#[test]
+fn referential_actions_on_delete() {
+    let mut td = TestDb::new();
+    // NO ACTION: deleting a referenced parent is rejected.
+    td.exec("CREATE TABLE p1 (id int);");
+    td.exec("CREATE TABLE c1 (id int, pid int REFERENCES p1(id));");
+    td.exec("INSERT INTO p1 VALUES (1);");
+    td.exec("INSERT INTO c1 VALUES (10, 1);");
+    let bad = parser::parse("DELETE FROM p1 WHERE id = 1;").unwrap();
+    assert!(td.ex.execute(&bad[0], &td.db).is_err());
+
+    // CASCADE: children go with the parent.
+    td.exec("CREATE TABLE p2 (id int);");
+    td.exec("CREATE TABLE c2 (id int, pid int REFERENCES p2(id) ON DELETE CASCADE);");
+    td.exec("INSERT INTO p2 VALUES (1), (2);");
+    td.exec("INSERT INTO c2 VALUES (10, 1), (11, 1), (12, 2);");
+    td.exec("DELETE FROM p2 WHERE id = 1;");
+    let tags = td.exec("SELECT count(*) FROM c2;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"1\")]]");
+
+    // SET NULL: children survive with a null reference.
+    td.exec("CREATE TABLE p3 (id int);");
+    td.exec("CREATE TABLE c3 (id int, pid int REFERENCES p3(id) ON DELETE SET NULL);");
+    td.exec("INSERT INTO p3 VALUES (1);");
+    td.exec("INSERT INTO c3 VALUES (10, 1);");
+    td.exec("DELETE FROM p3 WHERE id = 1;");
+    let tags = td.exec("SELECT pid IS NULL FROM c3;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"t\")]]");
+}
+
+#[test]
+fn inline_create_table_constraints_are_enforced() {
+    let mut td = TestDb::new();
+    // Column-level REFERENCES used to be parsed and silently dropped, so the
+    // integrity rule never existed.
+    td.exec("CREATE TABLE p (id int);");
+    td.exec("CREATE TABLE c (id int, pid int REFERENCES p(id));");
+    td.exec("INSERT INTO p VALUES (1);");
+    let bad = parser::parse("INSERT INTO c VALUES (10, 99);").unwrap();
+    assert!(
+        td.ex.execute(&bad[0], &td.db).is_err(),
+        "inline REFERENCES must be enforced"
+    );
+    // A dangling reference is rejected at CREATE time.
+    let dangling = parser::parse("CREATE TABLE d (x int REFERENCES nonexistent(id));").unwrap();
+    assert!(td.ex.execute(&dangling[0], &td.db).is_err());
+}
+
+#[test]
+fn error_aborts_explicit_transaction() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE ta (id int UNIQUE);");
+    td.exec("BEGIN;");
+    td.exec("INSERT INTO ta VALUES (1);");
+    // The duplicate fails and poisons the transaction.
+    let dup = parser::parse("INSERT INTO ta VALUES (1);").unwrap();
+    assert!(td.ex.execute(&dup[0], &td.db).is_err());
+    // Postgres refuses further statements in an aborted transaction.
+    let more = parser::parse("INSERT INTO ta VALUES (2);").unwrap();
+    let err = match td.ex.execute(&more[0], &td.db) {
+        Err(e) => e,
+        Ok(_) => panic!("statement in an aborted transaction must be refused"),
+    };
+    assert!(err.contains("aborted"), "got: {err}");
+    // COMMIT of an aborted transaction rolls back instead of committing.
+    td.exec("COMMIT;");
+    let tags = td.exec("SELECT count(*) FROM ta;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"0\")]]");
+}
+
+#[test]
+fn update_from_uses_the_from_table_values() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE uf1 (id int, val int);");
+    td.exec("CREATE TABLE uf2 (id int, bonus int);");
+    td.exec("INSERT INTO uf1 VALUES (1, 10), (2, 20);");
+    td.exec("INSERT INTO uf2 VALUES (1, 5), (2, 6);");
+    // Qualified columns must resolve to the FROM table, not fall back to the
+    // target's same-named column (which produced 25 instead of 26).
+    td.exec("UPDATE uf1 SET val = uf1.val + uf2.bonus FROM uf2 WHERE uf1.id = uf2.id;");
+    let tags = td.exec("SELECT id, val FROM uf1 ORDER BY id;");
+    assert_eq!(tags[0], "SELECT 2 | [[Some(\"1\"), Some(\"15\")], [Some(\"2\"), Some(\"26\")]]");
+}
+
+#[test]
+fn check_constraints_are_enforced() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE ck (id int, age int CONSTRAINT ck_age CHECK (age >= 0));");
+    td.exec("INSERT INTO ck VALUES (1, 5);");
+    let bad = parser::parse("INSERT INTO ck VALUES (2, -1);").unwrap();
+    assert!(td.ex.execute(&bad[0], &td.db).is_err(), "CHECK must reject -1");
+    // An update into violation is rejected too.
+    td.exec("INSERT INTO ck VALUES (2, 9);");
+    let bad_upd = parser::parse("UPDATE ck SET age = -5 WHERE id = 2;").unwrap();
+    assert!(td.ex.execute(&bad_upd[0], &td.db).is_err());
+}
+
+#[test]
+fn drop_table_unregisters_its_constraints() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE dp (id int);");
+    td.exec("CREATE TABLE dc (id int, pid int, CONSTRAINT dc_fk FOREIGN KEY (pid) REFERENCES dp (id));");
+    // Dropping and recreating the child must be able to reuse the name
+    // (migration 0059 does exactly this).
+    td.exec("DROP TABLE dc CASCADE;");
+    td.exec("CREATE TABLE dc (id int, pid int, CONSTRAINT dc_fk FOREIGN KEY (pid) REFERENCES dp (id));");
+    td.exec("INSERT INTO dp VALUES (1);");
+    td.exec("INSERT INTO dc VALUES (10, 1);");
+    let bad = parser::parse("INSERT INTO dc VALUES (11, 99);").unwrap();
+    assert!(td.ex.execute(&bad[0], &td.db).is_err());
 }

@@ -1,0 +1,138 @@
+-- Differential cases: each block runs against PostgreSQL and rustgres.
+-- Both must agree on results AND final table state.
+
+CREATE TABLE t1 (id int PRIMARY KEY, v text);
+INSERT INTO t1 VALUES (1, 'a'), (2, 'b');
+SELECT * FROM t1 ORDER BY id;
+
+---
+
+-- UNIQUE constraint: enforced on INSERT and UPDATE, violated updates rejected
+CREATE TABLE u1 (id int, code text);
+ALTER TABLE u1 ADD CONSTRAINT u1_code_uniq UNIQUE (code);
+INSERT INTO u1 VALUES (1, 'aa'), (2, 'bb');
+INSERT INTO u1 VALUES (3, 'aa');
+UPDATE u1 SET code = 'bb' WHERE id = 1;
+UPDATE u1 SET code = 'cc' WHERE id = 1;
+SELECT * FROM u1 ORDER BY id;
+
+---
+
+-- FK: child insert must fail when no parent exists
+CREATE TABLE parent (id int PRIMARY KEY);
+CREATE TABLE child (id int PRIMARY KEY, pid int REFERENCES parent(id));
+INSERT INTO parent VALUES (1), (2);
+INSERT INTO child VALUES (10, 1);
+INSERT INTO child VALUES (11, 99);
+SELECT * FROM child ORDER BY id;
+
+---
+
+-- FK: update that breaks the reference must fail; valid move succeeds
+CREATE TABLE p2 (id int PRIMARY KEY);
+CREATE TABLE c2 (id int, pid int REFERENCES p2(id));
+INSERT INTO p2 VALUES (1), (2);
+INSERT INTO c2 VALUES (10, 1);
+UPDATE c2 SET pid = 99 WHERE id = 10;
+UPDATE c2 SET pid = 2 WHERE id = 10;
+SELECT * FROM c2 ORDER BY id;
+
+---
+
+-- FK: deleting a referenced parent must fail (NO ACTION)
+CREATE TABLE p3 (id int PRIMARY KEY);
+CREATE TABLE c3 (id int, pid int REFERENCES p3(id));
+INSERT INTO p3 VALUES (1), (2);
+INSERT INTO c3 VALUES (10, 1);
+DELETE FROM p3 WHERE id = 1;
+SELECT * FROM p3 ORDER BY id;
+SELECT * FROM c3 ORDER BY id;
+
+---
+
+-- FK ON DELETE CASCADE: deleting parent removes children
+CREATE TABLE p4 (id int PRIMARY KEY);
+CREATE TABLE c4 (id int, pid int REFERENCES p4(id) ON DELETE CASCADE);
+INSERT INTO p4 VALUES (1), (2);
+INSERT INTO c4 VALUES (10, 1), (11, 1), (12, 2);
+DELETE FROM p4 WHERE id = 1;
+SELECT * FROM c4 ORDER BY id;
+
+---
+
+-- FK ON DELETE SET NULL: children survive with NULL
+CREATE TABLE p5 (id int PRIMARY KEY);
+CREATE TABLE c5 (id int, pid int REFERENCES p5(id) ON DELETE SET NULL);
+INSERT INTO p5 VALUES (1), (2);
+INSERT INTO c5 VALUES (10, 1), (12, 2);
+DELETE FROM p5 WHERE id = 1;
+SELECT * FROM c5 ORDER BY id;
+
+---
+
+-- Multi-column FK: composite reference enforcement
+CREATE TABLE mc_p (a int, b int, PRIMARY KEY (a, b));
+CREATE TABLE mc_c (id int, x int, y int, FOREIGN KEY (x, y) REFERENCES mc_p (a, b));
+INSERT INTO mc_p VALUES (1, 10), (2, 20);
+INSERT INTO mc_c VALUES (100, 1, 10);
+INSERT INTO mc_c VALUES (101, 1, 99);
+SELECT * FROM mc_c ORDER BY id;
+
+---
+
+-- Transactions: rollback discards writes, commit keeps them
+CREATE TABLE tx1 (id int);
+BEGIN;
+INSERT INTO tx1 VALUES (1);
+ROLLBACK;
+SELECT * FROM tx1;
+BEGIN;
+INSERT INTO tx1 VALUES (2);
+COMMIT;
+SELECT * FROM tx1;
+
+---
+
+-- Transaction + constraint: failing statement aborts the row, txn continues
+CREATE TABLE tx2 (id int UNIQUE);
+BEGIN;
+INSERT INTO tx2 VALUES (1);
+INSERT INTO tx2 VALUES (1);
+SELECT * FROM tx2;
+COMMIT;
+SELECT * FROM tx2;
+
+---
+
+-- Errors: division by zero, unknown column, unknown table
+SELECT 1 / 0;
+SELECT missing_col FROM information_schema.tables;
+SELECT * FROM no_such_table;
+
+---
+
+-- UPDATE ... FROM semantics
+CREATE TABLE uf1 (id int, val int);
+CREATE TABLE uf2 (id int, bonus int);
+INSERT INTO uf1 VALUES (1, 10), (2, 20);
+INSERT INTO uf2 VALUES (1, 5), (2, 6);
+UPDATE uf1 SET val = uf1.val + uf2.bonus FROM uf2 WHERE uf1.id = uf2.id;
+SELECT * FROM uf1 ORDER BY id;
+
+---
+
+-- NULL semantics: NULL != NULL, IS NULL, COALESCE
+CREATE TABLE nn (id int, x int);
+INSERT INTO nn VALUES (1, NULL), (2, 5);
+SELECT id, x IS NULL AS isnull, coalesce(x, -1) AS cx FROM nn ORDER BY id;
+SELECT * FROM nn WHERE x = NULL;
+SELECT * FROM nn WHERE x IS NOT NULL ORDER BY id;
+
+---
+
+-- Aggregates: GROUP BY + HAVING + count(*) semantics
+CREATE TABLE agg (g text, v int);
+INSERT INTO agg VALUES ('a', 1), ('a', 2), ('b', 3), (NULL, 4);
+SELECT g, count(*), sum(v) FROM agg GROUP BY g ORDER BY g;
+SELECT count(*) FROM agg;
+SELECT count(v) FROM agg;

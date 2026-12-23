@@ -32,13 +32,29 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token>, String> {
             }
             continue;
         }
-        /* block comment */
+        // Block comment. Postgres allows nesting, so depth is tracked.
         if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
             i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+            let mut depth = 1;
+            while i < chars.len() {
+                if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                    depth += 1;
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
                 i += 1;
             }
-            i = (i + 2).min(chars.len());
+            if depth != 0 {
+                return Err("unterminated /* comment".into());
+            }
             continue;
         }
         if c == '\'' {
