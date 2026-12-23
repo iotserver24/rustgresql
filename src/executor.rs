@@ -124,8 +124,8 @@ impl Executor {
             Statement::Delete { table, where_clause } => {
                 self.delete(table, where_clause.as_ref(), db)
             }
-            Statement::Update { table, assignments, where_clause } => {
-                self.update(table, assignments, where_clause.as_ref(), db)
+            Statement::Update { table, assignments, from, where_clause, .. } => {
+                self.update(table, assignments, from.as_ref(), where_clause.as_ref(), db)
             }
             Statement::Show { param } => {
                 let v = match param.as_str() {

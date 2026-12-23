@@ -695,6 +695,14 @@ impl Parser {
     fn parse_update(&mut self) -> Result<Statement, String> {
         self.expect_keyword("update")?;
         let table = self.parse_ident()?;
+        // optional table alias: UPDATE t alias SET ...
+        let alias = if self.peek() == Token::Ident("set".into()) {
+            None
+        } else if matches!(self.peek(), Token::Ident(s) if s != "set") {
+            Some(self.parse_ident()?)
+        } else {
+            None
+        };
         self.expect_keyword("set")?;
         let mut assignments = Vec::new();
         loop {
@@ -707,11 +715,32 @@ impl Parser {
             }
             break;
         }
+        // UPDATE ... FROM other alias (acts like an inner join)
+        let from = if self.eat_keyword("from") {
+            let mut tables = Vec::new();
+            loop {
+                let t = self.parse_ident()?;
+                // optional alias
+                let a = if matches!(self.peek(), Token::Ident(s) if !is_reserved(&s)) {
+                    Some(self.parse_ident()?)
+                } else {
+                    None
+                };
+                tables.push((t, a));
+                if self.eat_symbol(',') {
+                    continue;
+                }
+                break;
+            }
+            Some(tables)
+        } else {
+            None
+        };
         let mut where_clause = None;
         if self.eat_keyword("where") {
             where_clause = Some(self.parse_expr(0)?);
         }
-        Ok(Statement::Update { table, assignments, where_clause })
+        Ok(Statement::Update { table, alias, from, assignments, where_clause })
     }
 
     /// Precedence-climbing expression parser.

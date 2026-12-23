@@ -142,7 +142,14 @@ pub enum Statement {
     CreateTable(CreateTable),
     DropTable { name: String, if_exists: bool },
     Delete { table: String, where_clause: Option<Expr> },
-    Update { table: String, assignments: Vec<(String, Expr)>, where_clause: Option<Expr> },
+    Update {
+        table: String,
+        alias: Option<String>,
+        /// UPDATE ... FROM other [(alias)] — inner-join semantics
+        from: Option<Vec<(String, Option<String>)>>,
+        assignments: Vec<(String, Expr)>,
+        where_clause: Option<Expr>,
+    },
     AlterTable(AlterTable),
     Begin,
     Commit,
