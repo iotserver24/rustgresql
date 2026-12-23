@@ -27,7 +27,9 @@ await Promise.all(
 const args = process.argv.slice(2).join(' ');
 const script = `#!/bin/bash
 cd /home/user/rustgres
-ulimit -v 4000000
+# The official suite needs more than 4 GB for a few groups (the sandbox has
+# 16 GB). The 4 GB cap is for the app builds, not this run.
+ulimit -v 8000000
 cargo build --release 2>&1 | grep -E "^error" | head -20
 bash scripts/pg-official-regress.sh ${args}
 `;

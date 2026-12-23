@@ -3439,7 +3439,10 @@ impl Executor {
                         }
                         _ => "?column?".to_string(),
                     }),
-                    SelectItem::Wildcard => unreachable!(),
+                    // SELECT * in an aggregate query contributes the table's
+                    // columns; naming it keeps RowDescription aligned with the
+                    // rows instead of diverging (or panicking).
+                    SelectItem::Wildcard => "_wildcard".to_string(),
                 })
                 .collect();
             let types: Vec<String> = out
