@@ -324,7 +324,21 @@ impl Parser {
             }
             Token::Ident(kw) if kw == "rollback" || kw == "abort" => {
                 self.next();
+                // ROLLBACK TO [SAVEPOINT] name undoes only back to the mark.
+                if self.eat_keyword("to") {
+                    self.eat_keyword("savepoint");
+                    return Ok(Statement::RollbackTo(self.parse_ident()?));
+                }
                 Ok(Statement::Rollback)
+            }
+            Token::Ident(kw) if kw == "savepoint" => {
+                self.next();
+                Ok(Statement::Savepoint(self.parse_ident()?))
+            }
+            Token::Ident(kw) if kw == "release" => {
+                self.next();
+                self.eat_keyword("savepoint");
+                Ok(Statement::ReleaseSavepoint(self.parse_ident()?))
             }
             Token::Ident(kw) if kw == "set" => {
                 // SET <param> = <value> | SET <param> TO <value> | SET SESSION/

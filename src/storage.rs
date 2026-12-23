@@ -186,6 +186,13 @@ pub struct Storage {
     pub open_snapshots: u32,
 }
 
+/// Row versions of every table at a SAVEPOINT, for partial rollback.
+#[derive(Debug, Clone)]
+pub struct SavepointState {
+    pub tables: HashMap<String, Vec<Row>>,
+    pub next_oid: Option<i64>,
+}
+
 pub type Db = Arc<Mutex<Storage>>;
 
 pub fn new_db() -> Db {
@@ -220,6 +227,34 @@ impl Storage {
                     r.xmax = 0;
                 }
             }
+        }
+    }
+
+    /// Snapshot of every table's row versions, for SAVEPOINT. Restoring it
+    /// undoes everything done since the mark, which is exactly the semantics
+    /// SAVEPOINT requires (and cheap at these data sizes).
+    pub fn savepoint(&self) -> SavepointState {
+        let mut tables = HashMap::new();
+        for (name, t) in &self.tables {
+            tables.insert(name.clone(), t.rows.clone());
+        }
+        SavepointState { tables, next_oid: None }
+    }
+
+    /// Undo everything recorded since `state` was taken.
+    pub fn restore(&mut self, state: &SavepointState) {
+        // Rows of tables created after the mark disappear with the table.
+        let known: std::collections::HashSet<&String> = state.tables.keys().collect();
+        self.tables.retain(|name, _| known.contains(name));
+        for (name, rows) in &state.tables {
+            if let Some(t) = self.tables.get_mut(name) {
+                t.rows = rows.clone();
+            }
+        }
+        // Rows carrying MVCC stamps need visibility checks; freshly restored
+        // rows may hold either kind, so recount conservatively.
+        for t in self.tables.values_mut() {
+            t.dirty_rows = t.rows.iter().filter(|r| r.xmin != 0 || r.xmax != 0).count() as u32;
         }
     }
 

@@ -623,3 +623,42 @@ CREATE TABLE don (g text, v int);
 INSERT INTO don VALUES ('a', 1), ('a', 5), ('b', 2), ('b', 9);
 SELECT DISTINCT ON (g) g, v FROM don ORDER BY g, v;
 SELECT DISTINCT ON (g) g, v FROM don ORDER BY g, v DESC;
+
+---
+
+-- SAVEPOINT: rollback to a mark discards only later work
+CREATE TABLE sv (v int);
+BEGIN;
+INSERT INTO sv VALUES (1);
+SAVEPOINT s1;
+INSERT INTO sv VALUES (2);
+ROLLBACK TO SAVEPOINT s1;
+INSERT INTO sv VALUES (3);
+COMMIT;
+SELECT v FROM sv ORDER BY v;
+
+---
+
+-- RELEASE keeps the work
+CREATE TABLE sv2 (v int);
+BEGIN;
+INSERT INTO sv2 VALUES (1);
+SAVEPOINT a;
+INSERT INTO sv2 VALUES (2);
+RELEASE SAVEPOINT a;
+COMMIT;
+SELECT v FROM sv2 ORDER BY v;
+
+---
+
+-- An error aborts the transaction, and rollback to a savepoint recovers it
+CREATE TABLE sv3 (v int UNIQUE);
+INSERT INTO sv3 VALUES (1);
+BEGIN;
+SAVEPOINT before;
+INSERT INTO sv3 VALUES (2);
+INSERT INTO sv3 VALUES (1);
+ROLLBACK TO SAVEPOINT before;
+INSERT INTO sv3 VALUES (3);
+COMMIT;
+SELECT v FROM sv3 ORDER BY v;

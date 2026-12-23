@@ -48,6 +48,8 @@ struct Session {
     /// whole transaction on the first failed statement: later statements are
     /// refused ("current transaction is aborted") and COMMIT rolls back.
     txn_aborted: bool,
+    /// Savepoints in creation order: (name, row snapshot at the mark).
+    savepoints: Vec<(String, crate::storage::SavepointState)>,
 }
 
 /// Borrowed snapshot of visibility state — lets row loops run without
@@ -83,6 +85,7 @@ impl Session {
             trigger_ctx: None,
             trigger_depth: 0,
             txn_aborted: false,
+            savepoints: Vec::new(),
         }
     }
 
@@ -118,8 +121,16 @@ impl Executor {
         // An aborted transaction only accepts ROLLBACK/COMMIT; everything
         // else is refused, exactly like Postgres. Without this, a failed
         // statement's earlier writes would still be committed.
+        // ROLLBACK TO SAVEPOINT is the way out of an aborted transaction, so
+        // it must stay allowed; COMMIT (which rolls back) and ROLLBACK too.
         if self.session.txn_aborted
-            && !matches!(stmt, Statement::Rollback | Statement::Commit)
+            && !matches!(
+                stmt,
+                Statement::Rollback
+                    | Statement::Commit
+                    | Statement::RollbackTo(_)
+                    | Statement::Savepoint(_)
+            )
         {
             return Err(
                 "25P02: current transaction is aborted, commands ignored until end of transaction block"
@@ -191,6 +202,7 @@ impl Executor {
                 st.commit(txn);
                 st.open_snapshots = st.open_snapshots.saturating_sub(1);
                 self.session.explicit_txn = false;
+                self.session.savepoints.clear();
                 // Visibility fast-path recompute after txn end. A row needs a
                 // visibility check iff: it's dead (xmax set), or any other
                 // explicit snapshot is open and the row was versioned (its
@@ -209,8 +221,51 @@ impl Executor {
                 }
                 Ok(QueryResult::empty("COMMIT"))
             }
+            // SAVEPOINT: remember the row versions so ROLLBACK TO can undo
+            // everything after this point without ending the transaction.
+            Statement::Savepoint(name) => {
+                if self.session.txn.is_none() {
+                    return Err("SAVEPOINT can only be used in transaction blocks".into());
+                }
+                let st = crate::storage::lock(db);
+                let state = st.savepoint();
+                drop(st);
+                self.session.savepoints.push((name.clone(), state));
+                // A savepoint also clears the aborted state, as PostgreSQL does.
+                self.session.txn_aborted = false;
+                Ok(QueryResult::empty("SAVEPOINT"))
+            }
+            Statement::RollbackTo(name) => {
+                let idx = self
+                    .session
+                    .savepoints
+                    .iter()
+                    .rposition(|(n, _)| n == name)
+                    .ok_or_else(|| format!("savepoint \"{name}\" does not exist"))?;
+                let state = self.session.savepoints[idx].1.clone();
+                {
+                    let mut st = crate::storage::lock(db);
+                    st.restore(&state);
+                }
+                // Marks created after this one no longer exist.
+                self.session.savepoints.truncate(idx + 1);
+                self.session.txn_aborted = false;
+                Ok(QueryResult::empty("ROLLBACK"))
+            }
+            Statement::ReleaseSavepoint(name) => {
+                let idx = self
+                    .session
+                    .savepoints
+                    .iter()
+                    .rposition(|(n, _)| n == name)
+                    .ok_or_else(|| format!("savepoint \"{name}\" does not exist"))?;
+                // RELEASE keeps the work and drops this mark and later ones.
+                self.session.savepoints.truncate(idx);
+                Ok(QueryResult::empty("RELEASE"))
+            }
             Statement::Rollback => {
                 self.session.txn_aborted = false;
+                self.session.savepoints.clear();
                 let txn = self.session.txn.take().ok_or("no transaction in progress")?;
                 let mut st = crate::storage::lock(db);
                 st.rollback(txn);

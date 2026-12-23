@@ -677,6 +677,12 @@ pub enum Statement {
     Begin,
     Commit,
     Rollback,
+    /// SAVEPOINT name — mark a point inside the transaction.
+    Savepoint(String),
+    /// ROLLBACK TO [SAVEPOINT] name — undo back to the mark.
+    RollbackTo(String),
+    /// RELEASE [SAVEPOINT] name — drop the mark, keeping the work.
+    ReleaseSavepoint(String),
     Show { param: String },
     /// SET / RESET of a session parameter. GUCs are not modelled; accepted
     /// because they change no stored state.
