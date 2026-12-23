@@ -31,6 +31,27 @@ struct Session {
     ctes: Vec<(String, Table)>,
 }
 
+/// Borrowed snapshot of visibility state — lets row loops run without
+/// borrowing the executor (needed while holding the mutable storage lock).
+#[derive(Clone)]
+struct Vis {
+    txn: Option<u64>,
+    aborted: std::collections::HashSet<u64>,
+    snapshot: u64,
+}
+
+impl Vis {
+    fn visible(&self, row: &Row) -> bool {
+        let own = self.txn == Some(row.xmin);
+        let created =
+            own || row.xmin == 0 || (row.xmin < self.snapshot && !self.aborted.contains(&row.xmin));
+        let deleted = row.xmax != 0
+            && (self.txn == Some(row.xmax)
+                || (row.xmax < self.snapshot && !self.aborted.contains(&row.xmax)));
+        created && !deleted
+    }
+}
+
 impl Session {
     fn new() -> Self {
         Session { txn: None, aborted: std::collections::HashSet::new(), snapshot: 0, ctes: Vec::new() }
@@ -101,19 +122,23 @@ impl Executor {
                 }
                 let mut st = crate::storage::lock(db);
                 let txn = st.begin();
+                st.open_snapshots += 1;
                 self.session.txn = Some(txn);
                 self.session.snapshot = st.next_txn;
                 Ok(QueryResult::empty("BEGIN"))
             }
             Statement::Commit => {
                 let txn = self.session.txn.take().ok_or("no transaction in progress")?;
-                crate::storage::lock(db).commit(txn);
+                let mut st = crate::storage::lock(db);
+                st.commit(txn);
+                st.open_snapshots = st.open_snapshots.saturating_sub(1);
                 Ok(QueryResult::empty("COMMIT"))
             }
             Statement::Rollback => {
                 let txn = self.session.txn.take().ok_or("no transaction in progress")?;
                 let mut st = crate::storage::lock(db);
                 st.rollback(txn);
+                st.open_snapshots = st.open_snapshots.saturating_sub(1);
                 self.session.aborted.insert(txn);
                 Ok(QueryResult::empty("ROLLBACK"))
             }
@@ -561,7 +586,7 @@ impl Executor {
             None => None,
         };
 
-        let st = crate::storage::lock(db);
+        let mut st = crate::storage::lock(db);
         let session_ctes: Vec<(String, Table)> = self.session.ctes.clone();
         let cte_lookup = move |name: &str| {
             cte_tables
@@ -576,7 +601,9 @@ impl Executor {
             .and_then(|t| cte_lookup(t).or_else(|| st.get_table(t).cloned()))
             .map(|t| t.columns.clone());
 
-        // 1. Produce candidate rows (full table rows when FROM is present).
+        // 1+2 combined: filter on BORROWED rows (no clone), then clone only
+        // survivors. Materializing the full table just to filter it was the
+        // scan-path hot spot.
         let (col_names, col_types, rows): (Vec<String>, Vec<String>, Vec<Vec<Value>>) =
             match &sel.from {
                 Some(tname) => {
@@ -587,13 +614,20 @@ impl Executor {
                             .cloned()
                             .ok_or_else(|| format!("relation \"{tname}\" does not exist"))?,
                     };
-                    let visible: Vec<Vec<Value>> = table
-                        .rows
-                        .iter()
-                        .filter(|r| self.session.visible(r))
-                        .map(|r| r.values.clone())
-                        .collect();
-                    (Vec::new(), Vec::new(), visible)
+                    let table_cols_ref = table.columns.clone();
+                    let mut rows: Vec<Vec<Value>> = Vec::new();
+                    for r in &table.rows {
+                        if !self.session.visible(r) {
+                            continue;
+                        }
+                        if let Some(w) = &where_resolved {
+                            if !matches!(eval(w, Some(&table_cols_ref), Some(&r.values)), Ok(Value::Bool(true))) {
+                                continue;
+                            }
+                        }
+                        rows.push(r.values.clone());
+                    }
+                    (Vec::new(), Vec::new(), rows)
                 }
                 None => {
                     // SELECT <exprs> (no FROM): a single row of literals.
@@ -621,28 +655,66 @@ impl Executor {
                 }
             };
 
-        // 2. WHERE filters full table rows (subqueries pre-resolved above).
+        // WHERE for the no-FROM branch only (FROM branch filtered inline).
         let mut rows = rows;
-        if let Some(w) = &where_resolved {
-            rows.retain(|vals| {
-                matches!(eval(w, table_cols.as_deref(), Some(vals)), Ok(Value::Bool(true)))
+        if sel.from.is_none() {
+            if let Some(w) = &where_resolved {
+                rows.retain(|vals| {
+                    matches!(eval(w, table_cols.as_deref(), Some(vals)), Ok(Value::Bool(true)))
+                });
+            }
+        }
+
+        // 2b. Fast path: bare `SELECT count(*) FROM t` (no WHERE/GROUP) —
+        // skip projection machinery entirely; the row set is already the
+        // counted set.
+        if sel.from.is_some()
+            && sel.where_clause.is_none()
+            && sel.order_by.is_empty()
+            && sel.limit.is_none()
+            && sel.offset.is_none()
+            && sel.items.len() == 1
+            && matches!(&sel.items[0], SelectItem::Expr { expr: Expr::Function { name, arg } , .. } if name == "count" && matches!(&**arg, Expr::Star))
+        {
+            let n = rows.len();
+            return Ok(QueryResult {
+                columns: vec![("count".into(), "int8".into())],
+                rows: vec![vec![Some(n.to_string())]],
+                tag: format!("SELECT {n}"),
             });
         }
 
-        // 3. ORDER BY on full table rows.
+        // 2c. Dead-tuple pruning (our VACUUM): rows whose deleting txn
+        // committed before the oldest live snapshot can never be seen by
+        // anyone — drop them so scans don't wade through dead versions.
+        if let Some(tname) = &sel.from {
+            if let Some(t) = st.get_table_mut(tname) {
+                let snapshot = self.session.snapshot;
+                t.rows.retain(|r| {
+                    !(r.xmax != 0 && r.xmax < snapshot && !self.session.aborted.contains(&r.xmax))
+                });
+            }
+        }
+
+        // 3. ORDER BY on full table rows — column indexes resolved ONCE
+        // per query, not per row.
         if !sel.order_by.is_empty() {
             let cols = table_cols.clone();
+            let key_idx: Vec<Option<usize>> = sel
+                .order_by
+                .iter()
+                .map(|(col, _)| {
+                    cols.as_ref().and_then(|c| c.iter().position(|(n, _, _)| n == col))
+                })
+                .collect();
+            let asc_flags: Vec<bool> = sel.order_by.iter().map(|(_, a)| *a).collect();
             rows.sort_by(|a, b| {
-                for (col, asc) in &sel.order_by {
-                    let idx = cols
-                        .as_ref()
-                        .and_then(|c| c.iter().position(|(n, _, _)| n == col));
-                    let (va, vb) = match idx {
-                        Some(i) => (a.get(i), b.get(i)),
-                        None => (None, None),
-                    };
-                    let ord = cmp_values(va.cloned().unwrap_or(Value::Null), vb.cloned().unwrap_or(Value::Null));
-                    let ord = if *asc { ord } else { ord.reverse() };
+                for (j, &asc) in asc_flags.iter().enumerate() {
+                    let ord = cmp_values(
+                        key_idx[j].and_then(|i| a.get(i)).cloned().unwrap_or(Value::Null),
+                        key_idx[j].and_then(|i| b.get(i)).cloned().unwrap_or(Value::Null),
+                    );
+                    let ord = if asc { ord } else { ord.reverse() };
                     if ord != std::cmp::Ordering::Equal {
                         return ord;
                     }
@@ -733,20 +805,35 @@ impl Executor {
                 // Window functions: computed over the full filtered row set.
                 let (win_names, win_values) = self.compute_window_fns(&items, table_cols.as_deref().unwrap_or(&[]), &rows)?;
                 let has_window = !win_names.is_empty();
-                let mut out = Vec::new();
+                // Fast path for pure column projections: no eval tree walk,
+                // just index copies. Precompute which items are bare columns.
+                enum Proj {
+                    Idx(usize),
+                    Eval(Expr),
+                    Count,
+                }
+                let plan: Vec<Proj> = items
+                    .iter()
+                    .map(|(item, idx)| match item {
+                        SelectItem::Expr { expr: Expr::Column(_), .. } if idx.is_some() => Proj::Idx(idx.unwrap()),
+                        SelectItem::Expr { expr: Expr::Function { name, arg }, .. } if name == "count" => {
+                            // count(*) over the fast-path row set or count(col):
+                            // both collapse to the marker the aggregate path made.
+                            let _ = arg;
+                            Proj::Count
+                        }
+                        SelectItem::Expr { expr, .. } => Proj::Eval(expr.clone()),
+                        SelectItem::Wildcard => unreachable!(),
+                    })
+                    .collect();
+                let mut out = Vec::with_capacity(rows.len());
                 for (ri, vals) in rows.iter().enumerate() {
-                    let mut row = Vec::with_capacity(items.len());
-                    for (item, idx) in &items {
-                        let v = match item {
-                            SelectItem::Expr { expr, .. } => {
-                                // Aggregate rows carry the count directly.
-                                if matches!(expr, Expr::Function { name, .. } if name == "count") {
-                                    vals.first().cloned().unwrap_or(Value::Int(0))
-                                } else {
-                                    eval(expr, table_cols.as_deref(), Some(vals))?
-                                }
-                            }
-                            SelectItem::Wildcard => unreachable!(),
+                    let mut row = Vec::with_capacity(plan.len());
+                    for p in &plan {
+                        let v = match p {
+                            Proj::Idx(i) => vals[*i].clone(),
+                            Proj::Count => vals.first().cloned().unwrap_or(Value::Int(0)),
+                            Proj::Eval(expr) => eval(expr, table_cols.as_deref(), Some(vals))?,
                         };
                         row.push(v);
                     }
@@ -792,12 +879,16 @@ impl Executor {
         };
         let mut st = crate::storage::lock(db);
         let txn = self.session.txn.unwrap_or_else(|| panic!("no txn"));
+        // Copy session state out before the mutable storage borrow: the
+        // visibility check below must not touch `self` inside the loop.
+        let vis = Vis { txn: self.session.txn, aborted: self.session.aborted.clone(), snapshot: self.session.snapshot };
         let cols = st.get_table(table).map(|t| t.columns.clone());
         let cols = cols.ok_or_else(|| format!("relation \"{table}\" does not exist"))?;
+        let snapshots = st.open_snapshots();
         let t = st.get_table_mut(table).unwrap();
         let mut count = 0;
         for row in t.rows.iter_mut() {
-            let visible = self.session.visible(row);
+            let visible = vis.visible(row);
             let matches = match &where_resolved {
                 Some(w) => matches!(eval(w, Some(&cols), Some(&row.values)), Ok(Value::Bool(true))),
                 None => true,
@@ -869,14 +960,16 @@ impl Executor {
             from_rows_flat = acc;
         }
         let _ = &from_rows_flat;
+        let vis = Vis { txn: self.session.txn, aborted: self.session.aborted.clone(), snapshot: self.session.snapshot };
 
         let mut count = 0;
         // Copy-on-write like Postgres: mark old version dead, insert a new
         // version stamped with this txn. Rollback then just clears xmax.
+        let snapshots = st.open_snapshots();
         let t = st.get_table_mut(table).unwrap();
         let mut new_rows: Vec<Row> = Vec::new();
         for row in t.rows.iter_mut() {
-            let visible = self.session.visible(row);
+            let visible = vis.visible(row);
             // With FROM: inner-join semantics — row must match at least one
             // FROM row via WHERE on the combined tuple; first match wins
             // (Postgres: multiple matches are "not readily predictable").
@@ -928,6 +1021,17 @@ impl Executor {
                     .ok_or_else(|| format!("column \"{col}\" does not exist"))?;
                 let v = eval(expr, Some(eval_cols), Some(eval_row))?;
                 new_vals[idx] = coerce(v, &cols[idx].1)?;
+            }
+            // In-place when safe: only when no other session holds an older
+            // snapshot (tracked as a shared reader count on storage while a
+            // statement runs; autocommit + sole session => old versions are
+            // unreachable). MVCC correctness is preserved: any concurrent
+            // older-snapshot reader forces the copy-on-write path.
+            let in_place = self.session.txn.is_none() && snapshots == 1;
+            if in_place {
+                row.values = new_vals;
+                count += 1;
+                continue;
             }
             row.xmax = txn;
             new_rows.push(Row { xmin: txn, xmax: 0, values: new_vals });

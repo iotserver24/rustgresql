@@ -4,9 +4,11 @@
 //! startup, AuthenticationOk, ParameterStatus, simple + extended query
 //! protocols, and error responses.
 
+use crate::ast::Statement;
 use crate::executor::{Executor, QueryResult};
 use crate::parser;
 use crate::storage::Db;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -99,6 +101,7 @@ pub async fn handle_connection(socket: TcpStream, db: Db) -> Result<(), String> 
     writer.write_all(&startup).await.map_err(|e| e.to_string())?;
 
     let mut executor = Executor::new();
+    let mut stmt_cache: HashMap<u64, Vec<Statement>> = HashMap::new();
     loop {
         // --- Read one message: type byte + Int32 length + body.
         let mut hdr = [0u8; 5];
@@ -116,7 +119,7 @@ pub async fn handle_connection(socket: TcpStream, db: Db) -> Result<(), String> 
             b'Q' => {
                 // Simple query: NUL-terminated SQL string.
                 let (sql, _rest) = cstring(&body)?;
-                if let Err(e) = run_simple_query(&sql, &mut executor, &db, &mut writer).await {
+                if let Err(e) = run_simple_query(&sql, &mut executor, &db, &mut stmt_cache, &mut writer).await {
                     send_error(&mut writer, "XX000", &e).await?;
                     let status = if executor.in_txn() { 'E' } else { 'I' };
                     write_msg(&mut writer, b'Z', &[status as u8]).await?;
@@ -150,7 +153,7 @@ pub async fn handle_connection(socket: TcpStream, db: Db) -> Result<(), String> 
                 // Execute: run the pending SQL (FIFO).
                 let sql = PENDING.with(|p| p.borrow_mut().pop_front().unwrap_or_default());
                 if !sql.is_empty() {
-                    if let Err(e) = run_simple_query(&sql, &mut executor, &db, &mut writer).await {
+                    if let Err(e) = run_simple_query(&sql, &mut executor, &db, &mut stmt_cache, &mut writer).await {
                         send_error(&mut writer, "XX000", &e).await?;
                     }
                 } else {
@@ -193,9 +196,24 @@ async fn run_simple_query(
     sql: &str,
     executor: &mut Executor,
     db: &Db,
+    cache: &mut HashMap<u64, Vec<Statement>>,
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
 ) -> Result<(), String> {
-    let stmts = parser::parse(sql).map_err(|e| format!("42601: {e}"))?;
+    // Statement cache: identical SQL text reuses the parsed AST. Parsing is
+    // the dominant per-query cost for small statements; the AST is
+    // self-contained data, safe to replay.
+    let stmts = if sql.len() < 8192 {
+        let key = hash_query(sql);
+        if let Some(cached) = cache.get(&key) {
+            cached.clone()
+        } else {
+            let parsed = parser::parse(sql).map_err(|e| format!("42601: {e}"))?;
+            cache.insert(key, parsed.clone());
+            parsed
+        }
+    } else {
+        parser::parse(sql).map_err(|e| format!("42601: {e}"))?
+    };
     if stmts.is_empty() {
         write_msg(writer, b'I', &[]).await?; // EmptyQueryResponse
         return Ok(());
@@ -209,6 +227,16 @@ async fn run_simple_query(
     let status = if executor.in_txn() { 'T' } else { 'I' };
     write_msg(writer, b'Z', &[status as u8]).await?;
     Ok(())
+}
+
+/// FNV-1a: cheap, stable, collision risk negligible for a per-connection cache.
+fn hash_query(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 async fn write_result(

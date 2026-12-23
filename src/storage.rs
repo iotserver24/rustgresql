@@ -34,6 +34,9 @@ impl Table {
 pub struct Storage {
     pub tables: HashMap<String, Table>,
     pub next_txn: u64,
+    /// Sessions inside an explicit transaction (they hold a fixed snapshot
+    /// and may still need old row versions).
+    pub open_snapshots: u32,
 }
 
 pub type Db = Arc<Mutex<Storage>>;
@@ -51,6 +54,11 @@ impl Storage {
     pub fn begin(&mut self) -> u64 {
         self.next_txn += 1;
         self.next_txn
+    }
+
+    /// Sessions inside explicit transactions (may read old versions).
+    pub fn open_snapshots(&self) -> u32 {
+        self.open_snapshots
     }
 
     /// Commit: nothing to do in-memory; rows already stamped with txn id.
