@@ -55,11 +55,14 @@ Methodology: both servers on the same machine, real `psql` clients over the real
 | Startup → ReadyForQuery | **0.3 ms** | 2.8 ms |
 | **Total handshake** | **4.1 ms** | **3.2 ms** |
 
-**Memory** (RSS during the fair benchmark):
+**Memory** (RSS, measured):
 
-| rustgres | PostgreSQL 18 |
-|---|---|
-| **~31 MB** | ~40+ MB (shared_buffers etc.) |
+| Scenario | rustgres | PostgreSQL 18 |
+|---|---|---|
+| Idle server, empty/small DB | **~8 MB** | ~40+ MB (mostly fixed shared_buffers) |
+| During fair benchmark (2k-row table + caches) | ~31 MB | grows with buffers/work_mem |
+
+rustgres memory scales with actual data; Postgres pre-allocates a large fixed footprint regardless.
 
 **Progression** — every optimization is measured against the same workload:
 
