@@ -253,6 +253,7 @@ fn expr_to_sql(e: &Expr) -> String {
                 crate::ast::BinOp::Mul => "*",
                 crate::ast::BinOp::Div => "/",
                 crate::ast::BinOp::Mod => "%",
+                crate::ast::BinOp::Pow => "^",
                 crate::ast::BinOp::And => " AND ",
                 crate::ast::BinOp::Or => " OR ",
                 crate::ast::BinOp::Concat => "||",

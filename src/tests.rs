@@ -691,3 +691,26 @@ fn drop_table_unregisters_its_constraints() {
     let bad = parser::parse("INSERT INTO dc VALUES (11, 99);").unwrap();
     assert!(td.ex.execute(&bad[0], &td.db).is_err());
 }
+
+#[test]
+fn scalar_functions_and_operators() {
+    let mut td = TestDb::new();
+    // Bare zero-arg calls used to fail with "misplaced *".
+    let tags = td.exec("SELECT now() IS NOT NULL;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"t\")]]");
+    // md5 is core PostgreSQL, not an extension.
+    let tags = td.exec("SELECT md5('abc');");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"900150983cd24fb0d6963f7d28e17f72\")]]");
+    let tags = td.exec("SELECT md5('');");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"d41d8cd98f00b204e9800998ecf8427e\")]]");
+    // Exponentiation operator.
+    let tags = td.exec("SELECT 2 ^ 10;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"1024\")]]");
+    // SQL-standard substring syntax.
+    let tags = td.exec("SELECT substring('abcdef' from 2 for 3);");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"bcd\")]]");
+    let tags = td.exec("SELECT substring('abcdef' from 3);");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"cdef\")]]");
+    let tags = td.exec("SELECT initcap('hello world');");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"Hello World\")]]");
+}

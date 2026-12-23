@@ -763,6 +763,53 @@ impl Parser {
         Ok(Statement::AlterTable(AlterTable { table, actions, if_not_exists }))
     }
 
+    /// Substring's first operand. `FROM` is a reserved word here, so the
+    /// normal operand parser would swallow it as a column alias/qualifier;
+    /// parse a self-delimiting primary instead (literal, column, call or
+    /// parenthesised expression) plus any ::cast.
+    fn parse_substring_arg(&mut self) -> Result<Expr, String> {
+        let mut e = match self.next() {
+            Token::Str(s) => Expr::Literal(Value::Text(s)),
+            Token::Int(n) => Expr::Literal(Value::Int(n)),
+            Token::Number(s) => {
+                Expr::Literal(Value::Float(s.parse().map_err(|_| format!("bad number: {s}"))?))
+            }
+            Token::QuotedIdent(s) => Expr::Column(s),
+            Token::Ident(name) => {
+                if self.eat_symbol('(') {
+                    let mut args = Vec::new();
+                    if self.eat_symbol(')') {
+                        // zero-arg call
+                        return Ok(Expr::Function { name, arg: Box::new(Expr::Star) });
+                    }
+                    loop {
+                        args.push(self.parse_expr(0)?);
+                        if self.eat_symbol(',') {
+                            continue;
+                        }
+                        break;
+                    }
+                    self.expect_symbol(')')?;
+                    Expr::FunctionN { name, args }
+                } else {
+                    Expr::Column(name)
+                }
+            }
+            Token::Symbol('(') => {
+                let inner = self.parse_expr(0)?;
+                self.expect_symbol(')')?;
+                inner
+            }
+            t => return Err(format!("unexpected token in substring: {t:?}")),
+        };
+        while self.peek() == Token::Cast {
+            self.next();
+            let ty = self.parse_data_type()?;
+            e = Expr::Cast { expr: Box::new(e), ty };
+        }
+        Ok(e)
+    }
+
     /// Parse a constraint body after ADD CONSTRAINT <name>. Returns None for
     /// forms that need a feature we do not have (e.g. CHECK expressions).
     fn parse_constraint_def(&mut self) -> Result<Option<ConstraintDef>, String> {
@@ -1340,6 +1387,27 @@ impl Parser {
                     } else if self.eat_symbol('*') {
                         self.expect_symbol(')')?;
                         Box::new(Expr::Star)
+                    } else if name == "substring" || name == "substr" {
+                        // Two accepted shapes, disambiguated after the first
+                        // operand: SQL-standard `substring(x FROM a [FOR b])`
+                        // and the ordinary `substr(x, a[, b])` call.
+                        let first = self.parse_expr(0)?;
+                        if self.eat_keyword("from") {
+                            let start = self.parse_expr(0)?;
+                            let mut args = vec![first, start];
+                            if self.eat_keyword("for") {
+                                args.push(self.parse_expr(0)?);
+                            }
+                            self.expect_symbol(')')?;
+                            return Ok(Expr::FunctionN { name: "substr".into(), args });
+                        } else {
+                            let mut args = vec![first];
+                            while self.eat_symbol(',') {
+                                args.push(self.parse_expr(0)?);
+                            }
+                            self.expect_symbol(')')?;
+                            return Ok(Expr::FunctionN { name: "substr".into(), args });
+                        }
                     } else {
                         let a = self.parse_expr(0)?;
                         // Multi-arg functions are rare in v1 (no COALESCE etc.);
@@ -1486,6 +1554,7 @@ impl Parser {
                 Token::Symbol('*') => BinOp::Mul,
                 Token::Symbol('/') => BinOp::Div,
                 Token::Symbol('%') => BinOp::Mod,
+                Token::Symbol('^') => BinOp::Pow,
                 Token::Symbol('|') | Token::Concat => BinOp::Concat,
                 _ => break,
             };
@@ -2062,6 +2131,7 @@ fn precedence(op: BinOp) -> u8 {    match op {
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 3,
         BinOp::Add | BinOp::Sub => 4,
         BinOp::Mul | BinOp::Div | BinOp::Mod => 5,
+        BinOp::Pow => 6,
         BinOp::Concat => 4,
     }
 }

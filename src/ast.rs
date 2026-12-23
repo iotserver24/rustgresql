@@ -177,6 +177,8 @@ pub enum BinOp {
     Mul,
     Div,
     Mod,
+    /// PostgreSQL exponentiation: 2 ^ 10
+    Pow,
     Concat,
 }
 
