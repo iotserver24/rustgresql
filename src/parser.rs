@@ -1397,23 +1397,98 @@ impl Parser {
     }
 
     /// FROM item: table [alias], (subquery) [alias], or a join chain.
-    fn parse_from_item(&mut self) -> Result<FromItem, String> {
-        let mut left = if self.eat_symbol('(') {
-            // derived table: (SELECT ...) [alias] — body may be a UNION
-            // compound; executor materializes both shapes.
-            let body = match self.parse_statement()? {
-                Statement::Select(s) => SelectBody::Plain(Box::new(s)),
-                Statement::CompoundSelect(cs) => SelectBody::Compound(Box::new(cs)),
-                _ => return Err("only SELECT allowed in FROM (subquery)".into()),
-            };
+    /// A parenthesised FROM item: `(VALUES ...) [alias(cols)]` or
+    /// `(SELECT ...) [alias]`. The opening paren is already consumed.
+    /// A parenthesised FROM item: `(VALUES ...) [alias(cols)]` or
+    /// `(SELECT ...) [alias]`. The opening paren is already consumed.
+    fn parse_from_paren_item(&mut self) -> Result<FromItem, String> {
+        if matches!(self.peek(), Token::Ident(k) if k == "values") {
+            self.next();
+            let mut rows: Vec<Vec<Expr>> = Vec::new();
+            loop {
+                self.expect_symbol('(')?;
+                let mut row = Vec::new();
+                loop {
+                    row.push(self.parse_expr(0)?);
+                    if self.eat_symbol(',') {
+                        continue;
+                    }
+                    break;
+                }
+                self.expect_symbol(')')?;
+                rows.push(row);
+                if self.eat_symbol(',') {
+                    continue;
+                }
+                break;
+            }
             self.expect_symbol(')')?;
-            // derived-table alias: FROM (SELECT ...) s
+            // Alias forms: `AS t(v)`, `AS t`, `t(v)`, `t`.
+            self.eat_keyword("as");
             let alias = if matches!(self.peek(), Token::Ident(s) if !is_reserved(&s)) {
                 Some(self.parse_ident()?)
             } else {
                 None
             };
-            FromItem::Subquery(body, alias)
+            let mut col_names = Vec::new();
+            if self.eat_symbol('(') {
+                loop {
+                    col_names.push(self.parse_ident()?);
+                    if self.eat_symbol(',') {
+                        continue;
+                    }
+                    break;
+                }
+                self.expect_symbol(')')?;
+            }
+            return Ok(FromItem::Values(rows, alias, col_names));
+        }
+        // Derived table: (SELECT ...) [alias]. The body may be a UNION
+        // compound; the executor materializes both shapes.
+        let body = match self.parse_statement()? {
+            Statement::Select(s) => SelectBody::Plain(Box::new(s)),
+            Statement::CompoundSelect(cs) => SelectBody::Compound(Box::new(cs)),
+            _ => return Err("only SELECT allowed in FROM (subquery)".into()),
+        };
+        self.expect_symbol(')')?;
+        self.eat_keyword("as");
+        let alias = if matches!(self.peek(), Token::Ident(s) if !is_reserved(&s)) {
+            Some(self.parse_ident()?)
+        } else {
+            None
+        };
+        let mut col_names = Vec::new();
+        if self.eat_symbol('(') {
+            loop {
+                col_names.push(self.parse_ident()?);
+                if self.eat_symbol(',') {
+                    continue;
+                }
+                break;
+            }
+            self.expect_symbol(')')?;
+        }
+        // Column aliases on a subquery become explicit item aliases.
+        if col_names.is_empty() {
+            return Ok(FromItem::Subquery(body, alias));
+        }
+        if let SelectBody::Plain(mut sel) = body.clone() {
+            for (i, item) in sel.items.iter_mut().enumerate() {
+                if let SelectItem::Expr { alias: a, .. } = item {
+                    if let Some(n) = col_names.get(i) {
+                        *a = Some(n.clone());
+                    }
+                }
+            }
+            return Ok(FromItem::Subquery(SelectBody::Plain(sel), alias));
+        }
+        Ok(FromItem::Subquery(body, alias))
+    }
+
+    fn parse_from_item(&mut self) -> Result<FromItem, String> {
+        let mut left = if self.eat_symbol('(') {
+            let item = self.parse_from_paren_item()?;
+            item
         } else {
             let name = self.parse_ident()?;
             let alias = if matches!(self.peek(), Token::Ident(s) if !is_reserved(&s)) {
@@ -1440,17 +1515,27 @@ impl Parser {
             } else {
                 break;
             };
-            let name = self.parse_ident()?;
-            let alias = if matches!(self.peek(), Token::Ident(s) if !is_reserved(&s)) {
-                Some(self.parse_ident()?)
+            // The right side may be any FROM item, not just a bare table
+            // name: joins against (VALUES ...) and (subquery) are common.
+            let right = if self.eat_symbol('(') {
+                let inner = self.parse_from_paren_item()?;
+                inner
             } else {
-                None
+                let name = self.parse_ident()?;
+                let alias = if self.eat_keyword("as") {
+                    Some(self.parse_ident()?)
+                } else if matches!(self.peek(), Token::Ident(s) if !is_reserved(&s)) {
+                    Some(self.parse_ident()?)
+                } else {
+                    None
+                };
+                FromItem::Table(name, alias)
             };
             self.expect_keyword("on")?;
             let on = self.parse_expr(0)?;
             left = FromItem::Join {
                 left: Box::new(left),
-                right: Box::new(FromItem::Table(name, alias)),
+                right: Box::new(right),
                 kind,
                 on,
             };

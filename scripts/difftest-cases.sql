@@ -662,3 +662,12 @@ ROLLBACK TO SAVEPOINT before;
 INSERT INTO sv3 VALUES (3);
 COMMIT;
 SELECT v FROM sv3 ORDER BY v;
+
+---
+
+-- VALUES lists: inline tables with and without column names
+SELECT v FROM (VALUES (1), (2), (3)) AS t(v) ORDER BY v;
+SELECT a, b FROM (VALUES (1, 'x'), (2, 'y')) AS t(a, b) ORDER BY a;
+SELECT sum(v) FROM (VALUES (10), (20)) AS t(v);
+SELECT t.v, u.w FROM (VALUES (1), (2)) AS t(v) JOIN (VALUES (1), (3)) AS u(w) ON t.v = u.w;
+SELECT count(*) FROM (VALUES (1), (2), (3)) AS t(v) WHERE v > 1;

@@ -582,6 +582,8 @@ pub enum FromItem {
     /// FROM (subquery) [alias] — the body may be a plain select or a
     /// UNION compound.
     Subquery(SelectBody, Option<String>),
+    /// FROM (VALUES (...), (...)) [alias(cols)] — an inline table.
+    Values(Vec<Vec<Expr>>, Option<String>, Vec<String>),
     /// inner/left join; `on` is the join condition
     Join {
         left: Box<FromItem>,

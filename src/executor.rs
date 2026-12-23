@@ -2363,6 +2363,58 @@ impl Executor {
                 let name = alias.clone().unwrap_or_default();
                 Some(Table { name, columns: cols, rows, next_oid: 1, indexes: std::collections::BTreeMap::new(), dirty_rows: 0 })
             }
+            // Inline table: FROM (VALUES (1,'a'), (2,'b')) AS t(id, name).
+            Some(FromItem::Values(rows, alias, col_names)) => {
+                // Column types come from the first row's values; later rows
+                // are coerced to them, which is what PostgreSQL resolves too.
+                let width = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+                let first: Vec<Value> = rows
+                    .first()
+                    .map(|r| {
+                        r.iter()
+                            .map(|e| eval(e, None, None).unwrap_or(Value::Null))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let cols: Vec<(String, DataType, Option<Expr>)> = (0..width)
+                    .map(|i| {
+                        let name = col_names
+                            .get(i)
+                            .cloned()
+                            .unwrap_or_else(|| format!("column{}", i + 1));
+                        let ty = match first.get(i) {
+                            Some(Value::Int(_)) => DataType::Int,
+                            Some(Value::Bool(_)) => DataType::Bool,
+                            Some(Value::Float(_)) => DataType::Double,
+                            Some(Value::Numeric(_)) => DataType::Numeric,
+                            Some(Value::Uuid(_)) => DataType::Uuid,
+                            Some(Value::Jsonb(_)) => DataType::Jsonb,
+                            _ => DataType::Text,
+                        };
+                        (name, ty, None)
+                    })
+                    .collect();
+                let mut out_rows: Vec<Row> = Vec::with_capacity(rows.len());
+                for r in rows {
+                    let mut vals = Vec::with_capacity(width);
+                    for (i, (_, ty, _)) in cols.iter().enumerate() {
+                        let v = match r.get(i) {
+                            Some(e) => eval(e, None, None)?,
+                            None => Value::Null,
+                        };
+                        vals.push(coerce(v, ty)?);
+                    }
+                    out_rows.push(Row { xmin: 0, xmax: 0, values: vals });
+                }
+                Some(Table {
+                    name: alias.clone().unwrap_or_default(),
+                    columns: cols,
+                    rows: out_rows,
+                    next_oid: 1,
+                    indexes: std::collections::BTreeMap::new(),
+                    dirty_rows: 0,
+                })
+            }
             _ => None,
         };
 
@@ -2416,9 +2468,9 @@ impl Executor {
             },
             // Join: the merged table's columns (owned by `joined`). Derived
             // table: the materialized sub-select's columns (owned by `joined`).
-            Some(FromItem::Join { .. }) | Some(FromItem::Subquery(..)) => {
-                joined.as_ref().map(|t| t.columns.clone())
-            }
+            Some(FromItem::Join { .. })
+            | Some(FromItem::Subquery(..))
+            | Some(FromItem::Values(..)) => joined.as_ref().map(|t| t.columns.clone()),
             None => None,
         };
 
@@ -2449,7 +2501,8 @@ impl Executor {
                     },
                 },
             },
-            Some(FromItem::Join { .. }) => Source::Owned(joined.clone().unwrap()),
+            Some(FromItem::Join { .. })
+            | Some(FromItem::Values(..)) => Source::Owned(joined.clone().unwrap()),
             // Derived table: materialized above into `joined`.
             Some(FromItem::Subquery(..)) => Source::Owned(joined.clone().unwrap()),
                 None => Source::Owned(Table {
@@ -2880,8 +2933,9 @@ impl Executor {
                     tag: format!("SELECT {n}"),
                 })
             }
-            // Derived table: materialized into `joined` above; project from it.
-            Some(FromItem::Subquery(..)) => {
+            // Derived table or inline VALUES: materialized into `joined`
+            // above; project from it.
+            Some(FromItem::Subquery(..)) | Some(FromItem::Values(..)) => {
                 let table: &Table = &src;
                 let mut items: Vec<(SelectItem, Option<usize>)> = Vec::new();
                 for item in &sel.items {
@@ -4240,6 +4294,51 @@ fn exec_join(fi: &FromItem, db: &Db) -> Result<Table, String> {
             }).collect();
             Table { name: String::new(), columns: cols, rows, next_oid: 1, indexes: std::collections::BTreeMap::new(), dirty_rows: 0 }
         }
+        // VALUES inside a join: build the inline table directly.
+        FromItem::Values(rows, _, col_names) => {
+            let width = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+            // Type each column from the first row's value, so join predicates
+            // compare numbers as numbers rather than rendering everything text.
+            let first: Vec<Value> = rows
+                .first()
+                .map(|r| {
+                    r.iter()
+                        .map(|e| eval(e, None, None).unwrap_or(Value::Null))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cols: Vec<(String, DataType, Option<Expr>)> = (0..width)
+                .map(|i| {
+                    let ty = match first.get(i) {
+                        Some(Value::Int(_)) => DataType::Int,
+                        Some(Value::Bool(_)) => DataType::Bool,
+                        Some(Value::Float(_)) => DataType::Double,
+                        Some(Value::Numeric(_)) => DataType::Numeric,
+                        Some(Value::Uuid(_)) => DataType::Uuid,
+                        Some(Value::Jsonb(_)) => DataType::Jsonb,
+                        _ => DataType::Text,
+                    };
+                    (
+                        col_names.get(i).cloned().unwrap_or_else(|| format!("column{}", i + 1)),
+                        ty,
+                        None,
+                    )
+                })
+                .collect();
+            let mut out = Vec::with_capacity(rows.len());
+            for r in rows {
+                let mut vals = Vec::with_capacity(width);
+                for (i, (_, ty, _)) in cols.iter().enumerate() {
+                    let v = match r.get(i) {
+                        Some(e) => eval(e, None, None)?,
+                        None => Value::Null,
+                    };
+                    vals.push(coerce(v, ty)?);
+                }
+                out.push(Row { xmin: 0, xmax: 0, values: vals });
+            }
+            Table { name: String::new(), columns: cols, rows: out, next_oid: 1, indexes: std::collections::BTreeMap::new(), dirty_rows: 0 }
+        }
     };
     let rt = match &**right {
         FromItem::Table(name, _) => {
@@ -4260,6 +4359,50 @@ fn exec_join(fi: &FromItem, db: &Db) -> Result<Table, String> {
             }).collect();
             Table { name: String::new(), columns: cols, rows, next_oid: 1, indexes: std::collections::BTreeMap::new(), dirty_rows: 0 }
         }
+        FromItem::Values(rows, _, col_names) => {
+            let width = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+            // Type each column from the first row's value, so join predicates
+            // compare numbers as numbers rather than rendering everything text.
+            let first: Vec<Value> = rows
+                .first()
+                .map(|r| {
+                    r.iter()
+                        .map(|e| eval(e, None, None).unwrap_or(Value::Null))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cols: Vec<(String, DataType, Option<Expr>)> = (0..width)
+                .map(|i| {
+                    let ty = match first.get(i) {
+                        Some(Value::Int(_)) => DataType::Int,
+                        Some(Value::Bool(_)) => DataType::Bool,
+                        Some(Value::Float(_)) => DataType::Double,
+                        Some(Value::Numeric(_)) => DataType::Numeric,
+                        Some(Value::Uuid(_)) => DataType::Uuid,
+                        Some(Value::Jsonb(_)) => DataType::Jsonb,
+                        _ => DataType::Text,
+                    };
+                    (
+                        col_names.get(i).cloned().unwrap_or_else(|| format!("column{}", i + 1)),
+                        ty,
+                        None,
+                    )
+                })
+                .collect();
+            let mut out = Vec::with_capacity(rows.len());
+            for r in rows {
+                let mut vals = Vec::with_capacity(width);
+                for (i, (_, ty, _)) in cols.iter().enumerate() {
+                    let v = match r.get(i) {
+                        Some(e) => eval(e, None, None)?,
+                        None => Value::Null,
+                    };
+                    vals.push(coerce(v, ty)?);
+                }
+                out.push(Row { xmin: 0, xmax: 0, values: vals });
+            }
+            Table { name: String::new(), columns: cols, rows: out, next_oid: 1, indexes: std::collections::BTreeMap::new(), dirty_rows: 0 }
+        }
     };
     // Qualify columns with table alias/name so join ON clauses can
     // disambiguate same-named columns across the two sides.
@@ -4267,6 +4410,7 @@ fn exec_join(fi: &FromItem, db: &Db) -> Result<Table, String> {
         let prefix = match fi {
             FromItem::Table(_, Some(a)) => a.clone(),
             FromItem::Table(n, None) => n.clone(),
+            FromItem::Values(_, Some(a), _) => a.clone(),
             _ => String::new(),
         };
         cols.iter()

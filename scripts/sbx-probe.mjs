@@ -40,12 +40,8 @@ $RG -c "CREATE TABLE wf (g text, v int); INSERT INTO wf VALUES ('a',1),('a',2),(
 $PG -c "CREATE TABLE wf (g text, v int); INSERT INTO wf VALUES ('a',1),('a',2),('b',3);" >/dev/null 2>&1
 $RG -c "CREATE TABLE hv (g text, v int); INSERT INTO hv VALUES ('a',1),('a',2),('b',5),('c',1);" >/dev/null 2>&1
 $PG -c "CREATE TABLE hv (g text, v int); INSERT INTO hv VALUES ('a',1),('a',2),('b',5),('c',1);" >/dev/null 2>&1
-$RG -c "CREATE TABLE dv2 (id int DEFAULT 42, note text DEFAULT 'd');" >/dev/null 2>&1
-$PG -c "CREATE TABLE dv2 (id int DEFAULT 42, note text DEFAULT 'd');" >/dev/null 2>&1
-run "INSERT INTO dv2 DEFAULT VALUES"
-run "SELECT id, note FROM dv2"
-run "INSERT INTO dv2 (id) VALUES (1)"
-run "SELECT * FROM dv2"
+run "SELECT t.v, u.w FROM (VALUES (1), (2)) AS t(v) JOIN (VALUES (1), (3)) AS u(w) ON t.v = u.w"
+run "SELECT count(*) FROM (VALUES (1), (2), (3)) AS t(v) WHERE v > 1"
 echo ALL_DONE`;
 await sbx.files.write('/home/user/probe.sh', script);
 await sbx.commands.run('chmod +x /home/user/probe.sh', 15000);
