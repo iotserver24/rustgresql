@@ -1215,12 +1215,21 @@ impl Parser {
         // SELECT DISTINCT deduplicates the projected rows; mark it by
         // rewriting into a flag carried on the Select.
         let mut distinct = false;
+        let mut distinct_on: Vec<Expr> = Vec::new();
         if self.eat_keyword("distinct") {
-            distinct = true;
-            // DISTINCT ON (...) is not supported yet — say so instead of
-            // silently treating it as plain DISTINCT.
             if self.eat_keyword("on") {
-                return Err("DISTINCT ON is not supported".into());
+                // DISTINCT ON (exprs): one row per distinct key.
+                self.expect_symbol('(')?;
+                loop {
+                    distinct_on.push(self.parse_expr(0)?);
+                    if self.eat_symbol(',') {
+                        continue;
+                    }
+                    break;
+                }
+                self.expect_symbol(')')?;
+            } else {
+                distinct = true;
             }
         } else {
             self.eat_keyword("all");
@@ -1316,7 +1325,19 @@ impl Parser {
             };
         }
         self.eat_symbol(';');
-        let mut sel = Select { items, from, ctes: Vec::new(), where_clause, group_by, having, order_by, limit: limit.clone(), offset: offset.clone(), distinct };
+        let mut sel = Select {
+            items,
+            from,
+            ctes: Vec::new(),
+            where_clause,
+            group_by,
+            having,
+            order_by,
+            limit: limit.clone(),
+            offset: offset.clone(),
+            distinct,
+            distinct_on,
+        };
         // Set-operation chain: UNION [ALL], INTERSECT, EXCEPT, left-assoc.
         // The trailing ORDER BY/LIMIT of the last arm sorts the WHOLE
         // compound result (that is where PostgreSQL applies it), so it is

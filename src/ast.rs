@@ -554,6 +554,9 @@ pub struct Select {
     pub offset: Option<i64>,
     /// SELECT DISTINCT: deduplicate the projected rows.
     pub distinct: bool,
+    /// SELECT DISTINCT ON (exprs): keep the first row of each distinct key
+    /// (needs ORDER BY to be deterministic, as in PostgreSQL).
+    pub distinct_on: Vec<Expr>,
 }
 
 /// Set operator joining two SELECT arms.

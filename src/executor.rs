@@ -3010,6 +3010,38 @@ impl Executor {
                     }
                     out.push(row);
                 }
+                // DISTINCT ON (k): keep the first row of each key. Rows are
+                // already in ORDER BY order here, so "first" is deterministic
+                // exactly as PostgreSQL defines it.
+                if !sel.distinct_on.is_empty() {
+                    let keys: Vec<Option<usize>> = sel
+                        .distinct_on
+                        .iter()
+                        .map(|e| match e {
+                            Expr::Column(c) => table.column_index(c),
+                            _ => None,
+                        })
+                        .collect();
+                    let mut seen: Vec<Vec<Value>> = Vec::new();
+                    out.retain(|r| {
+                        let key: Vec<Value> = keys
+                            .iter()
+                            .map(|k| k.and_then(|i| r.get(i)).cloned().unwrap_or(Value::Null))
+                            .collect();
+                        let dup = seen.iter().any(|k| {
+                            k.len() == key.len()
+                                && k.iter().zip(key.iter()).all(|(a, b)| {
+                                    cmp_values(a.clone(), b.clone()) == std::cmp::Ordering::Equal
+                                })
+                        });
+                        if dup {
+                            false
+                        } else {
+                            seen.push(key);
+                            true
+                        }
+                    });
+                }
                 let mut out = if sel.distinct { dedup_rows(out) } else { out };
                 // Window items are excluded here: their columns come from
                 // win_names, appended next. Counting them twice produced a
@@ -3934,6 +3966,7 @@ fn rewrite_corr_select(sel: &Select, prefixes: &[String], nodes: &mut Vec<Expr>)
         limit: sel.limit,
         offset: sel.offset,
         distinct: sel.distinct,
+        distinct_on: sel.distinct_on.clone(),
     }
 }
 
@@ -4121,6 +4154,7 @@ fn subst_outer_select(
         limit: sel.limit,
         offset: sel.offset,
         distinct: sel.distinct,
+        distinct_on: sel.distinct_on.clone(),
     }
 }
 
@@ -4656,6 +4690,7 @@ fn subst_row_refs_select(
         limit: sel.limit,
         offset: sel.offset,
         distinct: sel.distinct,
+        distinct_on: sel.distinct_on.clone(),
     }
 }
 

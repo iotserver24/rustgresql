@@ -615,3 +615,11 @@ SELECT date_trunc('day', t) FROM dtr;
 SELECT date_trunc('hour', t) FROM dtr;
 SELECT date_trunc('minute', t) FROM dtr;
 SELECT date_trunc('second', t) FROM dtr;
+
+---
+
+-- DISTINCT ON: one row per key, first in ORDER BY order
+CREATE TABLE don (g text, v int);
+INSERT INTO don VALUES ('a', 1), ('a', 5), ('b', 2), ('b', 9);
+SELECT DISTINCT ON (g) g, v FROM don ORDER BY g, v;
+SELECT DISTINCT ON (g) g, v FROM don ORDER BY g, v DESC;
