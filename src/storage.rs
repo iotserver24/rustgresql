@@ -184,6 +184,10 @@ pub struct Storage {
     pub sequences: HashMap<String, Sequence>,
     /// User-defined types: enum labels, or the domain's base type.
     pub types: HashMap<String, (Vec<String>, Option<DataType>)>,
+    /// Declarative partitioning: parent -> (strategy, key expression).
+    pub partitions: HashMap<String, (String, String)>,
+    /// Child -> (parent, its bound).
+    pub partition_of: HashMap<String, (String, crate::ast::PartitionBound)>,
     pub next_txn: u64,
     /// Sessions inside an explicit transaction (they hold a fixed snapshot
     /// and may still need old row versions).

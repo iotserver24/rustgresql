@@ -953,11 +953,17 @@ impl Parser {
             false
         };
         let name = self.parse_ident()?;
-        self.expect_symbol('(')?;
+        // CREATE TABLE child PARTITION OF parent ... has no column list: it
+        // inherits the parent's shape, so the '(' requirement must not apply.
+        let is_partition_of = matches!(self.peek(), Token::Ident(k) if k == "partition")
+            && matches!(self.peek_nth(1), Token::Ident(k) if k == "of");
+        if !is_partition_of {
+            self.expect_symbol('(')?;
+        }
         let mut columns = Vec::new();
         let mut constraints: Vec<(String, ConstraintDef)> = Vec::new();
         let mut autoname = 0usize;
-        loop {
+        while !is_partition_of {
             // Table-level constraint: named or auto. UNIQUE/FOREIGN KEY are
             // stored and enforced; CHECK is rejected rather than skipped
             // (a skipped constraint is a false success).
@@ -1122,8 +1128,110 @@ impl Parser {
             }
             break;
         }
-        self.expect_symbol(')')?;
-        Ok(Statement::CreateTable(CreateTable { name, columns, if_not_exists, constraints }))
+        if !is_partition_of {
+            self.expect_symbol(')')?;
+        }
+        // PARTITION OF parent FOR VALUES ...
+        let mut partition_of = None;
+        let is_partition_of = matches!(self.peek(), Token::Ident(k) if k == "partition")
+            && matches!(self.peek_nth(1), Token::Ident(k) if k == "of");
+        if is_partition_of {
+            self.next(); // partition
+            self.expect_keyword("of")?;
+            let parent = self.parse_table_name()?;
+            // Optional column list and bounds come after; the default is the
+            // parent's shape.
+            if self.eat_symbol('(') {
+                self.skip_parens()?;
+            }
+            // PostgreSQL spells a default partition as bare DEFAULT (no FOR
+            // VALUES), while bound partitions use FOR VALUES ...
+            if self.eat_keyword("default") {
+                let bound = PartitionBound::Default;
+                partition_of = Some(PartitionOf { parent, bound });
+                self.eat_symbol(';');
+                return Ok(Statement::CreateTable(CreateTable {
+                    name,
+                    columns,
+                    if_not_exists,
+                    constraints,
+                    partition_by: None,
+                    partition_of,
+                }));
+            }
+            self.expect_keyword("for")?;
+            self.expect_keyword("values")?;
+            let bound = if self.eat_keyword("from") {
+                self.expect_symbol('(')?;
+                let start = self.pos;
+                self.skip_parens()?;
+                let lo = split_bound_list(&self.tokens_to_text(start, self.pos - 1));
+                self.expect_keyword("to")?;
+                self.expect_symbol('(')?;
+                let start = self.pos;
+                self.skip_parens()?;
+                let hi = split_bound_list(&self.tokens_to_text(start, self.pos - 1));
+                PartitionBound::Range { lo, hi }
+            } else if self.eat_keyword("in") {
+                self.expect_symbol('(')?;
+                let start = self.pos;
+                self.skip_parens()?;
+                let vals = split_bound_list(&self.tokens_to_text(start, self.pos - 1));
+                PartitionBound::List(vals)
+            } else if self.eat_keyword("with") {
+                self.expect_symbol('(')?;
+                let mut modulus = 0i64;
+                let mut remainder = 0i64;
+                while !matches!(self.peek(), Token::Symbol(')') | Token::Eof) {
+                    let k = match self.next() {
+                        Token::Ident(k) => k,
+                        _ => continue,
+                    };
+                    self.eat_symbol('=');
+                    let v = match self.next() {
+                        Token::Int(n) => n,
+                        Token::Ident(_) => 0,
+                        _ => 0,
+                    };
+                    if k == "modulus" {
+                        modulus = v;
+                    } else if k == "remainder" {
+                        remainder = v;
+                    }
+                    self.eat_symbol(',');
+                }
+                self.expect_symbol(')')?;
+                PartitionBound::Hash { modulus, remainder }
+            } else {
+                return Err("expected FOR VALUES FROM/IN/WITH/DEFAULT".into());
+            };
+            partition_of = Some(PartitionOf { parent, bound });
+        }
+        // PARTITION BY RANGE|LIST|HASH (col)
+        let mut partition_by = None;
+        if matches!(self.peek(), Token::Ident(k) if k == "partition")
+            && matches!(self.peek_nth(1), Token::Ident(k) if k == "by")
+        {
+            self.next(); // partition
+            self.expect_keyword("by")?;
+            let strategy = match self.next() {
+                Token::Ident(k) => k,
+                t => return Err(format!("expected partition strategy, got {t:?}")),
+            };
+            self.expect_symbol('(')?;
+            let start = self.pos;
+            self.skip_parens()?;
+            let key = self.tokens_to_text(start, self.pos - 1);
+            partition_by = Some(PartitionBy { strategy, key });
+        }
+        Ok(Statement::CreateTable(CreateTable {
+            name,
+            columns,
+            if_not_exists,
+            constraints,
+            partition_by,
+            partition_of,
+        }))
     }
 
     /// DEFAULT expression: a literal, a bare function call like now() or
@@ -3212,6 +3320,14 @@ fn split_sql_statements(src: &str) -> Vec<String> {
 
 /// Keywords that end an expression clause and must never be taken as an
 /// implicit alias or otherwise consumed greedily.
+/// Split a comma-separated bound list into raw text items.
+fn split_bound_list(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty())
+        .collect()
+}
+
 fn is_reserved(kw: &str) -> bool {
     matches!(
         kw,

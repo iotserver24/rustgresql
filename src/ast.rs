@@ -668,6 +668,36 @@ pub struct CreateTable {
     /// UNIQUE/FOREIGN KEY). Previously parsed-and-skipped, so migrations
     /// declared integrity rules that were never installed.
     pub constraints: Vec<(String, ConstraintDef)>,
+    /// PARTITION BY clause on a partitioned parent table.
+    pub partition_by: Option<PartitionBy>,
+    /// PARTITION OF parent FOR VALUES ... on a child table.
+    pub partition_of: Option<PartitionOf>,
+}
+
+/// PARTITION BY RANGE|LIST|HASH (column-or-expression, ...).
+#[derive(Debug, Clone)]
+pub struct PartitionBy {
+    pub strategy: String,
+    pub key: String,
+}
+
+/// PARTITION OF parent FOR VALUES <bound>.
+#[derive(Debug, Clone)]
+pub struct PartitionOf {
+    pub parent: String,
+    pub bound: PartitionBound,
+}
+
+#[derive(Debug, Clone)]
+pub enum PartitionBound {
+    /// FOR VALUES FROM (lo) TO (hi)
+    Range { lo: Vec<String>, hi: Vec<String> },
+    /// FOR VALUES IN (v1, v2, ...)
+    List(Vec<String>),
+    /// FOR VALUES WITH (MODULUS n, REMAINDER m)
+    Hash { modulus: i64, remainder: i64 },
+    /// DEFAULT partition
+    Default,
 }
 
 #[derive(Debug, Clone)]

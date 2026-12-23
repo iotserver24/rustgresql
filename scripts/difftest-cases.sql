@@ -851,3 +851,35 @@ INSERT INTO fj_r VALUES (2, 'X'), (3, 'Y'), (4, 'Z');
 SELECT l.id, l.v, r.id, r.w FROM fj_l l FULL JOIN fj_r r ON l.id = r.id ORDER BY l.id, r.id;
 SELECT l.id, l.v, r.id, r.w FROM fj_l l RIGHT JOIN fj_r r ON l.id = r.id ORDER BY r.id;
 SELECT count(*) FROM fj_l l FULL OUTER JOIN fj_r r ON l.id = r.id;
+
+---
+
+-- Declarative partitioning: RANGE with routing to children
+CREATE TABLE pr (id int, logdate date) PARTITION BY RANGE (id);
+CREATE TABLE pr_1 PARTITION OF pr FOR VALUES FROM (1) TO (10);
+CREATE TABLE pr_2 PARTITION OF pr FOR VALUES FROM (10) TO (20);
+INSERT INTO pr VALUES (1, '2020-01-01'), (5, '2020-01-02'), (15, '2020-01-03');
+SELECT id FROM pr ORDER BY id;
+SELECT id FROM pr_1 ORDER BY id;
+SELECT id FROM pr_2 ORDER BY id;
+SELECT count(*) FROM pr;
+
+---
+
+-- LIST partitioning
+CREATE TABLE pl (v text) PARTITION BY LIST (v);
+CREATE TABLE pl_a PARTITION OF pl FOR VALUES IN ('a', 'b');
+CREATE TABLE pl_c PARTITION OF pl FOR VALUES IN ('c');
+INSERT INTO pl VALUES ('a'), ('c');
+SELECT v FROM pl ORDER BY v;
+SELECT v FROM pl_a;
+
+---
+
+-- DEFAULT partition catches rows outside every bound
+CREATE TABLE pd (v int) PARTITION BY RANGE (v);
+CREATE TABLE pd_lo PARTITION OF pd FOR VALUES FROM (0) TO (100);
+CREATE TABLE pd_def PARTITION OF pd DEFAULT;
+INSERT INTO pd VALUES (50), (500);
+SELECT v FROM pd ORDER BY v;
+SELECT v FROM pd_def;

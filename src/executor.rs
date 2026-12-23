@@ -874,15 +874,36 @@ impl Executor {
                 ConstraintDef::Check { .. } => {}
             }
         }
+        // A PARTITION OF table inherits the parent's columns and registers its
+        // bound; a PARTITION BY table records the strategy and key.
+        // The child's column list comes from the parent, so it is resolved
+        // here rather than being re-read from SQL.
+        let mut inherited_cols: Option<Vec<(String, DataType, Option<Expr>)>> = None;
+        if let Some(po) = &ct.partition_of {
+            let parent_cols = st
+                .get_table(&po.parent)
+                .map(|t| t.columns.clone())
+                .ok_or_else(|| format!("relation \"{}\" does not exist", po.parent))?;
+            st.partition_of
+                .insert(ct.name.clone(), (po.parent.clone(), po.bound.clone()));
+            inherited_cols = Some(parent_cols);
+        }
+        if let Some(pb) = &ct.partition_by {
+            st.partitions
+                .insert(ct.name.clone(), (pb.strategy.clone(), pb.key.clone()));
+        }
         st.tables.insert(
             ct.name.clone(),
             Table {
                 name: ct.name.clone(),
-                columns: ct
-                    .columns
-                    .iter()
-                    .map(|c| (c.name.clone(), c.ty.clone(), c.default.clone()))
-                    .collect(),
+                columns: match &inherited_cols {
+                    Some(c) => c.clone(),
+                    None => ct
+                        .columns
+                        .iter()
+                        .map(|c| (c.name.clone(), c.ty.clone(), c.default.clone()))
+                        .collect(),
+                },
                 rows: Vec::new(),
                 next_oid: 1,
                 indexes: std::collections::BTreeMap::new(),
@@ -1234,35 +1255,68 @@ impl Executor {
         // calling nextval() must advance them while the target table is
         // mutably borrowed from the same Storage.
         let mut seqs = std::mem::take(&mut st.sequences);
-        let table = st
-            .get_table_mut(&ins.table)
+        // INSERT into a partitioned parent routes each row to the child whose
+        // bound matches; the parent itself holds no rows (PostgreSQL
+        // semantics). Routing needs the values, so it happens per row below.
+        let partitioned = st.partitions.contains_key(&ins.table);
+        let part_cols: Vec<String> = st
+            .get_table(&ins.table)
+            .map(|t| t.columns.iter().map(|(n, _, _)| n.clone()).collect())
+            .unwrap_or_default();
+        let children: Vec<(String, crate::ast::PartitionBound)> = if partitioned {
+            st.partition_of
+                .iter()
+                .filter(|(_, (p, _))| p == &ins.table)
+                .map(|(c, (_, b))| (c.clone(), b.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let ncols = st
+            .get_table(&ins.table)
+            .map(|t| t.columns.len())
             .ok_or_else(|| format!("relation \"{}\" does not exist", ins.table))?;
-        let ncols = table.columns.len();
         // INSERT ... DEFAULT VALUES arrives as one zero-expression row with no
         // column list: no column is targeted, so every column takes its
         // default rather than tripping the arity check.
         let default_values = ins.columns.is_none()
             && ins.rows.len() == 1
             && ins.rows[0].is_empty();
+        // Read what the setup needs immutably; the mutable borrow happens only
+        // inside the closure scope below.
+        let table_cols: Vec<(String, DataType, Option<Expr>)> = st
+            .get_table(&ins.table)
+            .map(|t| t.columns.clone())
+            .unwrap_or_default();
+        let own_rows: Vec<Row> = st
+            .get_table(&ins.table)
+            .map(|t| t.rows.clone())
+            .unwrap_or_default();
+        let start_len = own_rows.len();
+        let start_dirty = st.get_table(&ins.table).map(|t| t.dirty_rows).unwrap_or(0);
         let target_idx: Vec<usize> = match &ins.columns {
             Some(cols) => cols
                 .iter()
                 .map(|c| {
-                    table
-                        .column_index(c)
+                    table_cols
+                        .iter()
+                        .position(|(n, _, _)| n == c)
                         .ok_or_else(|| format!("column \"{c}\" of relation \"{}\" does not exist", ins.table))
                 })
                 .collect::<Result<_, _>>()?,
             None if default_values => Vec::new(),
             None => (0..ncols).collect(),
         };
-        let start_len = table.rows.len();
-        let start_dirty = table.dirty_rows;
         let explicit = self.session.explicit_txn;
-        let table_cols = table.columns.clone();
-        let own_rows: Vec<Row> = table.rows.clone();
         let mut inserted: Vec<Vec<Value>> = Vec::new();
-        let applied = (|table: &mut Table, inserted: &mut Vec<Vec<Value>>| -> Result<usize, String> {
+        let mut pending_routed: Vec<(String, Vec<Value>, bool)> = Vec::new();
+        // The closure runs inside a scope so its mutable borrow of the target
+        // table ends before routed partition rows are written.
+        let applied = {
+        let table = st
+            .get_table_mut(&ins.table)
+            .ok_or_else(|| format!("relation \"{}\" does not exist", ins.table))?;
+        (|table: &mut Table, inserted: &mut Vec<Vec<Value>>| -> Result<usize, String> {
             let mut count = 0;
             for expr_row in &ins.rows {
                 // A zero-expression row is DEFAULT VALUES: every column
@@ -1325,6 +1379,25 @@ impl Executor {
                     return Err(e);
                 }
                 inserted.push(values.clone());
+                // Partitioned parent: pick the child by its bound and record
+                // the row there instead of in the parent.
+                if partitioned {
+                    let target = route_partition(&children, &part_cols, &values);
+                    match target {
+                        Some(child) => {
+                            let visible = explicit || snap_open;
+                            pending_routed.push((child, values.clone(), visible));
+                            count += 1;
+                            continue;
+                        }
+                        None => {
+                            return Err(format!(
+                                "no partition of relation \"{}\" found for row",
+                                ins.table
+                            ))
+                        }
+                    }
+                }
                 table.rows.push(Row { xmin: txn, xmax: 0, values });
                 // Visibility fast-path accounting. A row needs a visibility check
                 // iff some open snapshot could see it as uncommitted-or-future:
@@ -1339,7 +1412,43 @@ impl Executor {
                 count += 1;
             }
             Ok(count)
-        })(table, &mut inserted);
+        })(table, &mut inserted)
+        };
+        // Routed rows land in their child partitions; the parent holds none.
+        // The closure's borrow of the target table has ended by now.
+        let routed_result: Result<(), String> = if pending_routed.is_empty() {
+            Ok(())
+        } else if let Err(e) = &applied {
+            for (child, _, _) in &pending_routed {
+                if let Some(t) = st.get_table_mut(child) {
+                    t.rows.retain(|r| r.xmin != txn || r.xmax != 0);
+                    Self::index_rebuild(t);
+                }
+            }
+            Err(e.clone())
+        } else {
+            let mut err = None;
+            for (child, values, visible) in &pending_routed {
+                if let Some(t) = st.get_table_mut(child) {
+                    t.rows.push(Row { xmin: txn, xmax: 0, values: values.clone() });
+                    if *visible {
+                        t.dirty_rows = t.dirty_rows.saturating_add(1);
+                    }
+                    if let Err(e) = Self::index_insert(t, t.rows.len() - 1) {
+                        err = Some(e);
+                        break;
+                    }
+                }
+            }
+            match err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        };
+        if let Err(e) = routed_result {
+            st.sequences = seqs;
+            return Err(e);
+        }
         match applied {
             Ok(count) => {
                 // Sequences were moved out for the insert; put them back
@@ -1367,9 +1476,11 @@ impl Executor {
             Err(e) => {
                 // Statement-level atomicity (Postgres: a failing INSERT rolls
                 // back every row it already added, leaving indexes consistent).
-                table.rows.truncate(start_len);
-                table.dirty_rows = start_dirty;
-                Self::index_rebuild(table);
+                if let Some(t) = st.get_table_mut(&ins.table) {
+                    t.rows.truncate(start_len);
+                    t.dirty_rows = start_dirty;
+                    Self::index_rebuild(t);
+                }
                 st.sequences = seqs;
                 Err(e)
             }
@@ -2948,6 +3059,24 @@ impl Executor {
             Some(FromItem::Table(tname, _)) => match cte_lookup(tname) {
                 Some(t) => Source::Owned(t),
                 None => match st.get_table(tname) {
+                    // A partitioned parent has no rows of its own: reads see
+                    // the union of its children, which is what makes
+                    // partitioning transparent to queries.
+                    Some(t) if st.partitions.contains_key(tname) => {
+                        let mut merged = t.clone();
+                        merged.rows.clear();
+                        for (child, (parent, _)) in &st.partition_of {
+                            if parent != tname {
+                                continue;
+                            }
+                            if let Some(ct2) = st.get_table(child) {
+                                for r in ct2.rows.iter().filter(|r| self.session.visible(r)) {
+                                    merged.rows.push(r.clone());
+                                }
+                            }
+                        }
+                        Source::Owned(merged)
+                    }
                     Some(t) => Source::Borrowed(t),
                     None => match st.catalog(tname) {
                         Some(t) => Source::Owned(t),
@@ -7404,6 +7533,76 @@ pub fn format_value(v: Value) -> Option<String> {
         // PostgreSQL's array output: {1,2,3}, {a,"b c"}, NULL for null
         // elements, and {} for an empty array.
         Value::Array(items) => Some(format_array_text(&items)),
+    }
+}
+
+/// Column names of a table, read while no mutable borrow is active.
+fn table_columns_names(st: &crate::storage::Storage, table: &str) -> Vec<String> {
+    st.get_table(table)
+        .map(|t| t.columns.iter().map(|(n, _, _)| n.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// Choose the child partition for a row, per PostgreSQL's bound rules.
+fn route_partition(
+    children: &[(String, crate::ast::PartitionBound)],
+    cols: &[String],
+    values: &[Value],
+) -> Option<String> {
+    let key_idx = |names: &[String]| -> usize {
+        // The bound text is a column name or expression; use the first column
+        // it mentions.
+        names.iter().position(|c| c.contains(c.as_str())).unwrap_or(0)
+    };
+    for (child, bound) in children {
+        let matches = match bound {
+            crate::ast::PartitionBound::Default => false,
+            crate::ast::PartitionBound::Range { lo, hi } => {
+                let i = key_idx(cols);
+                let v = values.get(i).cloned().unwrap_or(Value::Null);
+                let lo_ok = lo.first().map(|l| bound_cmp(&v, l) >= 0).unwrap_or(true);
+                let hi_ok = hi.first().map(|h| bound_cmp(&v, h) < 0).unwrap_or(true);
+                lo_ok && hi_ok
+            }
+            crate::ast::PartitionBound::List(vals) => {
+                let i = key_idx(cols);
+                let v = values.get(i).cloned().unwrap_or(Value::Null);
+                vals.iter().any(|l| bound_cmp(&v, l) == 0)
+            }
+            crate::ast::PartitionBound::Hash { modulus, remainder } => {
+                let i = key_idx(cols);
+                let n = match values.get(i) {
+                    Some(Value::Int(n)) => *n,
+                    _ => 0,
+                };
+                *modulus > 0 && (n.rem_euclid(*modulus)) == *remainder
+            }
+        };
+        if matches {
+            return Some(child.clone());
+        }
+    }
+    // Fall back to a DEFAULT partition when one exists.
+    children
+        .iter()
+        .find(|(_, b)| matches!(b, crate::ast::PartitionBound::Default))
+        .map(|(c, _)| c.clone())
+}
+
+/// Compare a row value against a bound literal from the SQL text.
+fn bound_cmp(v: &Value, literal: &str) -> i32 {
+    let lit = literal.trim().trim_matches('\'');
+    let other = match v {
+        Value::Int(_) => lit.parse::<i64>().map(Value::Int).unwrap_or(Value::Null),
+        Value::Numeric(_) => crate::ast::Decimal::parse(lit)
+            .map(Value::Numeric)
+            .unwrap_or(Value::Null),
+        _ => Value::Text(lit.to_string()),
+    };
+    match cmp_values(v.clone(), other) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
     }
 }
 
