@@ -32,6 +32,11 @@ struct Session {
     ctes: Vec<(String, Table)>,
     /// SQL-level PREPAREd statements: name -> (inner stmt, param count)
     prepared: HashMap<String, (Statement, usize)>,
+    /// True while executing inside a user BEGIN...COMMIT transaction
+    /// (as opposed to the per-statement implicit txn). Rows written in
+    /// explicit txns are uncommitted while the txn is open — visibility
+    /// fast-path accounting uses this.
+    explicit_txn: bool,
 }
 
 /// Borrowed snapshot of visibility state — lets row loops run without
@@ -63,6 +68,7 @@ impl Session {
             snapshot: 0,
             ctes: Vec::new(),
             prepared: HashMap::new(),
+            explicit_txn: false,
         }
     }
 
@@ -104,6 +110,11 @@ impl Executor {
         } else {
             false
         };
+        // Inside a user BEGIN..COMMIT transaction? (Rows written here are
+        // uncommitted while the txn stays open — visibility fast-path
+        // accounting counts only these; autocommit rows commit before the
+        // storage lock is released and are never seen uncommitted.)
+        self.session.explicit_txn = self.session.txn.is_some() && !implicit;
         // Snapshot at statement start (read committed: fresh per statement
         // inside a txn too, until we add repeatable-read).
         self.session.snapshot = crate::storage::lock(db).next_txn;
@@ -111,6 +122,7 @@ impl Executor {
         let result = self.execute_inner(stmt, db);
 
         if implicit {
+            self.session.explicit_txn = false;
             if result.is_ok() {
                 let txn = self.session.txn.take().unwrap();
                 crate::storage::lock(db).commit(txn);
@@ -141,6 +153,23 @@ impl Executor {
                 let mut st = crate::storage::lock(db);
                 st.commit(txn);
                 st.open_snapshots = st.open_snapshots.saturating_sub(1);
+                self.session.explicit_txn = false;
+                // Visibility fast-path recompute after txn end. A row needs a
+                // visibility check iff: it's dead (xmax set), or any other
+                // explicit snapshot is open and the row was versioned (its
+                // committed xmin may postdate that snapshot).
+                let snaps_open = st.open_snapshots() > 0;
+                for t in st.tables.values_mut() {
+                    if snaps_open {
+                        t.dirty_rows = t
+                            .rows
+                            .iter()
+                            .filter(|r| r.xmax != 0 || r.xmin != 0)
+                            .count() as u32;
+                    } else {
+                        t.dirty_rows = t.rows.iter().filter(|r| r.xmax != 0).count() as u32;
+                    }
+                }
                 Ok(QueryResult::empty("COMMIT"))
             }
             Statement::Rollback => {
@@ -149,6 +178,13 @@ impl Executor {
                 st.rollback(txn);
                 st.open_snapshots = st.open_snapshots.saturating_sub(1);
                 self.session.aborted.insert(txn);
+                self.session.explicit_txn = false;
+                // rollback() removed the txn's inserted rows and un-deleted
+                // its deletes, so only pre-existing dead rows stay dirty.
+                for t in st.tables.values_mut() {
+                    t.dirty_rows =
+                        t.rows.iter().filter(|r| r.xmax != 0).count() as u32;
+                }
                 Ok(QueryResult::empty("ROLLBACK"))
             }
             Statement::CreateTable(ct) => self.create_table(ct, db),
@@ -282,6 +318,7 @@ impl Executor {
                                 .collect(),
                             next_oid: 1,
                             indexes: std::collections::BTreeMap::new(),
+                    dirty_rows: 0,
                         },
                     ));
                 }
@@ -370,6 +407,7 @@ impl Executor {
                 rows: Vec::new(),
                 next_oid: 1,
                 indexes: std::collections::BTreeMap::new(),
+                    dirty_rows: 0,
             },
         );
         Ok(QueryResult::empty("CREATE TABLE"))
@@ -416,6 +454,8 @@ impl Executor {
     fn insert(&mut self, ins: &Insert, db: &Db) -> Result<QueryResult, String> {
         let mut st = crate::storage::lock(db);
         let txn = self.session.txn.unwrap_or_else(|| panic!("no txn"));
+        // Hoisted before the mutable table borrow (E0502).
+        let snap_open = st.open_snapshots() > 0;
         let table = st
             .get_table_mut(&ins.table)
             .ok_or_else(|| format!("relation \"{}\" does not exist", ins.table))?;
@@ -454,6 +494,15 @@ impl Executor {
             let oid = table.next_oid;
             table.next_oid += 1;
             table.rows.push(Row { xmin: txn, xmax: 0, values });
+            // Visibility fast-path accounting. A row needs a visibility check
+            // iff some open snapshot could see it as uncommitted-or-future:
+            // rows inserted while ANY explicit snapshot is open (they may be
+            // invisible to it), or inside our own explicit txn (uncommitted
+            // until COMMIT). Autocommit inserts with no open snapshots commit
+            // before the lock releases — no scan can observe them uncommitted.
+            if self.session.explicit_txn || snap_open {
+                table.dirty_rows = table.dirty_rows.saturating_add(1);
+            }
             Self::index_insert(table, table.rows.len() - 1)?;
             count += 1;
         }
@@ -477,6 +526,7 @@ impl Executor {
             .collect();
         let mut st = crate::storage::lock(db);
         let txn = self.session.txn.unwrap_or_else(|| panic!("no txn"));
+        let snap_open = st.open_snapshots() > 0;
         let table = st
             .get_table_mut(&iss.table)
             .ok_or_else(|| format!("relation \"{}\" does not exist", iss.table))?;
@@ -506,6 +556,9 @@ impl Executor {
                 row_vals[*idx] = coerce(v.clone(), &table.columns[*idx].1)?;
             }
             table.rows.push(Row { xmin: txn, xmax: 0, values: row_vals });
+            if self.session.explicit_txn || snap_open {
+                table.dirty_rows = table.dirty_rows.saturating_add(1);
+            }
             count += 1;
         }
         Ok(QueryResult::empty(&format!("INSERT 0 {count}")))
@@ -920,6 +973,7 @@ impl Executor {
                         .collect(),
                     next_oid: 1,
                     indexes: std::collections::BTreeMap::new(),
+                    dirty_rows: 0,
                 },
             ));
         }
@@ -978,7 +1032,7 @@ impl Executor {
                     })
                     .collect();
                 let name = alias.clone().unwrap_or_default();
-                Some(Table { name, columns: cols, rows, next_oid: 1, indexes: std::collections::BTreeMap::new() })
+                Some(Table { name, columns: cols, rows, next_oid: 1, indexes: std::collections::BTreeMap::new(), dirty_rows: 0 })
             }
             _ => None,
         };
@@ -988,12 +1042,27 @@ impl Executor {
         // committed before the oldest live snapshot can never be seen by
         // anyone — drop them so scans don't wade through dead versions.
         // Done before `src` borrows the table so the mutable borrow is free.
+        let snaps_open = st.open_snapshots() > 0;
         if let Some(FromItem::Table(tname, _)) = &sel.from {
             if let Some(t) = st.get_table_mut(tname) {
+                let before = t.rows.len();
                 let snapshot = self.session.snapshot;
                 t.rows.retain(|r| {
                     !(r.xmax != 0 && r.xmax < snapshot && !self.session.aborted.contains(&r.xmax))
                 });
+                t.dirty_rows = t.dirty_rows.saturating_sub((before - t.rows.len()) as u32);
+                // Recompute exactly-but-conservatively: xmax'd rows always
+                // need checks; xmin rows need checks whenever any explicit
+                // snapshot is open (a committed row may postdate it).
+                if snaps_open {
+                    t.dirty_rows = t
+                        .rows
+                        .iter()
+                        .filter(|r| r.xmax != 0 || r.xmin != 0)
+                        .count() as u32;
+                } else {
+                    t.dirty_rows = t.rows.iter().filter(|r| r.xmax != 0).count() as u32;
+                }
             }
         }
         let session_ctes: Vec<(String, Table)> = self.session.ctes.clone();
@@ -1044,12 +1113,13 @@ impl Executor {
             Some(FromItem::Join { .. }) => Source::Owned(joined.clone().unwrap()),
             // Derived table: materialized above into `joined`.
             Some(FromItem::Subquery(..)) => Source::Owned(joined.clone().unwrap()),
-            None => Source::Owned(Table {
-                name: String::new(),
-                columns: Vec::new(),
-                rows: Vec::new(),
-                next_oid: 1,
-                indexes: std::collections::BTreeMap::new(),
+                None => Source::Owned(Table {
+                    name: String::new(),
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    next_oid: 1,
+                    indexes: std::collections::BTreeMap::new(),
+                    dirty_rows: 0,
             }),
         };
         let table: &Table = &src;
@@ -1065,12 +1135,14 @@ impl Executor {
             && matches!(&sel.items[0], SelectItem::Expr { expr: Expr::Function { name, arg }, .. } if name == "count" && matches!(&**arg, Expr::Star))
         {
             let table_cols_ref = table.columns.clone();
+            // Visibility fast path: all rows committed+live → skip checks.
+            let all_visible = table.dirty_rows == 0;
             let mut n: i64 = 0;
             match where_resolved.as_ref().and_then(|w| plan_index_scan(w, table)) {
                 Some((idxs, exact)) => {
                     for ri in idxs {
                         let r = &table.rows[ri];
-                        if !self.session.visible(r) {
+                        if !all_visible && !self.session.visible(r) {
                             continue;
                         }
                         if !exact && !matches!(eval(where_resolved.as_ref().unwrap(), Some(&table_cols_ref), Some(&r.values)), Ok(Value::Bool(true))) {
@@ -1081,7 +1153,7 @@ impl Executor {
                 }
                 None => {
                     for r in &table.rows {
-                        if !self.session.visible(r) {
+                        if !all_visible && !self.session.visible(r) {
                             continue;
                         }
                         if let Some(w) = &where_resolved {
@@ -1114,11 +1186,13 @@ impl Executor {
                     let index_rows: Option<(Vec<usize>, bool)> = where_resolved
                         .as_ref()
                         .and_then(|w| plan_index_scan(w, table));
+                    // Visibility fast path: all rows committed+live → no checks.
+                    let all_visible = table.dirty_rows == 0;
                     match index_rows {
                         Some((idxs, exact)) => {
                             for ri in idxs {
                                 let r = &table.rows[ri];
-                                if !self.session.visible(r) {
+                                if !all_visible && !self.session.visible(r) {
                                     continue;
                                 }
                                 // Residual check only if the index applied
@@ -1135,7 +1209,7 @@ impl Executor {
                         }
                         None => {
                             for r in &table.rows {
-                                if !self.session.visible(r) {
+                                if !all_visible && !self.session.visible(r) {
                                     continue;
                                 }
                                 if let Some(w) = &where_resolved {
@@ -1691,6 +1765,9 @@ impl Executor {
                 None => true,
             };
             if visible && matches {
+                if row.xmax == 0 {
+                    t.dirty_rows = t.dirty_rows.saturating_add(1);
+                }
                 row.xmax = txn;
                 count += 1;
                 deleted.push(idx);
@@ -1850,11 +1927,15 @@ impl Executor {
                 let v = eval(expr, Some(eval_cols), Some(eval_row))?;
                 new_vals[idx] = coerce(v, &cols[idx].1)?;
             }
+            if row.xmax == 0 {
+                t.dirty_rows = t.dirty_rows.saturating_add(1);
+            }
             row.xmax = txn;
             new_rows.push(Row { xmin: txn, xmax: 0, values: new_vals });
             count += 1;
         }
         let base = t.rows.len();
+        t.dirty_rows += new_rows.len() as u32;
         t.rows.extend(new_rows);
         // HOT-style: only rebuild indexes if any indexed column was touched.
         let indexed_touched = t
@@ -1909,7 +1990,7 @@ fn exec_join(fi: &FromItem, db: &Db) -> Result<Table, String> {
                 xmin: 0, xmax: 0,
                 values: vals.iter().map(|c| match c { Some(s) => Value::Text(s.clone()), None => Value::Null }).collect(),
             }).collect();
-            Table { name: String::new(), columns: cols, rows, next_oid: 1, indexes: std::collections::BTreeMap::new() }
+            Table { name: String::new(), columns: cols, rows, next_oid: 1, indexes: std::collections::BTreeMap::new(), dirty_rows: 0 }
         }
     };
     let rt = match &**right {
@@ -1929,7 +2010,7 @@ fn exec_join(fi: &FromItem, db: &Db) -> Result<Table, String> {
                 xmin: 0, xmax: 0,
                 values: vals.iter().map(|c| match c { Some(s) => Value::Text(s.clone()), None => Value::Null }).collect(),
             }).collect();
-            Table { name: String::new(), columns: cols, rows, next_oid: 1, indexes: std::collections::BTreeMap::new() }
+            Table { name: String::new(), columns: cols, rows, next_oid: 1, indexes: std::collections::BTreeMap::new(), dirty_rows: 0 }
         }
     };
     // Qualify columns with table alias/name so join ON clauses can
@@ -1967,7 +2048,7 @@ fn exec_join(fi: &FromItem, db: &Db) -> Result<Table, String> {
             rows.push(Row { xmin: lr.xmin, xmax: 0, values: merged });
         }
     }
-    Ok(Table { name: String::new(), columns, rows, next_oid: 1, indexes: std::collections::BTreeMap::new() })
+    Ok(Table { name: String::new(), columns, rows, next_oid: 1, indexes: std::collections::BTreeMap::new(), dirty_rows: 0 })
 }
 
 /// Evaluate an expression where aggregate function nodes (count/sum/avg/min/max)

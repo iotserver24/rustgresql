@@ -23,6 +23,10 @@ pub struct Table {
     /// Secondary indexes: name -> (column, key -> row positions, unique).
     /// The map is ordered, so range scans and ORDER BY come free.
     pub indexes: std::collections::BTreeMap<String, Index>,
+    /// Rows with non-zero xmin or xmax (uncommitted or dead versions).
+    /// When 0, scans can skip the per-row visibility check entirely
+    /// (visibility fast path — Postgres's visibility map, simplified).
+    pub dirty_rows: u32,
 }
 
 /// One index over a single column. Keys are normalized Values (None = NULL,
