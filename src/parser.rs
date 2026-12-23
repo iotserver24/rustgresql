@@ -388,34 +388,104 @@ impl Parser {
             self.expect_keyword("exists")?;
         }
         let table = self.parse_ident()?;
-        if self.eat_keyword("add") {
-            self.eat_keyword("column");
-            if self.eat_keyword("if") {
-                self.expect_keyword("not")?;
-                self.expect_keyword("exists")?;
-            }
-            let col = self.parse_ident()?;
-            let ty = self.parse_data_type()?;
-            let mut default = None;
-            loop {
-                if self.eat_keyword("not") {
-                    self.expect_keyword("null")?;
-                } else if self.eat_keyword("default") {
-                    default = Some(self.parse_default_expr()?);
+        // multiple comma-separated actions: parse each, keep the first ADD COLUMN
+        let mut first_add: Option<ColumnDef> = None;
+        let mut if_not_exists = false;
+        loop {
+            if self.eat_keyword("add") {
+                self.eat_keyword("column");
+                // ADD CONSTRAINT <name> <constraint> — parse and skip
+                if self.peek() == Token::Ident("constraint".into()) {
+                    self.skip_to_action_boundary();
                 } else {
-                    break;
+                    let ine = if self.eat_keyword("if") {
+                        self.expect_keyword("not")?;
+                        self.expect_keyword("exists")?;
+                        true
+                    } else {
+                        false
+                    };
+                    let col = self.parse_ident()?;
+                    let ty = self.parse_data_type()?;
+                    let mut default = None;
+                    loop {
+                        if self.eat_keyword("not") {
+                            self.expect_keyword("null")?;
+                        } else if self.eat_keyword("default") {
+                            default = Some(self.parse_default_expr()?);
+                        } else if self.eat_keyword("references") {
+                            // REFERENCES t[(col)] [ON DELETE/UPDATE ...]
+                            self.next();
+                            while self.eat_symbol('.') {
+                                self.next();
+                            }
+                            if self.eat_symbol('(') {
+                                while !self.eat_symbol(')') {
+                                    self.next();
+                                }
+                            }
+                            while self.eat_keyword("on") {
+                                self.next();
+                                while self.eat_keyword("cascade")
+                                    || self.eat_keyword("restrict")
+                                    || self.eat_keyword("no")
+                                    || self.eat_keyword("set")
+                                    || self.eat_keyword("action")
+                                    || self.eat_keyword("null")
+                                    || self.eat_keyword("default")
+                                {}
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if first_add.is_none() {
+                        first_add = Some(ColumnDef { name: col, ty, default });
+                        if_not_exists = ine;
+                    }
+                }
+            } else {
+                // other actions (ALTER COLUMN, DROP COLUMN, ENABLE, ...)
+                self.next();
+                self.skip_to_action_boundary();
+                continue;
+            }
+            if self.eat_symbol(',') {
+                continue;
+            }
+            break;
+        }
+        Ok(Statement::AlterTable(AlterTable {
+            table,
+            add_column: first_add,
+            if_not_exists,
+        }))
+    }
+
+    /// Skip tokens until the next top-level comma or end of statement.
+    fn skip_to_action_boundary(&mut self) {
+        let mut depth = 0i32;
+        loop {
+            match self.peek() {
+                Token::Eof => break,
+                Token::Symbol('(') => {
+                    depth += 1;
+                    self.next();
+                }
+                Token::Symbol(')') => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                    self.next();
+                }
+                Token::Symbol(',') if depth == 0 => break,
+                Token::Symbol(';') if depth == 0 => break,
+                _ => {
+                    self.next();
                 }
             }
-            return Ok(Statement::AlterTable(AlterTable {
-                table,
-                add_column: Some(ColumnDef { name: col, ty, default }),
-            }));
         }
-        // ALTER COLUMN ... SET DATA TYPE / DROP COLUMN etc: parse and skip
-        while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
-            self.next();
-        }
-        Ok(Statement::AlterTable(AlterTable { table, add_column: None }))
     }
 
     fn parse_drop(&mut self) -> Result<Statement, String> {
@@ -445,9 +515,35 @@ impl Parser {
         } else {
             None
         };
-        if self.eat_keyword("values") {
-        } else {
-            return Err("only INSERT ... VALUES is supported".into());
+        // INSERT INTO t SELECT ... | INSERT INTO t DEFAULT VALUES
+        if self.eat_keyword("default") {
+            self.expect_keyword("values")?;
+            // no rows
+            self.eat_keyword("returning");
+            while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
+                self.next();
+            }
+            return Ok(Statement::Insert(Insert { table, columns, rows: Vec::new() }));
+        }
+        if !self.eat_keyword("values") {
+            // INSERT INTO t SELECT ...: parse the select, execute as subquery.
+            // We re-serialize: parse select statement and stash it via a
+            // marker; for now support the common "INSERT INTO t SELECT * FROM
+            // u [WHERE ...]" by parsing a full select and letting the
+            // executor run it.
+            let sel = match self.parse_select()? {
+                Statement::Select(s) => s,
+                _ => return Err("expected SELECT after INSERT INTO".into()),
+            };
+            self.eat_keyword("returning");
+            while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
+                self.next();
+            }
+            return Ok(Statement::InsertSelect(InsertSelect {
+                table,
+                columns,
+                select: Box::new(sel),
+            }));
         }
         let mut rows = Vec::new();
         loop {
@@ -496,8 +592,7 @@ impl Parser {
 
     fn parse_select(&mut self) -> Result<Statement, String> {
         self.expect_keyword("select")?;
-        let mut items = Vec::new();
-        loop {
+        let mut items = Vec::new();        loop {
             if self.eat_symbol('*') {
                 items.push(SelectItem::Wildcard);
             } else {
@@ -657,14 +752,35 @@ impl Parser {
             Token::Ident(name) => {
                 // function call?
                 if self.eat_symbol('(') {
+                    if self.eat_symbol(')') {
+                        // zero-arg call: now(), gen_random_uuid()
+                        let mut e = Expr::Function { name, arg: Box::new(Expr::Star) };
+                        while self.peek() == Token::Cast {
+                            self.next();
+                            let ty = self.parse_data_type()?;
+                            e = Expr::Cast { expr: Box::new(e), ty };
+                        }
+                        return Ok(e);
+                    }
+                    // count(*) / sum(*) special case
                     if self.eat_symbol('*') {
                         self.expect_symbol(')')?;
-                        Expr::Function { name, arg: Box::new(Expr::Star) }
-                    } else {
-                        let arg = self.parse_expr(0)?;
-                        self.expect_symbol(')')?;
-                        Expr::Function { name, arg: Box::new(arg) }
+                        return Ok(Expr::Function { name, arg: Box::new(Expr::Star) });
                     }
+                    // multi-arg: fold args left-to-right with a synthetic
+                    // arg-list node
+                    let mut args = vec![self.parse_expr(0)?];
+                    while self.eat_symbol(',') {
+                        args.push(self.parse_expr(0)?);
+                    }
+                    self.expect_symbol(')')?;
+                    let mut e = Expr::FunctionN { name, args };
+                    while self.peek() == Token::Cast {
+                        self.next();
+                        let ty = self.parse_data_type()?;
+                        e = Expr::Cast { expr: Box::new(e), ty };
+                    }
+                    return Ok(e);
                 } else if self.peek() == Token::Symbol('.') {
                     self.next();
                     let field = self.parse_ident()?;

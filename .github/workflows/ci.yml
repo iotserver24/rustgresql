@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+
+      - name: Build (release)
+        run: cargo build --release
+
+      - name: Unit tests
+        run: cargo test --release
+
+      - name: Install PostgreSQL client
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
+
+      - name: End-to-end psql test
+        run: |
+          ./target/release/rustgres 5433 &
+          sleep 1
+          psql 'host=127.0.0.1 port=5433 dbname=test' -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE TABLE ci_check (id int, name text);
+          INSERT INTO ci_check VALUES (1, 'a'), (2, 'b');
+          SELECT count(*) FROM ci_check;
+          BEGIN;
+          INSERT INTO ci_check VALUES (3, 'c');
+          ROLLBACK;
+          SELECT count(*) FROM ci_check;
+          UPDATE ci_check SET name = 'z' WHERE id = 1;
+          DELETE FROM ci_check WHERE id = 2;
+          SHOW server_version;
+          SQL
+
+      - name: Anisurge migration suite (61 files)
+        run: |
+          rm -rf /tmp/rgdb && mkdir -p /tmp/rgdb
+          ./target/release/rustgres 5434 &
+          sleep 1
+          PASS=0; FAIL=0
+          for f in test-db/migrations/*.sql; do
+            if psql -q 'host=127.0.0.1 port=5434 dbname=test' -v ON_ERROR_STOP=1 -f "$f" > /tmp/mig.out 2>&1 \
+               && ! grep -q ERROR /tmp/mig.out; then
+              PASS=$((PASS+1))
+            else
+              FAIL=$((FAIL+1))
+              echo "FAIL: $f"
+              grep -m2 ERROR /tmp/mig.out || true
+            fi
+          done
+          echo "=== MIGRATIONS: $PASS passed, $FAIL failed of $((PASS+FAIL)) ==="
+          echo "$PASS / $((PASS+FAIL))" > migration-score.txt
+
+      - name: Upload migration score
+        uses: actions/upload-artifact@v4
+        with:
+          name: migration-score
+          path: migration-score.txt

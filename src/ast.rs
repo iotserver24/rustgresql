@@ -40,6 +40,7 @@ pub struct ColumnDef {
 pub struct AlterTable {
     pub table: String,
     pub add_column: Option<ColumnDef>,
+    pub if_not_exists: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -86,6 +87,7 @@ pub enum Expr {
         right: Box<Expr>,
     },
     Function { name: String, arg: Box<Expr> },
+    FunctionN { name: String, args: Vec<Expr> },
     Cast { expr: Box<Expr>, ty: DataType },
     Case {
         branches: Vec<(Expr, Expr)>,
@@ -119,6 +121,13 @@ pub struct Insert {
 }
 
 #[derive(Debug, Clone)]
+pub struct InsertSelect {
+    pub table: String,
+    pub columns: Option<Vec<String>>,
+    pub select: Box<Select>,
+}
+
+#[derive(Debug, Clone)]
 pub struct CreateTable {
     pub name: String,
     pub columns: Vec<ColumnDef>,
@@ -129,6 +138,7 @@ pub struct CreateTable {
 pub enum Statement {
     Select(Select),
     Insert(Insert),
+    InsertSelect(InsertSelect),
     CreateTable(CreateTable),
     DropTable { name: String, if_exists: bool },
     Delete { table: String, where_clause: Option<Expr> },

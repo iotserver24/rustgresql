@@ -117,6 +117,7 @@ impl Executor {
             }
             Statement::CreateTable(ct) => self.create_table(ct, db),
             Statement::AlterTable(at) => self.alter_table(at, db),
+            Statement::InsertSelect(iss) => self.insert_select(iss, db),
             Statement::DropTable { name, if_exists } => self.drop_table(name, *if_exists, db),
             Statement::Insert(ins) => self.insert(ins, db),
             Statement::Select(sel) => self.select(sel, db),
@@ -189,6 +190,9 @@ impl Executor {
             .get_table_mut(&at.table)
             .ok_or_else(|| format!("relation \"{at}\" does not exist", at = at.table))?;
         if t.columns.iter().any(|(n, _, _)| n == &add.name) {
+            if at.if_not_exists {
+                return Ok(QueryResult::empty("ALTER TABLE"));
+            }
             return Err(format!("column \"{c}\" of relation \"{t}\" already exists", c = add.name, t = at.table));
         }
         let default = add.default.clone();
@@ -256,6 +260,57 @@ impl Executor {
             let oid = table.next_oid;
             table.next_oid += 1;
             table.rows.push(Row { xmin: txn, xmax: 0, values });
+            count += 1;
+        }
+        Ok(QueryResult::empty(&format!("INSERT 0 {count}")))
+    }
+
+    /// INSERT INTO t [(cols)] SELECT ... — run the select, insert its rows.
+    fn insert_select(&mut self, iss: &InsertSelect, db: &Db) -> Result<QueryResult, String> {
+        let sel_result = self.select(&iss.select, db)?;
+        let src: Vec<Vec<Value>> = sel_result
+            .rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|c| match c {
+                        Some(s) => Value::Text(s.clone()),
+                        None => Value::Null,
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut st = crate::storage::lock(db);
+        let txn = self.session.txn.unwrap_or_else(|| panic!("no txn"));
+        let table = st
+            .get_table_mut(&iss.table)
+            .ok_or_else(|| format!("relation \"{}\" does not exist", iss.table))?;
+        let ncols = table.columns.len();
+        let target_idx: Vec<usize> = match &iss.columns {
+            Some(cols) => cols
+                .iter()
+                .map(|c| {
+                    table
+                        .column_index(c)
+                        .ok_or_else(|| format!("column \"{c}\" of relation \"{}\" does not exist", iss.table))
+                })
+                .collect::<Result<_, _>>()?,
+            None => (0..ncols).collect(),
+        };
+        let mut count = 0;
+        for vals in &src {
+            let mut row_vals = vec![Value::Null; ncols];
+            for (i, (_, _, default)) in table.columns.iter().enumerate() {
+                if !target_idx.contains(&i) {
+                    if let Some(d) = default {
+                        row_vals[i] = coerce(eval_default(d)?, &table.columns[i].1)?;
+                    }
+                }
+            }
+            for (idx, v) in target_idx.iter().zip(vals) {
+                row_vals[*idx] = coerce(v.clone(), &table.columns[*idx].1)?;
+            }
+            table.rows.push(Row { xmin: txn, xmax: 0, values: row_vals });
             count += 1;
         }
         Ok(QueryResult::empty(&format!("INSERT 0 {count}")))
@@ -656,6 +711,95 @@ fn eval(
                     Value::Float(f) => Value::Float(f.abs()),
                     Value::Null => Value::Null,
                     o => return Err(format!("function abs requires a number, got {o:?}")),
+                }),
+                _ => Err(format!("function {name} does not exist")),
+            }
+        }
+        Expr::FunctionN { name, args } => {
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(eval(a, cols, row)?);
+            }
+            match name.as_str() {
+                "least" => Ok(vals
+                    .into_iter()
+                    .filter(|v| v != &Value::Null)
+                    .min_by(|a, b| cmp_values(a.clone(), b.clone()))
+                    .unwrap_or(Value::Null)),
+                "greatest" => Ok(vals
+                    .into_iter()
+                    .filter(|v| v != &Value::Null)
+                    .max_by(|a, b| cmp_values(a.clone(), b.clone()))
+                    .unwrap_or(Value::Null)),
+                "coalesce" => Ok(vals
+                    .into_iter()
+                    .find(|v| v != &Value::Null)
+                    .unwrap_or(Value::Null)),
+                "nullif" => {
+                    if vals.len() == 2 && vals[0] == vals[1] {
+                        Ok(Value::Null)
+                    } else {
+                        Ok(vals.into_iter().next().unwrap_or(Value::Null))
+                    }
+                }
+                "left" => {
+                    if let (Some(Value::Text(s)), Some(Value::Int(n))) = (vals.first(), vals.get(1)) {
+                        let take = if *n >= 0 { *n as usize } else { 0 };
+                        Ok(Value::Text(s.chars().take(take).collect()))
+                    } else {
+                        Ok(Value::Null)
+                    }
+                }
+                "char_length" | "character_length" => Ok(match vals.first() {
+                    Some(Value::Text(s)) => Value::Int(s.chars().count() as i64),
+                    _ => Value::Null,
+                }),
+                "trim" => Ok(match vals.first() {
+                    Some(Value::Text(s)) => Value::Text(s.trim().to_string()),
+                    _ => Value::Null,
+                }),
+                "jsonb_typeof" => Ok(vals
+                    .first()
+                    .and_then(|v| match v {
+                        Value::Jsonb(j) | Value::Text(j) => {
+                            let t = j.trim();
+                            Some(Value::Text(
+                                if t.starts_with('[') {
+                                    "array"
+                                } else if t.starts_with('{') {
+                                    "object"
+                                } else if t.starts_with('"') {
+                                    "string"
+                                } else if t == "true" || t == "false" {
+                                    "boolean"
+                                } else if t.parse::<f64>().is_ok() {
+                                    "number"
+                                } else if t == "null" {
+                                    "null"
+                                } else {
+                                    "object"
+                                }
+                                .to_string(),
+                            ))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(Value::Null)),
+                "jsonb_array_length" => Ok(match vals.first() {
+                    Some(Value::Jsonb(j)) | Some(Value::Text(j)) => {
+                        let t = j.trim();
+                        if t.starts_with('[') {
+                            Value::Int(
+                                t[1..t.len().saturating_sub(1)]
+                                    .split(',')
+                                    .filter(|s| !s.trim().is_empty())
+                                    .count() as i64,
+                            )
+                        } else {
+                            Value::Null
+                        }
+                    }
+                    _ => Value::Null,
                 }),
                 _ => Err(format!("function {name} does not exist")),
             }
