@@ -5024,11 +5024,33 @@ fn exec_join(fi: &FromItem, db: &Db) -> Result<Table, String> {
             rows.push(row);
             hit = true;
         }
-        if !hit && *kind == JoinKind::Left {
-            // NULL-extend right side (outer join).
+        if !hit && matches!(kind, JoinKind::Left | JoinKind::Full) {
+            // NULL-extend the right side (LEFT / FULL outer join).
             let mut merged = lr.values.clone();
             merged.extend(std::iter::repeat(Value::Null).take(rt.columns.len()));
             rows.push(Row { xmin: lr.xmin, xmax: 0, values: merged });
+        }
+    }
+    // RIGHT / FULL: rows of the right side with no match, left side NULL.
+    if matches!(kind, JoinKind::Right | JoinKind::Full) {
+        let mut matched_right = vec![false; rt.rows.len()];
+        for lr in &lt.rows {
+            for (ri, rr) in rt.rows.iter().enumerate() {
+                let mut merged = lr.values.clone();
+                merged.extend(rr.values.iter().cloned());
+                if matches!(eval(on, Some(&columns), Some(&merged)), Ok(Value::Bool(true))) {
+                    matched_right[ri] = true;
+                }
+            }
+        }
+        for (ri, rr) in rt.rows.iter().enumerate() {
+            if matched_right[ri] {
+                continue;
+            }
+            let mut merged: Vec<Value> =
+                std::iter::repeat(Value::Null).take(lt.columns.len()).collect();
+            merged.extend(rr.values.iter().cloned());
+            rows.push(Row { xmin: rr.xmin, xmax: 0, values: merged });
         }
     }
     Ok(Table { name: String::new(), columns, rows, next_oid: 1, indexes: std::collections::BTreeMap::new(), dirty_rows: 0 })

@@ -632,6 +632,8 @@ pub enum SelectBody {
 pub enum JoinKind {
     Inner,
     Left,
+    Right,
+    Full,
 }
 
 #[derive(Debug, Clone)]

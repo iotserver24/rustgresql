@@ -840,3 +840,14 @@ SELECT v FROM dm;
 DROP TABLE mt;
 DROP TABLE dm;
 DROP TYPE mood;
+
+---
+
+-- FULL and RIGHT OUTER JOIN
+CREATE TABLE fj_l (id int, v text);
+CREATE TABLE fj_r (id int, w text);
+INSERT INTO fj_l VALUES (1, 'a'), (2, 'b'), (4, 'd');
+INSERT INTO fj_r VALUES (2, 'X'), (3, 'Y'), (4, 'Z');
+SELECT l.id, l.v, r.id, r.w FROM fj_l l FULL JOIN fj_r r ON l.id = r.id ORDER BY l.id, r.id;
+SELECT l.id, l.v, r.id, r.w FROM fj_l l RIGHT JOIN fj_r r ON l.id = r.id ORDER BY r.id;
+SELECT count(*) FROM fj_l l FULL OUTER JOIN fj_r r ON l.id = r.id;

@@ -2019,6 +2019,18 @@ impl Parser {
                     return Err("expected JOIN after LEFT".into());
                 }
                 JoinKind::Left
+            } else if self.eat_keyword("right") {
+                self.eat_keyword("outer");
+                if !self.eat_keyword("join") {
+                    return Err("expected JOIN after RIGHT".into());
+                }
+                JoinKind::Right
+            } else if self.eat_keyword("full") {
+                self.eat_keyword("outer");
+                if !self.eat_keyword("join") {
+                    return Err("expected JOIN after FULL".into());
+                }
+                JoinKind::Full
             } else if self.eat_keyword("join") {
                 JoinKind::Inner
             } else {
