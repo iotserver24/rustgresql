@@ -479,6 +479,30 @@ impl Parser {
                 let name = self.parse_ident()?;
                 Ok(Statement::CloseCursor { name })
             }
+            // VACUUM / ANALYZE: maintenance with no observable result here.
+            // Dead-tuple pruning happens during scans, so VACUUM has nothing
+            // extra to do; rejecting it would break every maintenance script.
+            Token::Ident(kw) if kw == "vacuum" => {
+                self.next();
+                self.eat_symbol('(');
+                while !matches!(self.peek(), Token::Symbol(')') | Token::Eof | Token::Symbol(';')) {
+                    self.next();
+                }
+                self.eat_symbol(')');
+                while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
+                    self.next();
+                }
+                self.eat_symbol(';');
+                Ok(Statement::NoOp("VACUUM".into()))
+            }
+            Token::Ident(kw) if kw == "analyze" || kw == "analyse" => {
+                self.next();
+                while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
+                    self.next();
+                }
+                self.eat_symbol(';');
+                Ok(Statement::NoOp("ANALYZE".into()))
+            }
             Token::Ident(kw) if kw == "truncate" => {
                 self.next();
                 self.eat_keyword("table");
@@ -507,6 +531,7 @@ impl Parser {
                 Ok(Statement::Truncate { tables, restart_identity, cascade })
             }
             Token::Ident(kw) if kw == "delete" => self.parse_delete(),
+
             Token::Ident(kw) if kw == "update" => self.parse_update(),
             Token::Ident(kw) if kw == "alter" => self.parse_alter_table(),
             Token::Ident(kw) if kw == "prepare" => {
@@ -1556,11 +1581,9 @@ impl Parser {
             loop {
                 // ORDER BY expr (qualified columns, positional refs) — parse
                 // the expression, keep only the column path for v1 sorting.
-                let e = self.parse_expr(0)?;
-                let col = match &e {
-                    Expr::Column(c) => c.clone(),
-                    other => return Err(format!("ORDER BY: unsupported expression {other:?}")),
-                };
+                // ORDER BY accepts any expression: a column, lower(c), a
+                // positional reference, or arithmetic.
+                let col = self.parse_expr(0)?;
                 let asc = if self.eat_keyword("desc") {
                     false
                 } else {
@@ -1827,7 +1850,12 @@ impl Parser {
     fn parse_delete(&mut self) -> Result<Statement, String> {
         self.expect_keyword("delete")?;
         self.expect_keyword("from")?;
-        let table = self.parse_ident()?;
+        let table = self.parse_table_name()?;
+        // Optional target alias: DELETE FROM t AS x / DELETE FROM t x
+        self.eat_keyword("as");
+        if matches!(self.peek(), Token::Ident(s) if s != "where" && !is_reserved(&s)) {
+            let _alias = self.parse_ident()?;
+        }
         let mut where_clause = None;
         if self.eat_keyword("where") {
             where_clause = Some(self.parse_expr(0)?);

@@ -488,7 +488,17 @@ impl Executor {
                         .first
                         .order_by
                         .iter()
-                        .map(|(c, asc)| (names.iter().position(|n| n == c), *asc))
+                        .map(|(e, asc)| {
+                            let idx = match e {
+                                Expr::Column(c) => names.iter().position(|n| n == c),
+                                Expr::Literal(Value::Int(n)) => {
+                                    let i = (*n as usize).saturating_sub(1);
+                                    if i < names.len() { Some(i) } else { None }
+                                }
+                                _ => None,
+                            };
+                            (idx, *asc)
+                        })
                         .collect();
                     rows.sort_by(|a, b| {
                         for (idx, asc) in &keys {
@@ -2929,22 +2939,45 @@ impl Executor {
         // 3. ORDER BY on full table rows — column indexes resolved ONCE
         // per query, not per row.
         if !sel.order_by.is_empty() {
-            let key_idx: Vec<Option<usize>> = sel
+            // Each sort key is either a column index (fast path) or an
+            // arbitrary expression evaluated per row.
+            enum SortKey {
+                Idx(usize),
+                Expr(Expr),
+            }
+            let key_idx: Vec<Option<SortKey>> = sel
                 .order_by
                 .iter()
-                .map(|(col, _)| match &table_cols {
-                    Some(c) => c.iter().position(|(n, _, _)| n == col),
-                    None => None,
+                .map(|(e, _)| match (e, &table_cols) {
+                    (Expr::Column(col), Some(c)) => {
+                        c.iter().position(|(n, _, _)| n == col).and_then(|i| Some(SortKey::Idx(i)))
+                    }
+                    // ORDER BY <n> sorts by the nth select item.
+                    (Expr::Literal(Value::Int(n)), _) => {
+                        let item = (*n as usize).checked_sub(1).and_then(|i| sel.items.get(i));
+                        match item {
+                            Some(SelectItem::Expr { expr, .. }) => {
+                                Some(SortKey::Expr(expr.clone()))
+                            }
+                            _ => None,
+                        }
+                    }
+                    (other, _) => Some(SortKey::Expr(other.clone())),
                 })
                 .collect();
+            let grab = |k: &Option<SortKey>, r: &Vec<Value>| -> Value {
+                match k {
+                    Some(SortKey::Idx(i)) => r.get(*i).cloned().unwrap_or(Value::Null),
+                    Some(SortKey::Expr(e)) => {
+                        eval(e, table_cols.as_deref(), Some(r)).unwrap_or(Value::Null)
+                    }
+                    None => Value::Null,
+                }
+            };
             let asc_flags: Vec<bool> = sel.order_by.iter().map(|(_, a)| *a).collect();
             rows.sort_by(|a, b| {
                 for (j, &asc) in asc_flags.iter().enumerate() {
-                    let ord = sort_cmp(
-                        &key_idx[j].and_then(|i| a.get(i)).cloned().unwrap_or(Value::Null),
-                        &key_idx[j].and_then(|i| b.get(i)).cloned().unwrap_or(Value::Null),
-                        asc,
-                    );
+                    let ord = sort_cmp(&grab(&key_idx[j], a), &grab(&key_idx[j], b), asc);
                     if ord != std::cmp::Ordering::Equal {
                         return ord;
                     }
@@ -3036,7 +3069,17 @@ impl Executor {
                 let key_idx: Vec<Option<usize>> = sel
                     .order_by
                     .iter()
-                    .map(|(col, _)| names.iter().position(|n| n == col))
+                    .map(|(e, _)| match e {
+                        Expr::Column(col) => names.iter().position(|n| n == col),
+                        // ORDER BY 2 sorts by the second output column.
+                        Expr::Literal(Value::Int(n)) => {
+                            let i = (*n as usize).saturating_sub(1);
+                            if i < names.len() { Some(i) } else { None }
+                        }
+                        other => names.iter().position(|n| {
+                            format!("{:?}", other).contains(n.as_str())
+                        }),
+                    })
                     .collect();
                 let asc_flags: Vec<bool> = sel.order_by.iter().map(|(_, a)| *a).collect();
                 out.sort_by(|a, b| {

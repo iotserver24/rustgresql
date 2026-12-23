@@ -761,3 +761,30 @@ CREATE TABLE ex2 (v int);
 INSERT INTO ex2 VALUES (1);
 EXPLAIN SELECT v FROM ex2;
 SELECT count(*) FROM ex2;
+
+---
+
+-- ORDER BY on expressions and positional references
+CREATE TABLE ob (c text, v int);
+INSERT INTO ob VALUES ('Beta', 3), ('alpha', 1), ('Gamma', 2);
+SELECT c FROM ob ORDER BY lower(c);
+SELECT c, v FROM ob ORDER BY v DESC;
+SELECT c FROM ob ORDER BY 1;
+SELECT v FROM ob ORDER BY v * -1;
+
+---
+
+-- VACUUM / ANALYZE are accepted maintenance commands
+CREATE TABLE vc (v int);
+INSERT INTO vc VALUES (1);
+VACUUM vc;
+ANALYZE vc;
+SELECT count(*) FROM vc;
+
+---
+
+-- DELETE with a target alias
+CREATE TABLE da (id int, v int);
+INSERT INTO da VALUES (1, 10), (2, 20), (3, 30);
+DELETE FROM da AS d WHERE d.v > 15;
+SELECT id, v FROM da ORDER BY id;
