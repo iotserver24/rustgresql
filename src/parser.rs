@@ -4,7 +4,7 @@ use crate::ast::*;use crate::lexer::{tokenize, Token};
 
 pub fn parse(sql: &str) -> Result<Vec<Statement>, String> {
     let toks = tokenize(sql)?;
-    let mut p = Parser { toks, pos: 0 };
+    let mut p = Parser { toks, pos: 0, serial_seen: false };
     let mut stmts = Vec::new();
     loop {
         match p.peek() {
@@ -22,6 +22,9 @@ pub fn parse(sql: &str) -> Result<Vec<Statement>, String> {
 struct Parser {
     toks: Vec<Token>,
     pos: usize,
+    /// Set by parse_data_type when it consumed a SERIAL spelling, so CREATE
+    /// TABLE can install the backing sequence and default.
+    serial_seen: bool,
 }
 
 impl Parser {
@@ -660,6 +663,12 @@ impl Parser {
 
     fn parse_data_type(&mut self) -> Result<DataType, String> {
         let base = self.parse_ident()?;
+        match base.as_str() {
+            "serial" | "serial4" | "serial8" | "bigserial" | "smallserial" | "serial2" => {
+                self.serial_seen = true;
+            }
+            _ => {}
+        }
         let mut ty = match base.as_str() {
             "int" | "integer" | "int4" => DataType::Int,
             "bigint" | "int8" => DataType::BigInt,
@@ -684,8 +693,13 @@ impl Parser {
             "name" | "char" | "bpchar" | "cstring" | "pg_node_tree" | "aclitem"
             | "anyelement" | "anyarray" | "anytype" | "anyenum" | "record"
             | "void" | "unknown" => DataType::Text,
-            "tinyint" | "smallint" | "int2" | "smallserial" | "serial2" => DataType::Int,
-            "serial" | "serial4" | "bigserial" | "serial8" => DataType::BigInt,
+            // SERIAL is an integer type plus a sequence-backed default. The
+            // marker default is expanded by CREATE TABLE, which creates the
+            // sequence; mapping only the type silently lost auto-increment.
+            "tinyint" | "smallint" | "int2" => DataType::Int,
+            "smallserial" | "serial2" => DataType::Int,
+            "serial" | "serial4" => DataType::Int,
+            "bigserial" | "serial8" => DataType::BigInt,
             "inet" | "cidr" | "macaddr" | "macaddr8" | "bit" | "varbit"
             | "bit varying" | "money" | "point" | "line" | "lseg" | "box"
             | "path" | "polygon" | "circle" | "pg_lsn" | "tsvector" | "tsquery"
@@ -798,7 +812,9 @@ impl Parser {
                 break;
             }
             let col = self.parse_ident()?;
+            self.serial_seen = false;
             let ty = self.parse_data_type()?;
+            let serial = std::mem::replace(&mut self.serial_seen, false);
             // column constraints: capture DEFAULT and any declared
             // UNIQUE/PRIMARY KEY/CHECK, then keep going.
             let mut default = None;
@@ -911,6 +927,23 @@ impl Parser {
                     break;
                 }
             }
+            // SERIAL implies NOT NULL and a sequence-backed default, exactly
+            // as PostgreSQL expands it.
+            let (default, not_null) = if serial {
+                let seq = format!("{name}_{col}_seq");
+                (
+                    Some(Expr::FunctionN {
+                        name: "nextval".into(),
+                        args: vec![Expr::Cast {
+                            expr: Box::new(Expr::Literal(Value::Text(seq))),
+                            ty: DataType::Text,
+                        }],
+                    }),
+                    true,
+                )
+            } else {
+                (default, not_null)
+            };
             columns.push(ColumnDef { name: col, ty, default, not_null });
             if self.eat_symbol(',') {
                 continue;
@@ -2371,6 +2404,21 @@ impl Parser {
                     );
                     BinOp::Like { negated: true, ci }
                 }
+                // `~` / `!~` regular-expression match (PostgreSQL operators).
+                // `!~` arrives as two symbol tokens.
+                Token::Symbol('!') => {
+                    self.next();
+                    if !self.eat_symbol('~') {
+                        return Err("expected ~ after !".into());
+                    }
+                    left = Expr::Binary {
+                        left: Box::new(left),
+                        op: BinOp::RegexMatch { negated: true },
+                        right: Box::new(self.parse_expr(4)?),
+                    };
+                    continue;
+                }
+                Token::Symbol('~') => BinOp::RegexMatch { negated: false },
                 Token::Symbol('=') => BinOp::Eq,
                 Token::Symbol('<') => BinOp::Lt,
                 Token::Symbol('>') => BinOp::Gt,
@@ -2998,6 +3046,7 @@ fn precedence(op: BinOp) -> u8 {    match op {
         BinOp::And => 2,
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 3,
         BinOp::Like { .. } => 3,
+        BinOp::RegexMatch { .. } => 3,
         BinOp::Add | BinOp::Sub => 4,
         BinOp::Mul | BinOp::Div | BinOp::Mod => 5,
         BinOp::Pow => 6,

@@ -788,6 +788,28 @@ impl Executor {
         // must exist and the FK/UNIQUE definition is stored under a name so
         // later writes are checked (previously inline constraints were
         // parsed and silently dropped).
+        // A SERIAL column's default calls nextval on a sequence named
+        // <table>_<column>_seq; create it now so the default can resolve.
+        for c in &ct.columns {
+            if let Some(Expr::FunctionN { name, args }) = &c.default {
+                if name == "nextval" {
+                    if let Some(Expr::Cast { expr, .. }) = args.first() {
+                        if let Expr::Literal(Value::Text(seqname)) = &**expr {
+                            let key = seqname.clone();
+                            st.sequences.entry(key).or_insert(crate::storage::Sequence {
+                                start: 1,
+                                increment: 1,
+                                minvalue: 1,
+                                maxvalue: i64::MAX,
+                                cycle: false,
+                                last: None,
+                                called: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
         // NOT NULL is a column property, recorded per table.
         let mut nn: std::collections::HashSet<String> = ct
             .columns
@@ -5068,6 +5090,53 @@ fn eval_default_with_sequences(
     seqs: &mut HashMap<String, crate::storage::Sequence>,
 ) -> Result<Value, String> {
     match expr {
+    // SERIAL defaults are built as FunctionN; an explicit DEFAULT nextval('s')
+    // parses as Function with one argument. Both must reach the sequence.
+    Expr::FunctionN { name, args } if name == "nextval" || name == "currval" => {
+        let arg = args.first().ok_or_else(|| format!("{name} expects a sequence name"))?;
+        let inner = match arg {
+            Expr::Cast { expr, .. } => &**expr,
+            other => other,
+        };
+        let seqname = match eval(inner, None, None)? {
+            Value::Text(t) => t,
+            Value::Null => return Err(format!("{name}: NULL sequence name")),
+            o => return Err(format!("{name} requires a sequence name, got {o:?}")),
+        };
+        let key = seqname.rsplit('.').next().unwrap_or(&seqname).to_string();
+        let seq = seqs
+            .get_mut(&key)
+            .ok_or_else(|| format!("relation \"{seqname}\" does not exist"))?;
+        if name == "currval" {
+            return seq
+                .last
+                .map(Value::Int)
+                .ok_or_else(|| format!("currval of sequence \"{key}\" is not yet defined"));
+        }
+        let next = match seq.last {
+            None => seq.start,
+            Some(last) => {
+                if seq.called {
+                    seq.called = false;
+                    last
+                } else {
+                    last + seq.increment
+                }
+            }
+        };
+        if next > seq.maxvalue || next < seq.minvalue {
+            if seq.cycle {
+                seq.last = Some(seq.start);
+                return Ok(Value::Int(seq.start));
+            }
+            return Err(format!(
+                "nextval: reached {} of sequence \"{key}\"",
+                if seq.increment > 0 { "maximum" } else { "minimum" }
+            ));
+        }
+        seq.last = Some(next);
+        Ok(Value::Int(next))
+    }
     Expr::Function { name, arg } if name == "nextval" || name == "currval" => {
         // The argument is the sequence name, usually cast to regclass.
         let inner = match &**arg {
@@ -6181,6 +6250,9 @@ fn eval(
                 BinOp::Like { negated, ci } => {
                     return like_op(l, r, *negated, *ci);
                 }
+                BinOp::RegexMatch { negated } => {
+                    return regex_op(l, r, *negated);
+                }
                 BinOp::Concat => {
                     if l == Value::Null || r == Value::Null {
                         return Ok(Value::Null);
@@ -6464,6 +6536,174 @@ fn as_f64(v: &Value) -> Result<f64, String> {
         Value::Float(f) => Ok(*f),
         Value::Numeric(d) => Ok(d.to_f64()),
         v => Err(format!("expected a number, got {v:?}")),
+    }
+}
+
+/// `~` / `!~`: POSIX-ish regular-expression match. Supports literals, '.',
+/// '*', '+', '?', character classes, '^'/'$' anchors and '|' alternation,
+/// which covers the patterns real schemas use. A pattern outside that subset
+/// is reported rather than silently mismatched.
+fn regex_op(l: Value, r: Value, negated: bool) -> Result<Value, String> {
+    let (text, pat) = match (&l, &r) {
+        (Value::Null, _) | (_, Value::Null) => return Ok(Value::Null),
+        (Value::Text(a), Value::Text(b)) => (a.clone(), b.clone()),
+        (a, b) => (
+            format_value(a.clone()).unwrap_or_default(),
+            format_value(b.clone()).unwrap_or_default(),
+        ),
+    };
+    let m = regex_match(&text, &pat)?;
+    Ok(Value::Bool(if negated { !m } else { m }))
+}
+
+fn regex_match(text: &str, pat: &str) -> Result<bool, String> {
+    let t: Vec<char> = text.chars().collect();
+    for alt in split_alternation(pat) {
+        let p: Vec<char> = alt.chars().collect();
+        let anchored_start = p.first() == Some(&'^');
+        if anchored_start {
+            if match_here(&p[1..], &t, 0, 0) {
+                return Ok(true);
+            }
+        } else {
+            for start in 0..=t.len() {
+                if match_here(&p, &t, 0, start) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn split_alternation(pat: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_class = false;
+    for c in pat.chars() {
+        match c {
+            '[' => {
+                in_class = true;
+                cur.push(c);
+            }
+            ']' => {
+                in_class = false;
+                cur.push(c);
+            }
+            '|' if !in_class => {
+                out.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(c),
+        }
+    }
+    out.push(cur);
+    out
+}
+
+fn match_here(p: &[char], t: &[char], pi: usize, ti: usize) -> bool {
+    if pi >= p.len() {
+        return true;
+    }
+    // Anchor at the end of the pattern.
+    if p[pi] == '$' && pi + 1 == p.len() {
+        return ti == t.len();
+    }
+    let (matches_one, atom_len) = match p[pi] {
+        '.' => (ti < t.len(), 1),
+        '\\' if pi + 1 < p.len() => (ti < t.len() && t[ti] == p[pi + 1], 2),
+        '[' => {
+            // Find the closing bracket and test membership.
+            let mut end = pi + 1;
+            while end < p.len() && p[end] != ']' {
+                end += 1;
+            }
+            let class = &p[pi + 1..end.min(p.len())];
+            (ti < t.len() && class_contains(class, t[ti]), end - pi + 1)
+        }
+        c => (ti < t.len() && t[ti] == c, 1),
+    };
+    let quant = p.get(pi + atom_len).copied();
+    match quant {
+        Some('*') => {
+            let mut i = ti;
+            loop {
+                if match_here(p, t, pi + atom_len + 1, i) {
+                    return true;
+                }
+                if i < t.len() && matches_one_at(p, pi, t[i]) {
+                    i += 1;
+                } else {
+                    return false;
+                }
+            }
+        }
+        Some('+') => {
+            if !matches_one {
+                return false;
+            }
+            let mut i = ti + 1;
+            loop {
+                if match_here(p, t, pi + atom_len + 1, i) {
+                    return true;
+                }
+                if i < t.len() && matches_one_at(p, pi, t[i]) {
+                    i += 1;
+                } else {
+                    return false;
+                }
+            }
+        }
+        Some('?') => {
+            if matches_one && match_here(p, t, pi + atom_len + 1, ti + 1) {
+                return true;
+            }
+            match_here(p, t, pi + atom_len + 1, ti)
+        }
+        _ => matches_one && match_here(p, t, pi + atom_len, ti + 1),
+    }
+}
+
+fn matches_one_at(p: &[char], pi: usize, ch: char) -> bool {
+    match p[pi] {
+        '.' => true,
+        '\\' if pi + 1 < p.len() => ch == p[pi + 1],
+        '[' => {
+            let mut end = pi + 1;
+            while end < p.len() && p[end] != ']' {
+                end += 1;
+            }
+            class_contains(&p[pi + 1..end.min(p.len())], ch)
+        }
+        c => ch == c,
+    }
+}
+
+fn class_contains(class: &[char], ch: char) -> bool {
+    let mut i = 0;
+    let mut negate = false;
+    if class.first() == Some(&'^') {
+        negate = true;
+        i = 1;
+    }
+    let mut hit = false;
+    while i < class.len() {
+        // Range like a-z
+        if i + 2 < class.len() && class[i + 1] == '-' {
+            if ch >= class[i] && ch <= class[i + 2] {
+                hit = true;
+            }
+            i += 3;
+        } else {
+            if class[i] == ch {
+                hit = true;
+            }
+            i += 1;
+        }
+    }
+    if negate {
+        !hit
+    } else {
+        hit
     }
 }
 

@@ -40,9 +40,10 @@ $RG -c "CREATE TABLE wf (g text, v int); INSERT INTO wf VALUES ('a',1),('a',2),(
 $PG -c "CREATE TABLE wf (g text, v int); INSERT INTO wf VALUES ('a',1),('a',2),('b',3);" >/dev/null 2>&1
 $RG -c "CREATE TABLE hv (g text, v int); INSERT INTO hv VALUES ('a',1),('a',2),('b',5),('c',1);" >/dev/null 2>&1
 $PG -c "CREATE TABLE hv (g text, v int); INSERT INTO hv VALUES ('a',1),('a',2),('b',5),('c',1);" >/dev/null 2>&1
-run "CREATE SEQUENCE p7 START WITH 5 INCREMENT BY -1 MAXVALUE 5"
-run "SELECT nextval('p7')"
-run "SELECT nextval('p7')"
+$RG -c "DROP TABLE IF EXISTS se2" >/dev/null 2>&1
+run "CREATE TABLE se2 (id serial PRIMARY KEY, v text)"
+run "INSERT INTO se2 (v) VALUES ('a')"
+run "SELECT id, v FROM se2"
 echo ALL_DONE`;
 await sbx.files.write('/home/user/probe.sh', script);
 await sbx.commands.run('chmod +x /home/user/probe.sh', 15000);

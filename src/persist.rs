@@ -251,6 +251,8 @@ fn expr_to_sql(e: &Expr) -> String {
         Expr::Column(c) => format!("\"{}\"", c.replace('"', "\"\"")),
         Expr::Binary { left, op, right } => {
             let op = match op {
+                crate::ast::BinOp::RegexMatch { negated: false } => "~",
+                crate::ast::BinOp::RegexMatch { negated: true } => "!~",
                 crate::ast::BinOp::Eq => "=",
                 crate::ast::BinOp::Ne => "<>",
                 crate::ast::BinOp::Lt => "<",

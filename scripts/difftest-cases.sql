@@ -788,3 +788,22 @@ CREATE TABLE da (id int, v int);
 INSERT INTO da VALUES (1, 10), (2, 20), (3, 30);
 DELETE FROM da AS d WHERE d.v > 15;
 SELECT id, v FROM da ORDER BY id;
+
+---
+
+-- SERIAL creates a sequence-backed default and implies NOT NULL
+CREATE TABLE se (id serial PRIMARY KEY, v text);
+INSERT INTO se (v) VALUES ('a'), ('b');
+SELECT id, v FROM se ORDER BY id;
+INSERT INTO se (v) VALUES ('c');
+SELECT count(*) FROM se;
+
+---
+
+-- Regex match operator
+CREATE TABLE rx2 (s text);
+INSERT INTO rx2 VALUES ('alpha'), ('Beta'), ('gamma9'), ('x1y');
+SELECT s FROM rx2 WHERE s ~ '^[a-z]+$' ORDER BY s;
+SELECT s FROM rx2 WHERE s ~ '[0-9]' ORDER BY s;
+SELECT s FROM rx2 WHERE s !~ '^a' ORDER BY s;
+SELECT s FROM rx2 WHERE s ~ 'a|e' ORDER BY s;

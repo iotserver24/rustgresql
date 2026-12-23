@@ -471,6 +471,8 @@ fn discriminant_rank(v: &Value) -> u8 {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BinOp {
     Eq,
+    /// PostgreSQL `~` (and `!~` when negated): regular-expression match.
+    RegexMatch { negated: bool },
     Ne,
     Lt,
     Le,
