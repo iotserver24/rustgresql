@@ -1758,19 +1758,48 @@ impl Executor {
         let t = st.get_table_mut(table).unwrap();
         let mut count = 0;
         let mut deleted: Vec<usize> = Vec::new();
-        for (idx, row) in t.rows.iter_mut().enumerate() {
-            let visible = vis.visible(row);
-            let matches = match &where_resolved {
-                Some(w) => matches!(eval(w, Some(&cols), Some(&row.values)), Ok(Value::Bool(true))),
-                None => true,
-            };
-            if visible && matches {
-                if row.xmax == 0 {
-                    t.dirty_rows = t.dirty_rows.saturating_add(1);
+        // Index scan for simple predicates (col = lit / range): visit only
+        // candidates instead of every row.
+        let candidates: Option<Vec<usize>> = where_resolved
+            .as_ref()
+            .and_then(|w| plan_index_scan(w, t).map(|(idxs, _)| idxs));
+        match candidates {
+            Some(idxs) => {
+                for idx in idxs {
+                    let row = &t.rows[idx];
+                    let visible = vis.visible(row);
+                    let matches = match &where_resolved {
+                        Some(w) => matches!(eval(w, Some(&cols), Some(&row.values)), Ok(Value::Bool(true))),
+                        None => true,
+                    };
+                    if visible && matches {
+                        // Re-borrow mutably for the mark.
+                        let row = &mut t.rows[idx];
+                        if row.xmax == 0 {
+                            t.dirty_rows = t.dirty_rows.saturating_add(1);
+                        }
+                        row.xmax = txn;
+                        count += 1;
+                        deleted.push(idx);
+                    }
                 }
-                row.xmax = txn;
-                count += 1;
-                deleted.push(idx);
+            }
+            None => {
+                for (idx, row) in t.rows.iter_mut().enumerate() {
+                    let visible = vis.visible(row);
+                    let matches = match &where_resolved {
+                        Some(w) => matches!(eval(w, Some(&cols), Some(&row.values)), Ok(Value::Bool(true))),
+                        None => true,
+                    };
+                    if visible && matches {
+                        if row.xmax == 0 {
+                            t.dirty_rows = t.dirty_rows.saturating_add(1);
+                        }
+                        row.xmax = txn;
+                        count += 1;
+                        deleted.push(idx);
+                    }
+                }
             }
         }
         // Index maintenance: deleting rows invalidates their positions, so
@@ -1848,6 +1877,50 @@ impl Executor {
         let snapshots = st.open_snapshots();
         let t = st.get_table_mut(table).unwrap();
         let mut new_rows: Vec<Row> = Vec::new();
+        // Index scan for simple no-FROM predicates: visit only candidates.
+        let candidates: Option<Vec<usize>> = if from_data.is_none() {
+            where_clause
+                .as_ref()
+                .and_then(|w| plan_index_scan(w, t).map(|(idxs, _)| idxs))
+        } else {
+            None
+        };
+        if let Some(idxs) = candidates {
+            for idx in idxs {
+                let row = &t.rows[idx];
+                if !vis.visible(row) {
+                    continue;
+                }
+                // Stage assignments (small), then apply in place or COW.
+                let mut staged: Vec<(usize, Value)> = Vec::with_capacity(assignments.len());
+                for (col, expr) in assignments {
+                    let cidx = cols
+                        .iter()
+                        .position(|(n, _, _)| n == col)
+                        .ok_or_else(|| format!("column \"{col}\" does not exist"))?;
+                    let v = eval(expr, Some(&cols), Some(&row.values))?;
+                    staged.push((cidx, coerce(v, &cols[cidx].1)?));
+                }
+                let row = &mut t.rows[idx];
+                if snapshots == 0 {
+                    for (i, v) in staged {
+                        row.values[i] = v;
+                    }
+                } else {
+                    if row.xmax == 0 {
+                        t.dirty_rows = t.dirty_rows.saturating_add(1);
+                    }
+                    row.xmax = txn;
+                    let mut vals = row.values.clone();
+                    for (i, v) in staged {
+                        vals[i] = v;
+                    }
+                    new_rows.push(Row { xmin: txn, xmax: 0, values: vals });
+                }
+                count += 1;
+            }
+            // Skip the generic loop; index maintenance below still runs.
+        } else {
         for row in t.rows.iter_mut() {
             let visible = vis.visible(row);
             // With FROM: inner-join semantics — row must match at least one
@@ -1934,6 +2007,7 @@ impl Executor {
             new_rows.push(Row { xmin: txn, xmax: 0, values: new_vals });
             count += 1;
         }
+        } // end generic (non-index) loop
         let base = t.rows.len();
         t.dirty_rows += new_rows.len() as u32;
         t.rows.extend(new_rows);
