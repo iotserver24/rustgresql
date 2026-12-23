@@ -30,7 +30,11 @@ const PARAMS: &[(&str, &str)] = &[
     ("in_hot_standby", "off"),
 ];
 
-pub async fn handle_connection(socket: TcpStream, db: Db) -> Result<(), String> {
+pub async fn handle_connection(
+    socket: TcpStream,
+    db: Db,
+    wal: Option<std::sync::Arc<std::sync::Mutex<crate::wal::Wal>>>,
+) -> Result<(), String> {
     // Disable Nagle: our request/response pattern otherwise suffers ~40ms
     // delayed-ACK stalls per message batch on Linux loopback.
     socket.set_nodelay(true).map_err(|e| e.to_string())?;
@@ -119,7 +123,7 @@ pub async fn handle_connection(socket: TcpStream, db: Db) -> Result<(), String> 
             b'Q' => {
                 // Simple query: NUL-terminated SQL string.
                 let (sql, _rest) = cstring(&body)?;
-                if let Err(e) = run_simple_query(&sql, &mut executor, &db, &mut stmt_cache, &mut writer).await {
+                if let Err(e) = run_simple_query(&sql, &mut executor, &db, &mut stmt_cache, wal.as_ref(), &mut writer).await {
                     send_error(&mut writer, "XX000", &e).await?;
                     let status = if executor.in_txn() { 'E' } else { 'I' };
                     write_msg(&mut writer, b'Z', &[status as u8]).await?;
@@ -248,6 +252,21 @@ pub async fn handle_connection(socket: TcpStream, db: Db) -> Result<(), String> 
                             Some(stmt_template) => {
                                 match executor.bind_params_stmt(&stmt_template, &params) {
                                     Ok(bound_stmt) => {
+                                        // WAL: serialize the bound statement.
+                                        if let Some(sql) = crate::persist::stmt_to_sql(&bound_stmt) {
+                                            if let Some(w) = &wal {
+                                                if let Ok(mut w) = w.lock() {
+                                                    let _ = w.append(&sql);
+                                                    let _ = w.sync();
+                                                    if w.size_on_disk() > w.checkpoint_every {
+                                                        let dump = crate::persist::dump_sql(&db);
+                                                        let snap = w.snapshot_path();
+                                                        let _ = std::fs::write(&snap, dump.join("\n"));
+                                                        let _ = w.reset();
+                                                    }
+                                                }
+                                            }
+                                        }
                                         if let Err(e) = executor.execute(&bound_stmt, &db) {
                                             send_error(&mut writer, "XX000", &e).await?;
                                         }
@@ -378,6 +397,7 @@ async fn run_simple_query(
     executor: &mut Executor,
     db: &Db,
     cache: &mut HashMap<u64, Vec<Statement>>,
+    wal: Option<&std::sync::Arc<std::sync::Mutex<crate::wal::Wal>>>,
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
 ) -> Result<(), String> {
     // Statement cache: identical SQL text reuses the parsed AST. Parsing is
@@ -400,6 +420,26 @@ async fn run_simple_query(
         return Ok(());
     }
     for stmt in &stmts {
+        // WAL: log the original SQL before executing a mutating statement
+        // (statement logging — replay re-parses through the normal engine).
+        if is_mutating(stmt) {
+            if let Some(w) = &wal {
+                if let Ok(mut w) = w.lock() {
+                    let _ = w.append(sql);
+                    // fsync every mutating statement (durable commits; batch
+                    // at commit boundaries is a later optimization).
+                    let _ = w.sync();
+                    // Auto-checkpoint past 8 MB of WAL: dump + truncate.
+                    if w.size_on_disk() > w.checkpoint_every {
+                        let dump = crate::persist::dump_sql(&db);
+                        let snap = w.snapshot_path();
+                        let body = dump.join("\n");
+                        let _ = std::fs::write(&snap, body);
+                        let _ = w.reset();
+                    }
+                }
+            }
+        }
         let result = executor
             .execute(stmt, db)
             .map_err(|e| format!("XX000: {e}"))?;
@@ -410,9 +450,24 @@ async fn run_simple_query(
     Ok(())
 }
 
+/// Statements that change data or schema — the ones the WAL must capture.
+fn is_mutating(stmt: &Statement) -> bool {
+    matches!(
+        stmt,
+        Statement::Insert(_)
+            | Statement::InsertSelect(_)
+            | Statement::CreateTable(_)
+            | Statement::CreateIndex { .. }
+            | Statement::DropTable { .. }
+            | Statement::DropIndex { .. }
+            | Statement::Delete { .. }
+            | Statement::Update { .. }
+            | Statement::AlterTable(_)
+    )
+}
+
 /// FNV-1a: cheap, stable, collision risk negligible for a per-connection cache.
-fn hash_query(s: &str) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
+fn hash_query(s: &str) -> u64 {    let mut h: u64 = 0xcbf29ce484222325;
     for b in s.as_bytes() {
         h ^= *b as u64;
         h = h.wrapping_mul(0x100000001b3);
