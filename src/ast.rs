@@ -118,6 +118,8 @@ pub enum Expr {
         values: Option<Vec<Expr>>,
         negated: bool,
     },
+    /// Bound parameter $n (0-based index into the statement's params)
+    Param(usize),
     /// Window function: fn(args) OVER ([PARTITION BY ...] [ORDER BY ...])
     WindowFn {
         name: String,
@@ -184,6 +186,16 @@ pub enum Statement {
         where_clause: Option<Expr>,
     },
     AlterTable(AlterTable),
+    /// SQL-level PREPARE — parsed AST + param types cached under a name
+    SqlPrepare {
+        name: String,
+        param_types: Vec<DataType>,
+        inner: Box<Statement>,
+    },
+    /// SQL-level EXECUTE name(args)
+    SqlExecute { name: String, args: Vec<Expr> },
+    /// DEALLOCATE name | DEALLOCATE ALL
+    SqlDeallocate { name: Option<String> },
     /// WITH ctes BEFORE a non-SELECT statement (DELETE/UPDATE/INSERT)
     WithStatement {
         ctes: Vec<(String, Vec<String>, Box<Select>)>,

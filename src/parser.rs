@@ -154,6 +154,51 @@ impl Parser {
             Token::Ident(kw) if kw == "delete" => self.parse_delete(),
             Token::Ident(kw) if kw == "update" => self.parse_update(),
             Token::Ident(kw) if kw == "alter" => self.parse_alter_table(),
+            Token::Ident(kw) if kw == "prepare" => {
+                // PREPARE name [(type, ...)] AS statement
+                self.next();
+                let name = self.parse_ident()?;
+                let mut param_types = Vec::new();
+                if self.eat_symbol('(') {
+                    loop {
+                        param_types.push(self.parse_data_type()?);
+                        if self.eat_symbol(',') {
+                            continue;
+                        }
+                        break;
+                    }
+                    self.expect_symbol(')')?;
+                }
+                self.expect_keyword("as")?;
+                let inner = self.parse_statement()?;
+                Ok(Statement::SqlPrepare { name, param_types, inner: Box::new(inner) })
+            }
+            Token::Ident(kw) if kw == "execute" => {
+                // EXECUTE name [(arg, ...)]
+                self.next();
+                let name = self.parse_ident()?;
+                let args = if self.eat_symbol('(') {
+                    let mut a = vec![self.parse_expr(0)?];
+                    while self.eat_symbol(',') {
+                        a.push(self.parse_expr(0)?);
+                    }
+                    self.expect_symbol(')')?;
+                    a
+                } else {
+                    Vec::new()
+                };
+                Ok(Statement::SqlExecute { name, args })
+            }
+            Token::Ident(kw) if kw == "deallocate" => {
+                self.next();
+                self.eat_keyword("prepare");
+                let name = if self.eat_keyword("all") {
+                    None
+                } else {
+                    Some(self.parse_ident()?)
+                };
+                Ok(Statement::SqlDeallocate { name })
+            }
             Token::Ident(kw) if kw == "begin" || kw == "start" => {
                 self.next();
                 // ignore optional WORK/TRANSACTION
@@ -906,6 +951,7 @@ impl Parser {
                 }
             }
             Token::QuotedIdent(s) => Expr::Column(s),
+            Token::Param(n) => Expr::Param(n as usize),
             t => return Err(format!("unexpected token in expression: {t:?}")),
         };
 

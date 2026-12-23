@@ -7,6 +7,7 @@
 
 use crate::ast::*;
 use crate::storage::{Db, Row, Table};
+use std::collections::HashMap;
 
 /// A completed statement result, ready to be encoded for the wire.
 pub struct QueryResult {
@@ -29,6 +30,8 @@ struct Session {
     snapshot: u64,
     /// materialized CTEs for the current statement (name -> table)
     ctes: Vec<(String, Table)>,
+    /// SQL-level PREPAREd statements: name -> (inner stmt, param count)
+    prepared: HashMap<String, (Statement, usize)>,
 }
 
 /// Borrowed snapshot of visibility state — lets row loops run without
@@ -54,7 +57,13 @@ impl Vis {
 
 impl Session {
     fn new() -> Self {
-        Session { txn: None, aborted: std::collections::HashSet::new(), snapshot: 0, ctes: Vec::new() }
+        Session {
+            txn: None,
+            aborted: std::collections::HashSet::new(),
+            snapshot: 0,
+            ctes: Vec::new(),
+            prepared: HashMap::new(),
+        }
     }
 
     fn visible(&self, row: &Row) -> bool {
@@ -240,6 +249,48 @@ impl Executor {
                 };
                 result
             }
+            Statement::SqlPrepare { name, param_types, inner } => {
+                if self.session.prepared.contains_key(name) {
+                    return Err(format!("prepared statement \"{name}\" already exists"));
+                }
+                self.session
+                    .prepared
+                    .insert(name.clone(), ((**inner).clone(), param_types.len()));
+                Ok(QueryResult::empty("PREPARE"))
+            }
+            Statement::SqlExecute { name, args } => {
+                let (inner, nparams) = self
+                    .session
+                    .prepared
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("prepared statement \"{name}\" does not exist"))?;
+                if args.len() != nparams {
+                    return Err(format!(
+                        "wrong number of parameters for prepared statement \"{name}\": expected {}, got {}",
+                        nparams,
+                        args.len()
+                    ));
+                }
+                // Evaluate the args, then bind them as $1..$n.
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(eval(a, None, None)?);
+                }
+                let bound = self.bind_params_stmt(&inner, &vals)?;
+                self.execute(&bound, db)
+            }
+            Statement::SqlDeallocate { name } => {
+                match name {
+                    Some(n) => {
+                        if self.session.prepared.remove(n).is_none() {
+                            return Err(format!("prepared statement \"{n}\" does not exist"));
+                        }
+                    }
+                    None => self.session.prepared.clear(),
+                }
+                Ok(QueryResult::empty("DEALLOCATE"))
+            }
             Statement::BeginExtended => Ok(QueryResult::empty("")),
         }
     }
@@ -401,6 +452,120 @@ impl Executor {
             count += 1;
         }
         Ok(QueryResult::empty(&format!("INSERT 0 {count}")))
+    }
+
+    /// Substitute bound parameter values for Param(n) nodes throughout an
+    /// expression. $n is 1-based in SQL text; bound values are 0-indexed.
+    fn bind_params(&mut self, expr: &Expr, params: &[Value]) -> Result<Expr, String> {
+        match expr {
+            Expr::Param(n) => {
+                let idx = n.saturating_sub(1);
+                let v = params
+                    .get(idx)
+                    .ok_or_else(|| format!("there is no parameter ${}", n + 1))?;
+                Ok(Expr::Literal(v.clone()))
+            }
+            Expr::Binary { left, op, right } => Ok(Expr::Binary {
+                left: Box::new(self.bind_params(left, params)?),
+                op: *op,
+                right: Box::new(self.bind_params(right, params)?),
+            }),
+            Expr::Function { name, arg } => Ok(Expr::Function {
+                name: name.clone(),
+                arg: Box::new(self.bind_params(arg, params)?),
+            }),
+            Expr::Cast { expr, ty } => Ok(Expr::Cast { expr: Box::new(self.bind_params(expr, params)?), ty: ty.clone() }),
+            Expr::Case { branches, else_branch } => {
+                let b = branches
+                    .iter()
+                    .map(|(c, v)| Ok((self.bind_params(c, params)?, self.bind_params(v, params)?)))
+                    .collect::<Result<Vec<_>, String>>()?;
+                let e = match else_branch {
+                    Some(x) => Some(Box::new(self.bind_params(x, params)?)),
+                    None => None,
+                };
+                Ok(Expr::Case { branches: b, else_branch: e })
+            }
+            Expr::IsNull { expr, negated } => Ok(Expr::IsNull {
+                expr: Box::new(self.bind_params(expr, params)?),
+                negated: *negated,
+            }),
+            Expr::In { expr, subquery, values, negated } => Ok(Expr::In {
+                expr: Box::new(self.bind_params(expr, params)?),
+                subquery: subquery.clone(),
+                values: match values {
+                    Some(vals) => {
+                        let mut out = Vec::with_capacity(vals.len());
+                        for v in vals {
+                            out.push(self.bind_params(v, params)?);
+                        }
+                        Some(out)
+                    }
+                    None => None,
+                },
+                negated: *negated,
+            }),
+            other => Ok(other.clone()),
+        }
+    }
+
+    /// Substitute bound parameter values for Param(n) nodes throughout a
+    /// statement (SELECT items, WHERE, assignments, INSERT rows).
+    pub fn bind_params_stmt(&mut self, stmt: &Statement, params: &[Value]) -> Result<Statement, String> {
+        Ok(match stmt {
+            Statement::Select(sel) => {
+                let mut s = sel.clone();
+                s.items = s
+                    .items
+                    .iter()
+                    .map(|it| match it {
+                        SelectItem::Expr { expr, alias } => {
+                            Ok(SelectItem::Expr { expr: self.bind_params(expr, params)?, alias: alias.clone() })
+                        }
+                        SelectItem::Wildcard => Ok(SelectItem::Wildcard),
+                    })
+                    .collect::<Result<_, String>>()?;
+                if let Some(w) = &sel.where_clause {
+                    s.where_clause = Some(self.bind_params(w, params)?);
+                }
+                Statement::Select(s)
+            }
+            Statement::Update { table, assignments, where_clause, .. } => {
+                let mut a = Vec::with_capacity(assignments.len());
+                for (col, expr) in assignments {
+                    a.push((col.clone(), self.bind_params(expr, params)?));
+                }
+                Statement::Update {
+                    table: table.clone(),
+                    alias: None,
+                    from: None,
+                    assignments: a,
+                    where_clause: match where_clause {
+                        Some(w) => Some(self.bind_params(w, params)?),
+                        None => None,
+                    },
+                }
+            }
+            Statement::Delete { table, where_clause } => Statement::Delete {
+                table: table.clone(),
+                where_clause: match where_clause {
+                    Some(w) => Some(self.bind_params(w, params)?),
+                    None => None,
+                },
+            },
+            Statement::Insert(ins) => {
+                let mut rows = Vec::with_capacity(ins.rows.len());
+                for row in &ins.rows {
+                    let mut r = Vec::with_capacity(row.len());
+                    for e in row {
+                        r.push(self.bind_params(e, params)?);
+                    }
+                    rows.push(r);
+                }
+                Statement::Insert(Insert { table: ins.table.clone(), columns: ins.columns.clone(), rows })
+            }
+            other => other.clone(),
+        })
     }
 
     /// Resolve uncorrelated IN (SELECT ...) into IN (value list) by running
@@ -1149,6 +1314,7 @@ fn eval(
 ) -> Result<Value, String> {
     match expr {
         Expr::Literal(v) => Ok(v.clone()),
+        Expr::Param(n) => Err(format!("there is no parameter ${} in this query", n + 1)),
         Expr::Star => Err("misplaced *".into()),
         Expr::Column(name) => {
             let cols = cols.ok_or_else(|| format!("column \"{name}\" does not exist"))?;

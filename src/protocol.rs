@@ -4,7 +4,7 @@
 //! startup, AuthenticationOk, ParameterStatus, simple + extended query
 //! protocols, and error responses.
 
-use crate::ast::Statement;
+use crate::ast::{SelectItem, Statement, Value, Expr};
 use crate::executor::{Executor, QueryResult};
 use crate::parser;
 use crate::storage::Db;
@@ -126,40 +126,162 @@ pub async fn handle_connection(socket: TcpStream, db: Db) -> Result<(), String> 
                 }
             }
             b'P' => {
-                // Parse: extended protocol. We do not cache plans; we just
-                // remember the SQL so the following Execute can run it.
-                let (_name, rest) = cstring(&body)?;
-                let (sql, _rest) = cstring(rest)?;
-                PENDING.with(|p| p.borrow_mut().push_back(sql));
+                // Parse: extended protocol.
+                // body: name\0 query\0 i16 nparams i32 oid[nparams]
+                let (name, rest) = cstring(&body)?;
+                let (sql, rest2) = cstring(rest)?;
+                let nparams = i16::from_be_bytes([rest2[0], rest2[1]]) as usize;
+                let mut param_oids = Vec::with_capacity(nparams);
+                for i in 0..nparams {
+                    let o = u32::from_be_bytes([
+                        rest2[2 + i * 4],
+                        rest2[3 + i * 4],
+                        rest2[4 + i * 4],
+                        rest2[5 + i * 4],
+                    ]);
+                    param_oids.push(o);
+                }
+                let parsed = parser::parse(&sql).map_err(|e| format!("42601: {e}"))?;
+                if parsed.len() > 1 {
+                    send_error(&mut writer, "42601", "cannot insert multiple commands into a prepared statement").await?; return Ok(());
+                }
+                let stmt = parsed.into_iter().next();
+                PREPARED.with(|p| {
+                    p.borrow_mut().insert(name.clone(), Prepared { sql: sql.clone(), stmt, param_oids });
+                });
                 // ParseComplete
                 write_msg(&mut writer, b'1', &[]).await?;
             }
             b'B' => {
-                // Bind -> BindComplete
+                // Bind: portal\0 stmt\0 i16 nfmt i16 fmt[nfmt] i16 nvals
+                //        (i32 len, bytes | -1 NULL)[nvals] i16 nres i16 res[nres]
+                let (portal, rest) = cstring(&body)?;
+                let (stmt_name, rest2) = cstring(rest)?;
+                let mut pos = 0usize;
+                let nfmt = i16::from_be_bytes([rest2[pos], rest2[pos + 1]]) as usize;
+                pos += 2;
+                let mut fmts = Vec::with_capacity(nfmt);
+                for i in 0..nfmt {
+                    fmts.push(i16::from_be_bytes([rest2[pos + i * 2], rest2[pos + 1 + i * 2]]));
+                }
+                pos += nfmt * 2;
+                let nvals = i16::from_be_bytes([rest2[pos], rest2[pos + 1]]) as usize;
+                pos += 2;
+                let mut values: Vec<Option<String>> = Vec::with_capacity(nvals);
+                for i in 0..nvals {
+                    let l = i32::from_be_bytes([
+                        rest2[pos],
+                        rest2[pos + 1],
+                        rest2[pos + 2],
+                        rest2[pos + 3],
+                    ]);
+                    pos += 4;
+                    if l == -1 {
+                        values.push(None); // NULL
+                    } else {
+                        let l = l as usize;
+                        values.push(Some(String::from_utf8_lossy(&rest2[pos..pos + l]).to_string()));
+                        pos += l;
+                    }
+                }
+                // format code per param: default text (0)
+                let fmt_for = |i: usize| -> i16 {
+                    match fmts.len() {
+                        0 => 0,
+                        1 => fmts[0],
+                        _ => fmts.get(i).copied().unwrap_or(0),
+                    }
+                };
+                // Convert text params into Values (all params are text format;
+                // binary int params would need per-OID decoding — text is the
+                // default for every driver we target).
+                let bound: Vec<Value> = values
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| match v {
+                        None => Value::Null,
+                        Some(s) => match fmt_for(i) {
+                            _ => Value::Text(s),
+                        },
+                    })
+                    .collect();
+                PORTALS.with(|p| {
+                    p.borrow_mut().insert(portal.clone(), (stmt_name.clone(), bound));
+                });
+                // BindComplete
                 write_msg(&mut writer, b'2', &[]).await?;
             }
             b'D' => {
-                // Describe: respond with RowDescription (noParameter/row meta).
-                // We can't know columns before execution; send NoData for 'S'
-                // and empty RowDescription for 'P'.
-                if body.first() == Some(&b'S') {
-                    write_msg(&mut writer, b'n', &[]).await?;
-                } else {
-                    // RowDescription with 0 fields is unusual; send NoData instead
-                    write_msg(&mut writer, b'n', &[]).await?;
+                // Describe: 'S' statement or 'P' portal.
+                let kind = body.first().copied().unwrap_or(b'S');
+                let (name, _) = cstring(&body[1..])?;
+                match kind {
+                    b'S' => {
+                        let prep = PREPARED.with(|p| p.borrow().get(&name).cloned());
+                        if let Some(p) = prep {
+                            // ParameterDescription: i16 nparams, i32 oid each
+                            let mut pb = Vec::new();
+                            pb.extend_from_slice(&(p.param_oids.len() as i16).to_be_bytes());
+                            for o in &p.param_oids {
+                                pb.extend_from_slice(&o.to_be_bytes());
+                            }
+                            write_msg(&mut writer, b't', &pb).await?;
+                            // RowDescription if the statement returns rows
+                            write_row_meta_for(&p.stmt, &mut writer).await?;
+                        } else {
+                            send_error(&mut writer, "26000", &format!("prepared statement \"{name}\" does not exist")).await?; return Ok(());
+                        }
+                    }
+                    _ => {
+                        write_msg(&mut writer, b'n', &[]).await?; // NoData
+                    }
                 }
             }
             b'E' => {
-                // Execute: run the pending SQL (FIFO).
-                let sql = PENDING.with(|p| p.borrow_mut().pop_front().unwrap_or_default());
-                if !sql.is_empty() {
-                    if let Err(e) = run_simple_query(&sql, &mut executor, &db, &mut stmt_cache, &mut writer).await {
-                        send_error(&mut writer, "XX000", &e).await?;
+                // Execute: portal\0 i32 maxrows
+                let (portal, _rest) = cstring(&body)?;
+                let entry = PORTALS.with(|p| p.borrow_mut().remove(&portal));
+                match entry {
+                    Some((stmt_name, params)) => {
+                        let prep = PREPARED.with(|p| p.borrow().get(&stmt_name).cloned());
+                        match prep.and_then(|p| p.stmt) {
+                            Some(stmt_template) => {
+                                match executor.bind_params_stmt(&stmt_template, &params) {
+                                    Ok(bound_stmt) => {
+                                        if let Err(e) = executor.execute(&bound_stmt, &db) {
+                                            send_error(&mut writer, "XX000", &e).await?;
+                                        }
+                                    }
+                                    Err(e) => send_error(&mut writer, "XX000", e.as_str()).await?,
+                                }
+                            }
+                            None => {
+                                // no parsable statement (e.g. empty)
+                                write_msg(&mut writer, b'I', &[]).await?;
+                            }
+                        }
                     }
-                } else {
-                    // EmptyQueryResponse
-                    write_msg(&mut writer, b'I', &[]).await?;
+                    None => {
+                        send_error(&mut writer, "34000", &format!("portal \"{portal}\" does not exist")).await?; return Ok(());
+                    }
                 }
+            }
+            b'C' => {
+                // Close: 'S'/'P' + name — drop the item
+                let kind = body.first().copied().unwrap_or(b'S');
+                let (name, _) = cstring(&body[1..])?;
+                match kind {
+                    b'S' => PREPARED.with(|p| {
+                        p.borrow_mut().remove(&name);
+                    }),
+                    _ => PORTALS.with(|p| {
+                        p.borrow_mut().remove(&name);
+                    }),
+                };
+                write_msg(&mut writer, b'3', &[]).await?; // CloseComplete
+            }
+            b'H' => {
+                // Flush: nothing to do (we write eagerly)
             }
             b'S' => {
                 // Sync: ReadyForQuery
@@ -185,9 +307,68 @@ pub async fn handle_connection(socket: TcpStream, db: Db) -> Result<(), String> 
 }
 
 thread_local! {
-    /// SQL parsed but not yet executed (extended protocol), in queue order.
-    static PENDING: std::cell::RefCell<std::collections::VecDeque<String>> =
-        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    /// Named prepared statements (extended protocol).
+    static PREPARED: std::cell::RefCell<HashMap<String, Prepared>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// Bound portals: portal name -> (statement name, bound param values).
+    static PORTALS: std::cell::RefCell<HashMap<String, (String, Vec<Value>)>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+#[derive(Clone)]
+struct Prepared {
+    sql: String,
+    stmt: Option<Statement>,
+    param_oids: Vec<u32>,
+}
+
+/// RowDescription (or NoData) for a prepared statement, inferred from its AST.
+async fn write_row_meta_for(
+    stmt: &Option<Statement>,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+) -> Result<(), String> {
+    let Some(Statement::Select(sel)) = stmt else {
+        write_msg(writer, b'n', &[]).await?; // NoData
+        return Ok(());
+    };
+    // Infer column names from the SELECT items.
+    let mut cols: Vec<(String, String)> = Vec::new();
+    for item in &sel.items {
+        match item {
+            SelectItem::Wildcard => {
+                // unknown until execution: report NoData
+                write_msg(writer, b'n', &[]).await?;
+                return Ok(());
+            }
+            SelectItem::Expr { expr, alias } => {
+                let name = alias.clone().unwrap_or_else(|| match expr {
+                    Expr::Column(c) => c.rsplit('.').next().unwrap_or(c).to_string(),
+                    Expr::Function { name, .. } => name.clone(),
+                    _ => "?column?".to_string(),
+                });
+                let ty = match expr {
+                    Expr::Literal(Value::Int(_)) => "int4",
+                    Expr::Literal(Value::Float(_)) => "float8",
+                    Expr::Literal(Value::Bool(_)) => "bool",
+                    _ => "text",
+                };
+                cols.push((name, ty.to_string()));
+            }
+        }
+    }
+    let mut body = Vec::new();
+    body.extend_from_slice(&(cols.len() as i16).to_be_bytes());
+    for (name, ty) in &cols {
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&0i32.to_be_bytes()); // table oid
+        body.extend_from_slice(&0i16.to_be_bytes()); // column attr
+        body.extend_from_slice(&type_oid(ty).to_be_bytes());
+        body.extend_from_slice(&(-1i16).to_be_bytes());
+        body.extend_from_slice(&(-1i32).to_be_bytes());
+        body.extend_from_slice(&0i16.to_be_bytes());
+    }
+    write_msg(writer, b'T', &body).await
 }
 
 /// Run one query string (possibly multiple statements) and write all

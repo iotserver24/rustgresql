@@ -11,6 +11,7 @@ pub enum Token {
     Concat,       // ||
     Cast,         // ::
     DollarQuoted(String), // $$...$$
+    Param(u16),           // $1, $2, ...
     Eof,
 }
 
@@ -148,6 +149,18 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token>, String> {
         if c == ':' && i + 1 < chars.len() && chars[i + 1] == ':' {
             toks.push(Token::Cast);
             i += 2;
+            continue;
+        }
+        if c == '$' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit() {
+            // parameter placeholder $1..$65535
+            let start = i + 1;
+            let mut j = start;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            let n: String = chars[start..j].iter().collect();
+            i = j;
+            toks.push(Token::Param(n.parse().map_err(|_| format!("bad parameter: ${n}"))?));
             continue;
         }
         if c == '$' && i + 1 < chars.len() && chars[i + 1] == '$' {
