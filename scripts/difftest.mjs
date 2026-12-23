@@ -71,6 +71,15 @@ async function reset(which) {
     if (tables.length === 0) break;
     for (const t of tables) await q(which, `DROP TABLE IF EXISTS "${t}" CASCADE;`);
   }
+  // Sequences must be cleared too, otherwise a counter carries into the next
+  // case and the expected values drift.
+  const sSql = which === 'pg'
+    ? `SELECT sequence_name FROM information_schema.sequences WHERE sequence_schema='public';`
+    : `SELECT relname FROM pg_class WHERE relkind='S';`;
+  const sq = await q(which, sSql);
+  for (const n of sq.out.split('\n').map(s => s.trim()).filter(Boolean)) {
+    await q(which, `DROP SEQUENCE IF EXISTS "${n}" CASCADE;`);
+  }
   // Functions: the DO-block DROP-FUNCTION-ALL trick works on both sides.
   await q(which, `DO $$ DECLARE r record; BEGIN FOR r IN
     SELECT routine_name FROM information_schema.routines WHERE routine_schema='public'

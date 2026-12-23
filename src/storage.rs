@@ -180,6 +180,8 @@ pub struct Storage {
     /// NOT NULL columns, per table. Kept beside `tables` rather than in the
     /// column tuple so existing column handling is untouched.
     pub not_null: HashMap<String, std::collections::HashSet<String>>,
+    /// Sequences: name -> definition, with the last value handed out.
+    pub sequences: HashMap<String, Sequence>,
     pub next_txn: u64,
     /// Sessions inside an explicit transaction (they hold a fixed snapshot
     /// and may still need old row versions).
@@ -191,6 +193,21 @@ pub struct Storage {
 pub struct SavepointState {
     pub tables: HashMap<String, Vec<Row>>,
     pub next_oid: Option<i64>,
+}
+
+/// A sequence, with real state so nextval/currval/setval behave like
+/// PostgreSQL (including the transaction-visible current value).
+#[derive(Debug, Clone)]
+pub struct Sequence {
+    pub start: i64,
+    pub increment: i64,
+    pub minvalue: i64,
+    pub maxvalue: i64,
+    pub cycle: bool,
+    /// Last value handed out (None: never used, so nextval returns `start`).
+    pub last: Option<i64>,
+    /// Set by setval: the next nextval returns `last` as-is.
+    pub called: bool,
 }
 
 pub type Db = Arc<Mutex<Storage>>;
@@ -302,6 +319,15 @@ impl Storage {
                         Value::Int(oid_of(v)),
                         Value::Int(oid_of("public")),
                         Value::Text("v".to_string()),
+                    ]);
+                }
+                // Sequences are pg_class entries with relkind 'S'.
+                for s in self.sequences.keys() {
+                    rows.push(vec![
+                        Value::Text(s.clone()),
+                        Value::Int(oid_of(s)),
+                        Value::Int(oid_of("public")),
+                        Value::Text("S".to_string()),
                     ]);
                 }
                 // Index names live in pg_class too (relkind 'i').

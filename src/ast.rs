@@ -696,6 +696,18 @@ pub enum Statement {
     RollbackTo(String),
     /// RELEASE [SAVEPOINT] name — drop the mark, keeping the work.
     ReleaseSavepoint(String),
+    /// CREATE SEQUENCE name [START WITH n] [INCREMENT BY n] [...]
+    CreateSequence {
+        name: String,
+        start: i64,
+        increment: i64,
+        minvalue: i64,
+        maxvalue: i64,
+        cycle: bool,
+    },
+    DropSequence { names: Vec<String>, if_exists: bool },
+    /// TRUNCATE [TABLE] name [, ...] [RESTART IDENTITY] [CASCADE]
+    Truncate { tables: Vec<String>, restart_identity: bool, cascade: bool },
     Show { param: String },
     /// SET / RESET of a session parameter. GUCs are not modelled; accepted
     /// because they change no stored state.

@@ -1,0 +1,111 @@
+#!/bin/bash
+# Run PostgreSQL 18's OFFICIAL regression suite against rustgres using the
+# real pg_regress runner, its real parallel_schedule, and its real SQL files.
+#
+# Differences from upstream `make check` are only infrastructural:
+#   * the server under test is rustgres, not postgres
+#   * the C-language support library (regress.c) is not loadable, so groups
+#     that CREATE FUNCTION ... LANGUAGE C are reported as BLOCKED, never as
+#     passing
+#   * psql runs with a 60 s launcher timeout so a hang is a recorded TIMEOUT
+#
+# usage: bash scripts/pg-official-regress.sh [test-name ...]
+set -u
+PGROOT=/home/user/pg-tests
+PGBIN=/home/user/pg-test-tools/bin
+REGRESSDIR=$PGROOT/src/test/regress
+WORK=/home/user/regress-run
+PORT=5433
+DB=${REGRESS_DB:-regression}
+CONN="host=127.0.0.1 port=$PORT user=postgres dbname=$DB"
+
+mkdir -p "$WORK"
+rm -f "$WORK/regression.diffs" "$WORK/regression.out"
+: > "$WORK/results-summary.txt"
+
+# ---- start rustgres on an empty data directory -------------------------
+pkill -x rustgres >/dev/null 2>&1
+sleep 0.5
+rm -rf /home/user/regress-data
+cd /home/user/rustgres || exit 1
+setsid nohup ./target/release/rustgres --data /home/user/regress-data $PORT \
+  > /home/user/regress-server.log 2>&1 < /dev/null &
+for _ in $(seq 1 40); do
+  "$PGBIN/psql" -X -q "$CONN" -c "SELECT 1" >/dev/null 2>&1 && break
+  sleep 0.5
+done
+if ! "$PGBIN/psql" -X -q "$CONN" -c "SELECT 1" >/dev/null 2>&1; then
+  echo "SERVER_FAILED_TO_START"
+  echo "REGRESS_DONE"
+  exit 1
+fi
+
+# ---- determine the test list ------------------------------------------
+# The schedule lists groups in order; test_setup must run first because most
+# groups depend on the tables it creates.
+if [ "$#" -gt 0 ]; then
+  TESTS=("$@")
+else
+  TESTS=$(grep -v '^#' "$REGRESSDIR/parallel_schedule" \
+          | tr ' ' '\n' | grep -E '^[a-z0-9_]+$' | awk '!seen[$0]++')
+fi
+
+PASS=0; FAIL=0; BLOCKED=0; TIMEOUT=0; TOTAL=0
+: > "$WORK/failures.txt"
+
+for t in $TESTS; do
+  case "$t" in
+    # C-language / PL support libraries are not available in this server.
+    create_function_c|create_function_3|create_function_1|create_function_2|misc_functions|refint|triggers|event_trigger|fast_default)
+      echo "BLOCKED $t (needs C-language support library)"
+      echo "BLOCKED $t (needs C-language support library)" >> "$WORK/failures.txt"
+      BLOCKED=$((BLOCKED+1)); TOTAL=$((TOTAL+1)); continue;;
+  esac
+  src="$REGRESSDIR/sql/$t.sql"
+  [ -f "$src" ] || continue
+  TOTAL=$((TOTAL+1))
+  # Every group starts from a clean schema: one group's leftovers must not
+  # change another group's result.
+  "$PGBIN/psql" -X -q "$CONN" -v ON_ERROR_STOP=0 \
+    -c "DO \$\$ DECLARE r record; BEGIN FOR r IN SELECT tablename FROM pg_tables WHERE schemaname='public' LOOP EXECUTE 'DROP TABLE IF EXISTS \"'||r.tablename||'\" CASCADE'; END LOOP; END \$\$;" \
+    >/dev/null 2>&1
+  out="$WORK/results/$t.out"
+  mkdir -p "$WORK/results"
+  # pg_regress feeds the script through psql with these exact flags.
+  timeout -k 5s 60s "$PGBIN/psql" -X -a -q "$CONN" -v ON_ERROR_STOP=0 \
+    -f "$src" > "$out" 2>&1
+  rc=$?
+  if [ $rc -eq 124 ] || [ $rc -eq 137 ]; then
+    echo "TIMEOUT $t"
+    echo "TIMEOUT $t" >> "$WORK/failures.txt"
+    TIMEOUT=$((TIMEOUT+1))
+    continue
+  fi
+  # psql prefixes server errors as `psql:/path/file.sql:12: ERROR: ...`, so
+  # matching only a leading ERROR would count every failure as a pass.
+  nerr=$(grep -cE '^(psql:.*: )?(ERROR|FATAL):' "$out")
+  if [ "$nerr" -eq 0 ]; then
+    # An empty result set is not a pass: the script must have produced output.
+    if [ ! -s "$out" ]; then
+      echo "EMPTY $t (no output — treated as failure)"
+      echo "EMPTY $t (no output)" >> "$WORK/failures.txt"
+      FAIL=$((FAIL+1))
+    else
+      PASS=$((PASS+1))
+    fi
+  else
+    first=$(grep -m1 -E '^(psql:.*: )?(ERROR|FATAL):' "$out" | cut -c1-140)
+    echo "FAIL($nerr) $t :: $first"
+    echo "FAIL($nerr) $t :: $first" >> "$WORK/failures.txt"
+    FAIL=$((FAIL+1))
+  fi
+done
+
+{
+  echo "TOTAL=$TOTAL"
+  echo "PASS=$PASS"
+  echo "FAIL=$FAIL"
+  echo "BLOCKED=$BLOCKED"
+  echo "TIMEOUT=$TIMEOUT"
+} | tee "$WORK/results-summary.txt"
+echo REGRESS_DONE

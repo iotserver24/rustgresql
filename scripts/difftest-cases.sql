@@ -697,3 +697,35 @@ SELECT ARRAY[]::int[];
 CREATE TABLE ae (v int[]);
 INSERT INTO ae VALUES ('{}');
 SELECT cardinality(v) FROM ae;
+
+---
+
+-- Sequences: nextval/currval, defaults, and restart
+CREATE SEQUENCE s1;
+SELECT nextval('s1');
+SELECT nextval('s1');
+SELECT currval('s1');
+CREATE TABLE st (id bigint DEFAULT nextval('s1'), v text);
+INSERT INTO st (v) VALUES ('a'), ('b');
+SELECT id, v FROM st ORDER BY id;
+
+---
+
+-- Sequences with START/INCREMENT
+CREATE SEQUENCE s2 START WITH 100 INCREMENT BY 10;
+SELECT nextval('s2');
+SELECT nextval('s2');
+CREATE SEQUENCE s3 START WITH 5 INCREMENT BY -1 MAXVALUE 5;
+SELECT nextval('s3');
+SELECT nextval('s3');
+
+---
+
+-- TRUNCATE empties the table but keeps the definition
+CREATE TABLE tr1 (v int);
+INSERT INTO tr1 VALUES (1), (2), (3);
+SELECT count(*) FROM tr1;
+TRUNCATE tr1;
+SELECT count(*) FROM tr1;
+INSERT INTO tr1 VALUES (9);
+SELECT v FROM tr1;

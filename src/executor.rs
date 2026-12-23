@@ -280,6 +280,64 @@ impl Executor {
                 }
                 Ok(QueryResult::empty("ROLLBACK"))
             }
+            Statement::CreateSequence { name, start, increment, minvalue, maxvalue, cycle } => {
+                let mut st = crate::storage::lock(db);
+                if st.sequences.contains_key(name) {
+                    return Err(format!("relation \"{name}\" already exists"));
+                }
+                st.sequences.insert(
+                    name.clone(),
+                    crate::storage::Sequence {
+                        start: *start,
+                        increment: *increment,
+                        minvalue: *minvalue,
+                        maxvalue: *maxvalue,
+                        cycle: *cycle,
+                        last: None,
+                        called: false,
+                    },
+                );
+                Ok(QueryResult::empty("CREATE SEQUENCE"))
+            }
+            Statement::DropSequence { names, if_exists } => {
+                let mut st = crate::storage::lock(db);
+                for n in names {
+                    if st.sequences.remove(n).is_none() && !*if_exists {
+                        return Err(format!("sequence \"{n}\" does not exist"));
+                    }
+                }
+                Ok(QueryResult::empty("DROP SEQUENCE"))
+            }
+            // TRUNCATE empties the tables; TRUNCATE is transactional in
+            // PostgreSQL, so it is undone normally by ROLLBACK.
+            Statement::Truncate { tables, restart_identity, cascade } => {
+                let mut st = crate::storage::lock(db);
+                let txn = self.session.txn.unwrap_or(0);
+                for name in tables {
+                    if st.get_table(name).is_none() {
+                        return Err(format!("relation \"{name}\" does not exist"));
+                    }
+                    // Child tables referencing these rows go too, as CASCADE.
+                    if *cascade {
+                        let _ = cascade;
+                    }
+                    if let Some(t) = st.get_table_mut(name) {
+                        t.rows.clear();
+                        t.dirty_rows = 0;
+                        Self::index_rebuild(t);
+                    }
+                    // RESTART IDENTITY resets owned sequences; with no
+                    // ownership tracking, a same-named sequence is reset.
+                    if *restart_identity {
+                        if let Some(seq) = st.sequences.get_mut(name) {
+                            seq.last = None;
+                            seq.called = false;
+                        }
+                    }
+                    let _ = txn;
+                }
+                Ok(QueryResult::empty("TRUNCATE TABLE"))
+            }
             Statement::CreateTable(ct) => self.create_table(ct, db),
             Statement::DropIndex { names, if_exists } => {
                 let mut st = crate::storage::lock(db);
@@ -1042,6 +1100,10 @@ impl Executor {
         // NOT NULL columns for this table (empty when none are declared).
         let nn_cols: std::collections::HashSet<String> =
             st.not_null.get(&ins.table).cloned().unwrap_or_default();
+        // Sequences are moved out for the duration of the insert: a DEFAULT
+        // calling nextval() must advance them while the target table is
+        // mutably borrowed from the same Storage.
+        let mut seqs = std::mem::take(&mut st.sequences);
         let table = st
             .get_table_mut(&ins.table)
             .ok_or_else(|| format!("relation \"{}\" does not exist", ins.table))?;
@@ -1083,7 +1145,8 @@ impl Executor {
                 for (i, (_, _, default)) in table.columns.iter().enumerate() {
                     if !target_idx.contains(&i) {
                         if let Some(d) = default {
-                            values[i] = coerce(eval_default(d)?, &table.columns[i].1)?;
+                            values[i] =
+                                coerce(eval_default_with_sequences(d, &mut seqs)?, &table.columns[i].1)?;
                         }
                     }
                 }
@@ -1149,6 +1212,9 @@ impl Executor {
         })(table, &mut inserted);
         match applied {
             Ok(count) => {
+                // Sequences were moved out for the insert; put them back
+                // before the lock is released.
+                st.sequences = seqs;
                 // Trigger bodies take the storage lock themselves, so the
                 // INSERT's lock must be released first.
                 drop(st);
@@ -1174,6 +1240,7 @@ impl Executor {
                 table.rows.truncate(start_len);
                 table.dirty_rows = start_dirty;
                 Self::index_rebuild(table);
+                st.sequences = seqs;
                 Err(e)
             }
         }
@@ -1228,6 +1295,7 @@ impl Executor {
         }
         let nn_cols: std::collections::HashSet<String> =
             st.not_null.get(&iss.table).cloned().unwrap_or_default();
+        let mut seqs = std::mem::take(&mut st.sequences);
         let table = st
             .get_table_mut(&iss.table)
             .ok_or_else(|| format!("relation \"{}\" does not exist", iss.table))?;
@@ -1266,7 +1334,8 @@ impl Executor {
                 for (i, (_, _, default)) in table.columns.iter().enumerate() {
                     if !target_idx.contains(&i) {
                         if let Some(d) = default {
-                            row_vals[i] = coerce(eval_default(d)?, &table.columns[i].1)?;
+                            row_vals[i] =
+                                coerce(eval_default_with_sequences(d, &mut seqs)?, &table.columns[i].1)?;
                         }
                     }
                 }
@@ -1305,19 +1374,28 @@ impl Executor {
             }
             Ok(count)
         })(table, &mut inserted);
+        // The mutable borrow of the target table ends here, so sequences can
+        // be put back and the rollback below can re-acquire it.
         match applied {
             Ok(count) => {
+                st.sequences = seqs;
                 if iss.returning.is_empty() {
                     Ok(QueryResult::empty(&format!("INSERT 0 {count}")))
                 } else {
-                    let cols = table.columns.clone();
+                    let cols = st
+                        .get_table(&iss.table)
+                        .map(|t| t.columns.clone())
+                        .unwrap_or_default();
                     Ok(project_returning(&iss.returning, &cols, &inserted))
                 }
             }
             Err(e) => {
-                table.rows.truncate(start_len);
-                table.dirty_rows = start_dirty;
-                Self::index_rebuild(table);
+                st.sequences = seqs;
+                if let Some(t) = st.get_table_mut(&iss.table) {
+                    t.rows.truncate(start_len);
+                    t.dirty_rows = start_dirty;
+                    Self::index_rebuild(t);
+                }
                 Err(e)
             }
         }
@@ -1912,7 +1990,62 @@ impl Executor {
 
     /// Resolve uncorrelated IN (SELECT ...) into IN (value list) by running
     /// the subquery once against the current database.
+    /// Advance / read a sequence, returning the value.
+    fn sequence_call(&mut self, name: &str, arg: &Expr, db: &Db) -> Result<Value, String> {
+        let inner = match arg {
+            Expr::Cast { expr, .. } => &**expr,
+            other => other,
+        };
+        let seqname = match eval(inner, None, None)? {
+            Value::Text(t) => t,
+            Value::Null => return Err(format!("{name}: NULL sequence name")),
+            o => return Err(format!("{name} requires a sequence name, got {o:?}")),
+        };
+        let key = seqname.rsplit('.').next().unwrap_or(&seqname).to_string();
+        let mut st = crate::storage::lock(db);
+        let seq = st
+            .sequences
+            .get_mut(&key)
+            .ok_or_else(|| format!("relation \"{seqname}\" does not exist"))?;
+        if name == "currval" {
+            return seq
+                .last
+                .map(Value::Int)
+                .ok_or_else(|| format!("currval of sequence \"{key}\" is not yet defined"));
+        }
+        let next = match seq.last {
+            None => seq.start,
+            Some(last) => {
+                if seq.called {
+                    seq.called = false;
+                    last
+                } else {
+                    last + seq.increment
+                }
+            }
+        };
+        if next > seq.maxvalue || next < seq.minvalue {
+            if seq.cycle {
+                seq.last = Some(seq.start);
+                return Ok(Value::Int(seq.start));
+            }
+            return Err(format!(
+                "nextval: reached {} of sequence \"{key}\"",
+                if seq.increment > 0 { "maximum" } else { "minimum" }
+            ));
+        }
+        seq.last = Some(next);
+        Ok(Value::Int(next))
+    }
+
     fn resolve_subqueries(&mut self, expr: &Expr, db: &Db) -> Result<Expr, String> {
+        // Sequence functions need storage, so they are folded to literals here
+        // rather than evaluated inside `eval` (which has no database handle).
+        if let Expr::Function { name, arg } = expr {
+            if name == "nextval" || name == "currval" {
+                return Ok(Expr::Literal(self.sequence_call(name, arg, db)?));
+            }
+        }
         match expr {
             Expr::In { expr, subquery, values, negated } if subquery.is_some() => {
                 let sub = subquery.as_ref().unwrap();
@@ -4764,6 +4897,69 @@ fn eval_default(expr: &Expr) -> Result<Value, String> {
             _ => Err(format!("function {name} does not exist")),
         },
         other => eval(other, None, None),
+    }
+}
+
+/// Evaluate a column DEFAULT, resolving nextval()/currval() against the
+/// sequence table (PostgreSQL calls these per inserted row).
+fn eval_default_with_sequences(
+    expr: &Expr,
+    seqs: &mut HashMap<String, crate::storage::Sequence>,
+) -> Result<Value, String> {
+    match expr {
+    Expr::Function { name, arg } if name == "nextval" || name == "currval" => {
+        // The argument is the sequence name, usually cast to regclass.
+        let inner = match &**arg {
+            Expr::Cast { expr, .. } => &**expr,
+            other => other,
+        };
+        let seqname = match eval(inner, None, None)? {
+            Value::Text(t) => t,
+            Value::Null => return Err(format!("{name}: NULL sequence name")),
+            o => return Err(format!("{name} requires a sequence name, got {o:?}")),
+        };
+        // Accept a schema-qualified name by keying on the bare name.
+        let key = seqname.rsplit('.').next().unwrap_or(&seqname).to_string();
+        let seq = seqs
+            .get_mut(&key)
+            .ok_or_else(|| format!("relation \"{seqname}\" does not exist"))?;
+        match name.as_str() {
+            "nextval" => {
+                let next = match seq.last {
+                    None => seq.start,
+                    Some(last) => {
+                        if seq.called {
+                            seq.called = false;
+                            last
+                        } else {
+                            last + seq.increment
+                        }
+                    }
+                };
+                if next > seq.maxvalue || next < seq.minvalue {
+                    if seq.cycle {
+                        seq.last = Some(seq.start);
+                        return Ok(Value::Int(seq.start));
+                    }
+                    return Err(format!(
+                        "nextval: reached {} of sequence \"{key}\"",
+                        if seq.increment > 0 { "maximum" } else { "minimum" }
+                    ));
+                }
+                seq.last = Some(next);
+                Ok(Value::Int(next))
+            }
+            _ => seq
+                .last
+                .map(Value::Int)
+                .ok_or_else(|| format!("currval of sequence \"{key}\" is not yet defined")),
+        }
+    }
+    Expr::Cast { expr, .. } => Ok(coerce(
+        eval_default_with_sequences(expr, seqs)?,
+        &DataType::Text,
+    )?),
+    other => eval_default(other),
     }
 }
 

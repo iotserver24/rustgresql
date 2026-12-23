@@ -175,12 +175,83 @@ impl Parser {
                     ("extension", "CREATE EXTENSION"),
                     ("policy", "CREATE POLICY"),
                     ("rule", "CREATE RULE"),
-                    ("sequence", "CREATE SEQUENCE"),
                     ("procedure", "CREATE PROCEDURE"),
                 ] {
                     if self.peek() == Token::Ident(_kw.into()) {
                         return Err(format!("{obj} is not supported"));
                     }
+                }
+                // CREATE SEQUENCE name [AS type] [INCREMENT BY n] [MINVALUE n]
+                // [MAXVALUE n] [START WITH n] [CACHE n] [CYCLE | NO CYCLE]
+                if self.eat_keyword("sequence") {
+                    let name = self.parse_table_name()?;
+                    let mut start = 1i64;
+                    let mut increment = 1i64;
+                    let mut minvalue = 1i64;
+                    let mut maxvalue = i64::MAX;
+                    let mut cycle = false;
+                    let mut explicit_min = false;
+                    let mut explicit_max = false;
+                    let mut explicit_start = false;
+                    while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
+                        if self.eat_keyword("as") {
+                            let _ = self.parse_data_type()?;
+                        } else if self.eat_keyword("increment") {
+                            self.eat_keyword("by");
+                            increment = self.parse_signed_int()?;
+                        } else if self.eat_keyword("start") {
+                            self.eat_keyword("with");
+                            start = self.parse_signed_int()?;
+                            explicit_start = true;
+                        } else if self.eat_keyword("minvalue") {
+                            minvalue = self.parse_signed_int()?;
+                            explicit_min = true;
+                        } else if self.eat_keyword("maxvalue") {
+                            maxvalue = self.parse_signed_int()?;
+                            explicit_max = true;
+                        } else if self.eat_keyword("cache") {
+                            let _ = self.parse_signed_int()?;
+                        } else if self.eat_keyword("cycle") {
+                            cycle = true;
+                        } else if self.eat_keyword("no") {
+                            self.eat_keyword("minvalue");
+                            self.eat_keyword("maxvalue");
+                            self.eat_keyword("cycle");
+                        } else if self.eat_keyword("owned") {
+                            self.expect_keyword("by")?;
+                            while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
+                                self.next();
+                            }
+                        } else {
+                            self.next();
+                        }
+                    }
+                    // PostgreSQL's defaults follow the increment direction:
+                    // ascending starts at 1 with min 1 / max int8; descending
+                    // starts at -1 with max -1 / min int8. An explicit START
+                    // also becomes the bound on that side.
+                    if increment < 0 {
+                        // Only fill in the defaults that were not given:
+                        // `MAXVALUE 5` must survive the descending default.
+                        if !explicit_min {
+                            minvalue = i64::MIN;
+                        }
+                        if !explicit_max {
+                            maxvalue = -1;
+                        }
+                        if !explicit_start {
+                            start = -1;
+                        }
+                    }
+                    self.eat_symbol(';');
+                    return Ok(Statement::CreateSequence {
+                        name,
+                        start,
+                        increment,
+                        minvalue,
+                        maxvalue,
+                        cycle,
+                    });
                 }
                 self.pos = save;
                 self.parse_create()
@@ -263,6 +334,33 @@ impl Parser {
                 }
                 self.pos = save;
                 self.parse_drop()
+            }
+            Token::Ident(kw) if kw == "truncate" => {
+                self.next();
+                self.eat_keyword("table");
+                self.eat_keyword("only");
+                let mut tables = vec![self.parse_ident()?];
+                while self.eat_symbol(',') {
+                    self.eat_keyword("only");
+                    tables.push(self.parse_ident()?);
+                }
+                let mut restart_identity = false;
+                let mut cascade = false;
+                loop {
+                    if self.eat_keyword("restart") {
+                        self.expect_keyword("identity")?;
+                        restart_identity = true;
+                    } else if self.eat_keyword("continue") {
+                        self.expect_keyword("identity")?;
+                    } else if self.eat_keyword("cascade") {
+                        cascade = true;
+                    } else if self.eat_keyword("restrict") {
+                    } else {
+                        break;
+                    }
+                }
+                self.eat_symbol(';');
+                Ok(Statement::Truncate { tables, restart_identity, cascade })
             }
             Token::Ident(kw) if kw == "delete" => self.parse_delete(),
             Token::Ident(kw) if kw == "update" => self.parse_update(),
@@ -665,17 +763,21 @@ impl Parser {
                 _ => unreachable!(),
             };
             if self.eat_symbol('(') {
-                // function call, possibly with args — skip to matching ')'
-                let mut depth = 1;
-                while depth > 0 {
-                    match self.next() {
-                        Token::Symbol('(') => depth += 1,
-                        Token::Symbol(')') => depth -= 1,
-                        Token::Eof => return Err("unterminated default expression".into()),
-                        _ => {}
-                    }
+                // A function call keeps its real arguments: discarding them
+                // turned `DEFAULT nextval('s')` into `nextval(*)`.
+                if self.eat_symbol(')') {
+                    return Ok(Expr::Function { name, arg: Box::new(Expr::Star) });
                 }
-                return Ok(Expr::Function { name, arg: Box::new(Expr::Star) });
+                let mut args = vec![self.parse_expr(0)?];
+                while self.eat_symbol(',') {
+                    args.push(self.parse_expr(0)?);
+                }
+                self.expect_symbol(')')?;
+                return Ok(if args.len() == 1 {
+                    Expr::Function { name, arg: Box::new(args.pop().unwrap()) }
+                } else {
+                    Expr::FunctionN { name, args }
+                });
             }
             // not a call: push the identifier back by parsing from a literal path
             if let Ok(v) = self.parse_scalar_after_ident(&name) {
@@ -1495,6 +1597,15 @@ impl Parser {
             return Ok(FromItem::Subquery(SelectBody::Plain(sel), alias));
         }
         Ok(FromItem::Subquery(body, alias))
+    }
+
+    /// A possibly negative integer literal (sequence bounds).
+    fn parse_signed_int(&mut self) -> Result<i64, String> {
+        let neg = self.eat_symbol('-');
+        match self.next() {
+            Token::Int(n) => Ok(if neg { -n } else { n }),
+            t => Err(format!("expected an integer, got {t:?}")),
+        }
     }
 
     /// Table name, possibly schema-qualified: pg_catalog.pg_class,
