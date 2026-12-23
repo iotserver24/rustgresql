@@ -7,7 +7,8 @@ pub enum Token {
     Str(String),          // 'string literal'
     Number(String),
     Int(i64),
-    Symbol(char), // one of , ( ) ; * = < > . + - / %
+    Symbol(char), // one of , ( ) ; * = < > . + - / % or the two-char ops
+    Concat,       // ||
     Eof,
 }
 
@@ -105,13 +106,40 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token>, String> {
             toks.push(Token::Ident(s.to_lowercase()));
             continue;
         }
-        if "<>!".contains(c) && i + 1 < chars.len() && chars[i + 1] == '=' {
-            toks.push(Token::Symbol(if c == '!' { '<' } else { c }));
-            if c == '!' {
-                toks.push(Token::Symbol('='));
-            } else {
-                toks.push(Token::Symbol('='));
+        let two_char = if i + 1 < chars.len() {
+            match (c, chars[i + 1]) {
+                ('<', '=') => Some("<="),
+                ('<', '>') => Some("<>"),
+                ('>', '=') => Some(">="),
+                ('!', '=') => Some("<>"),
+                ('|', '|') => Some("||"),
+                _ => None,
             }
+        } else {
+            None
+        };
+        // Two-char comparison operators are emitted as op + '=' pairs, which
+        // the parser recombines ('<=' '<>' both start '<'); keep that contract
+        // but mark inequality distinctly so the parser can tell them apart.
+        if let Some(op) = two_char {
+            match op {
+                "||" => toks.push(Token::Concat),
+                "<>" => {
+                    toks.push(Token::Symbol('<'));
+                    toks.push(Token::Symbol('>'));
+                }
+                "<=" | ">=" => {
+                    toks.push(Token::Symbol(op.chars().next().unwrap()));
+                    toks.push(Token::Symbol('='));
+                }
+                _ => unreachable!(),
+            }
+            i += 2;
+            continue;
+        }
+        if c == '|' && i + 1 < chars.len() && chars[i + 1] == '|' {
+            toks.push(Token::Symbol('|'));
+            toks.push(Token::Symbol('|'));
             i += 2;
             continue;
         }

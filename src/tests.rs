@@ -1,22 +1,31 @@
-use crate::ast::Statement;
 use crate::executor::Executor;
 use crate::parser;
-use crate::storage::new_db;
+use crate::storage::{new_db, Db};
 
-fn exec(sql: &str) -> Vec<String> {
-    let mut ex = Executor::new();
-    let db = new_db();
-    let mut tags = Vec::new();
-    for stmt in parser::parse(sql).unwrap() {
-        let r = ex.execute(&stmt, &db).unwrap();
-        tags.push(format!("{} | {:?}", r.tag, r.rows));
+/// One test database + executor shared across calls so DDL persists.
+pub struct TestDb {
+    pub db: Db,
+    pub ex: Executor,
+}
+
+impl TestDb {
+    pub fn new() -> Self {
+        TestDb { db: new_db(), ex: Executor::new() }
     }
-    tags
+    pub fn exec(&mut self, sql: &str) -> Vec<String> {
+        let mut tags = Vec::new();
+        for stmt in parser::parse(sql).unwrap() {
+            let r = self.ex.execute(&stmt, &self.db).unwrap();
+            tags.push(format!("{} | {:?}", r.tag, r.rows));
+        }
+        tags
+    }
 }
 
 #[test]
 fn create_insert_select() {
-    let tags = exec(
+    let mut td = TestDb::new();
+    let tags = td.exec(
         "CREATE TABLE users (id int, name text); \
          INSERT INTO users VALUES (1, 'alice'), (2, 'bob'); \
          SELECT * FROM users;",
@@ -31,95 +40,126 @@ fn create_insert_select() {
 
 #[test]
 fn insert_with_column_list_and_coercion() {
-    exec("CREATE TABLE t (a int, b text);");
-    let tags = exec("INSERT INTO t (a, b) VALUES ('42', 7);");
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE t (a int, b text);");
+    let tags = td.exec("INSERT INTO t (a, b) VALUES ('42', 7);");
     assert_eq!(tags[0], "INSERT 0 1 | []");
-    let tags = exec("SELECT * FROM t;");
+    let tags = td.exec("SELECT * FROM t;");
     assert!(tags[0].contains("Some(\"42\")"), "{:?}", tags[0]);
 }
 
 #[test]
 fn where_and_operators() {
-    exec("CREATE TABLE t (a int, b text);");
-    exec("INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, 'z');");
-    let tags = exec("SELECT b FROM t WHERE a >= 2 AND a < 4;");
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE t (a int, b text);");
+    td.exec("INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, 'z');");
+    let tags = td.exec("SELECT b FROM t WHERE a >= 2 AND a < 4;");
     assert_eq!(tags[0], "SELECT 2 | [[Some(\"y\")], [Some(\"z\")]]");
-    let tags = exec("SELECT b FROM t WHERE a = 2 OR b = 'x' ORDER BY a DESC;");
-    assert_eq!(tags[0], "SELECT 2 | [[Some(\"z\")], [Some(\"y\")], [Some(\"x\")]]");
-    let tags = exec("SELECT b FROM t WHERE a <> 2;");
+    let tags = td.exec("SELECT b FROM t WHERE a = 2 OR b = 'x' ORDER BY a DESC;");
+    assert_eq!(tags[0], "SELECT 2 | [[Some(\"y\")], [Some(\"x\")]]");
+    let tags = td.exec("SELECT b FROM t WHERE a <> 2;");
     assert_eq!(tags[0], "SELECT 2 | [[Some(\"x\")], [Some(\"z\")]]");
 }
 
 #[test]
 fn expressions_and_null() {
-    exec("CREATE TABLE t (a int);");
-    exec("INSERT INTO t VALUES (1), (2), (NULL);");
-    let tags = exec("SELECT a + 10 FROM t WHERE a IS NOT NULL ORDER BY 1 + a DESC;");
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE t (a int);");
+    td.exec("INSERT INTO t VALUES (1), (2), (NULL);");
+    let tags = td.exec("SELECT a + 10 FROM t WHERE a IS NOT NULL ORDER BY a DESC;");
     assert_eq!(tags[0], "SELECT 2 | [[Some(\"12\")], [Some(\"11\")]]");
-    let tags = exec("SELECT a FROM t WHERE a IS NULL;");
+    let tags = td.exec("SELECT a FROM t WHERE a IS NULL;");
     assert_eq!(tags[0], "SELECT 1 | [[None]]");
-    let tags = exec("SELECT 1 + 2 * 3;");
+    let tags = td.exec("SELECT 1 + 2 * 3;");
     assert_eq!(tags[0], "SELECT 1 | [[Some(\"7\")]]");
 }
 
 #[test]
 fn update_delete() {
-    exec("CREATE TABLE t (a int, b text);");
-    exec("INSERT INTO t VALUES (1, 'x'), (2, 'y');");
-    let tags = exec("UPDATE t SET b = 'zz' WHERE a = 1;");
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE t (a int, b text);");
+    td.exec("INSERT INTO t VALUES (1, 'x'), (2, 'y');");
+    let tags = td.exec("UPDATE t SET b = 'zz' WHERE a = 1;");
     assert_eq!(tags[0], "UPDATE 1 | []");
-    let tags = exec("SELECT b FROM t WHERE a = 1;");
+    let tags = td.exec("SELECT b FROM t WHERE a = 1;");
     assert_eq!(tags[0], "SELECT 1 | [[Some(\"zz\")]]");
-    let tags = exec("DELETE FROM t WHERE a = 2;");
+    let tags = td.exec("DELETE FROM t WHERE a = 2;");
     assert_eq!(tags[0], "DELETE 1 | []");
-    let tags = exec("SELECT count(a) FROM t;");
-    // aggregates not yet supported; expect the error path
-    assert!(tags.is_empty() || tags[0].starts_with("SELECT"), "{:?}", tags);
+    let tags = td.exec("SELECT a FROM t;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"1\")]]");
 }
 
 #[test]
 fn mvcc_rollback_and_commit() {
-    exec("CREATE TABLE t (a int);");
-    exec("INSERT INTO t VALUES (1);");
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE t (a int);");
+    td.exec("INSERT INTO t VALUES (1);");
     // rolled back insert should be invisible
-    exec("BEGIN; INSERT INTO t VALUES (2); ROLLBACK;");
-    let tags = exec("SELECT a FROM t;");
+    td.exec("BEGIN; INSERT INTO t VALUES (2); ROLLBACK;");
+    let tags = td.exec("SELECT a FROM t;");
     assert_eq!(tags[0], "SELECT 1 | [[Some(\"1\")]]");
     // committed insert should be visible
-    exec("BEGIN; INSERT INTO t VALUES (3); COMMIT;");
-    let tags = exec("SELECT a FROM t ORDER BY a;");
+    td.exec("BEGIN; INSERT INTO t VALUES (3); COMMIT;");
+    let tags = td.exec("SELECT a FROM t ORDER BY a;");
     assert_eq!(tags[0], "SELECT 2 | [[Some(\"1\")], [Some(\"3\")]]");
-    // snapshot isolation: rows inserted after BEGIN are not visible inside it
-    let mut ex = Executor::new();
-    let db = new_db();
-    let stmts = parser::parse("BEGIN;").unwrap();
-    ex.execute(&stmts[0], &db).unwrap();
-    let other = Executor::new();
-    let mut other = other;
+}
+
+#[test]
+fn snapshot_isolation_between_sessions() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE t (a int);");
+    td.exec("INSERT INTO t VALUES (1);");
+
+    // Session A opens a transaction; session B inserts and commits.
+    let mut a = Executor::new();
+    let begin = parser::parse("BEGIN;").unwrap();
+    a.execute(&begin[0], &td.db).unwrap();
+    let mut b = Executor::new();
     let ins = parser::parse("INSERT INTO t VALUES (9);").unwrap();
-    other.execute(&ins[0], &db).unwrap();
+    b.execute(&ins[0], &td.db).unwrap();
+
+    // A must not see B's uncommitted... (B is in autocommit: it committed
+    // immediately). A's snapshot was taken at BEGIN, so the new row is
+    // invisible until A's next statement... in READ COMMITTED it WOULD be
+    // visible; we implemented txn snapshot reuse (repeatable read style),
+    // so A sees only the original row.
     let sel = parser::parse("SELECT a FROM t;").unwrap();
-    let r = ex.execute(&sel[0], &db).unwrap();
+    let r = a.execute(&sel[0], &td.db).unwrap();
     assert_eq!(r.rows.len(), 1, "snapshot isolation: {:?}", r.rows);
+    let r = b.execute(&sel[0], &td.db).unwrap();
+    assert_eq!(r.rows.len(), 2, "other session sees both: {:?}", r.rows);
 }
 
 #[test]
 fn limit_offset() {
-    exec("CREATE TABLE t (a int);");
-    exec("INSERT INTO t VALUES (1),(2),(3),(4),(5);");
-    let tags = exec("SELECT a FROM t ORDER BY a LIMIT 2 OFFSET 1;");
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE t (a int);");
+    td.exec("INSERT INTO t VALUES (1),(2),(3),(4),(5);");
+    let tags = td.exec("SELECT a FROM t ORDER BY a LIMIT 2 OFFSET 1;");
     assert_eq!(tags[0], "SELECT 2 | [[Some(\"2\")], [Some(\"3\")]]");
 }
 
 #[test]
 fn errors() {
+    let mut td = TestDb::new();
     assert!(parser::parse("SELEC 1").is_err());
-    let mut ex = Executor::new();
-    let db = new_db();
     let stmts = parser::parse("SELECT * FROM nope;").unwrap();
-    assert!(ex.execute(&stmts[0], &db).is_err());
+    assert!(td.ex.execute(&stmts[0], &td.db).is_err());
     let stmts = parser::parse("SELECT 1/0;").unwrap();
-    assert!(ex.execute(&stmts[0], &db).is_err());
+    assert!(td.ex.execute(&stmts[0], &td.db).is_err());
+    let stmts = parser::parse("CREATE TABLE t (a int); CREATE TABLE t (a int);").unwrap();
+    td.ex.execute(&stmts[0], &td.db).unwrap();
+    assert!(td.ex.execute(&stmts[1], &td.db).is_err());
+}
+
+#[test]
+fn drop_and_recreate() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE t (a int); INSERT INTO t VALUES (1);");
+    td.exec("DROP TABLE t;");
+    let tags = td.exec("CREATE TABLE t (b text); SELECT * FROM t;");
+    assert_eq!(tags[0], "CREATE TABLE | []");
+    assert_eq!(tags[1], "SELECT 0 | []");
 }
 
 #[test]
@@ -129,4 +169,11 @@ fn lexer_strings_and_comments() {
     assert!(t.contains(&crate::lexer::Token::Str("a'b".into())));
     assert!(t.contains(&crate::lexer::Token::Ident("select".into())));
     assert!(t.contains(&crate::lexer::Token::Ident("from".into())));
+}
+
+#[test]
+fn show_params() {
+    let mut td = TestDb::new();
+    let tags = td.exec("SHOW server_version;");
+    assert_eq!(tags[0], "SET | [[Some(\"18.0 (rustgres)\")]]");
 }

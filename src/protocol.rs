@@ -31,27 +31,45 @@ const PARAMS: &[(&str, &str)] = &[
 pub async fn handle_connection(socket: TcpStream, db: Db) -> Result<(), String> {
     let (reader, mut writer) = socket.into_split();
     let mut reader = BufReader::new(reader);
-
-    // --- Startup: Int32 length, Int32 protocol version, then NUL-terminated
-    // key/value pairs, terminated by an empty string.
     let mut len_buf = [0u8; 4];
-    reader.read_exact(&mut len_buf).await.map_err(|e| e.to_string())?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len < 8 || len > 65536 {
-        return Err(format!("bad startup message length {len}"));
+
+    // First packet may be an SSLRequest (len=8, code 80877103) or
+    // GSSENCRequest (len=8, code 80877104). We support neither: reply 'N'
+    // and read the real startup packet next.
+    loop {
+        reader.read_exact(&mut len_buf).await.map_err(|e| e.to_string())?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len == 8 {
+            let mut code = [0u8; 4];
+            reader.read_exact(&mut code).await.map_err(|e| e.to_string())?;
+            let code = u32::from_be_bytes(code);
+            if code == 80877103 {
+                writer.write_all(b"N").await.map_err(|e| e.to_string())?;
+                continue;
+            }
+            if code == 80877104 {
+                writer.write_all(b"N").await.map_err(|e| e.to_string())?;
+                continue;
+            }
+            return Err(format!("bad 8-byte startup code {code}"));
+        }
+        if len < 8 || len > 65536 {
+            return Err(format!("bad startup message length {len}"));
+        }
+        let mut body = vec![0u8; len - 4];
+        reader.read_exact(&mut body).await.map_err(|e| e.to_string())?;
+        let proto = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+        if proto >> 16 != 3 {
+            return send_error(
+                &mut writer,
+                "08P01",
+                &format!("unsupported frontend protocol {:#x}", proto),
+            )
+            .await;
+        }
+        let _params = parse_null_terminated_pairs(&body[4..]);
+        break;
     }
-    let mut body = vec![0u8; len - 4];
-    reader.read_exact(&mut body).await.map_err(|e| e.to_string())?;
-    let proto = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
-    if proto >> 16 != 3 {
-        return send_error(
-            &mut writer,
-            "08P01",
-            &format!("unsupported frontend protocol {:#x}", proto),
-        )
-        .await;
-    }
-    let _params = parse_null_terminated_pairs(&body[4..]);
 
     // AuthenticationOk
     write_msg(&mut writer, b'R', &(0i32).to_be_bytes()).await?;
@@ -73,7 +91,6 @@ pub async fn handle_connection(socket: TcpStream, db: Db) -> Result<(), String> 
     write_msg(&mut writer, b'Z', b"I").await?;
 
     let mut executor = Executor::new();
-    let mut buf = Vec::new();
     loop {
         // --- Read one message: type byte + Int32 length + body.
         let mut hdr = [0u8; 5];
@@ -86,12 +103,11 @@ pub async fn handle_connection(socket: TcpStream, db: Db) -> Result<(), String> 
         }
         let mut body = vec![0u8; len - 4];
         reader.read_exact(&mut body).await.map_err(|e| e.to_string())?;
-        buf.clear();
 
         match hdr[0] {
             b'Q' => {
                 // Simple query: NUL-terminated SQL string.
-                let sql = cstring(&body)?;
+                let (sql, _rest) = cstring(&body)?;
                 if let Err(e) = run_simple_query(&sql, &mut executor, &db, &mut writer).await {
                     send_error(&mut writer, "XX000", &e).await?;
                     let status = if executor.in_txn() { 'E' } else { 'I' };
@@ -100,16 +116,10 @@ pub async fn handle_connection(socket: TcpStream, db: Db) -> Result<(), String> 
             }
             b'P' => {
                 // Parse: extended protocol. We do not cache plans; we just
-                // remember the SQL so Bind/Execute can re-run it.
-                // body: name, query, n_param_types
-                let _name = cstring(&body)?;
-                let rest = &_name.1;
-                let sql = cstring(rest)?.0;
-                let _ = sql;
-                // stash the full SQL for later
-                let sql_full = cstring(&body)?.1; // rest of body after name
-                let sql = cstring(&sql_full)?.0;
-                PENDING.with(|p| p.borrow_mut().insert(0, sql));
+                // remember the SQL so the following Execute can run it.
+                let (_name, rest) = cstring(&body)?;
+                let (sql, _rest) = cstring(rest)?;
+                PENDING.with(|p| p.borrow_mut().push_back(sql));
                 // ParseComplete
                 write_msg(&mut writer, b'1', &[]).await?;
             }
@@ -129,10 +139,8 @@ pub async fn handle_connection(socket: TcpStream, db: Db) -> Result<(), String> 
                 }
             }
             b'E' => {
-                // Execute: run the pending SQL.
-                let sql = PENDING.with(|p| {
-                    p.borrow_mut().pop().unwrap_or_default()
-                });
+                // Execute: run the pending SQL (FIFO).
+                let sql = PENDING.with(|p| p.borrow_mut().pop_front().unwrap_or_default());
                 if !sql.is_empty() {
                     if let Err(e) = run_simple_query(&sql, &mut executor, &db, &mut writer).await {
                         send_error(&mut writer, "XX000", &e).await?;
@@ -166,8 +174,9 @@ pub async fn handle_connection(socket: TcpStream, db: Db) -> Result<(), String> 
 }
 
 thread_local! {
-    /// SQL parsed but not yet executed (extended protocol), keyed by queue order.
-    static PENDING: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// SQL parsed but not yet executed (extended protocol), in queue order.
+    static PENDING: std::cell::RefCell<std::collections::VecDeque<String>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
 /// Run one query string (possibly multiple statements) and write all
@@ -206,12 +215,11 @@ async fn write_result(
             body.extend_from_slice(name.as_bytes());
             body.push(0);
             body.extend_from_slice(&0i32.to_be_bytes()); // table oid
-            body.push(0); // column attr
-            body.extend_from_slice(&0i32.to_be_bytes()); // type oid (placeholder)
+            body.extend_from_slice(&0i16.to_be_bytes()); // column attr
             body.extend_from_slice(&type_oid(ty).to_be_bytes());
             body.extend_from_slice(&(-1i16).to_be_bytes()); // type size
             body.extend_from_slice(&(-1i32).to_be_bytes()); // type modifier
-            body.push(0); // text format
+            body.extend_from_slice(&0i16.to_be_bytes()); // text format
         }
         write_msg(writer, b'T', &body).await?;
         // DataRow

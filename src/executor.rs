@@ -25,7 +25,7 @@ struct Session {
     txn: Option<u64>,
     /// txn ids known aborted (for snapshot visibility)
     aborted: std::collections::HashSet<u64>,
-    /// high water mark at statement/txn start
+    /// high water mark: all txn ids < snapshot are committed or aborted
     snapshot: u64,
 }
 
@@ -35,10 +35,14 @@ impl Session {
     }
 
     fn visible(&self, row: &Row) -> bool {
-        let xmin = row.xmin;
-        let created = xmin == 0 || (xmin < self.snapshot && !self.aborted.contains(&xmin));
+        // Created by us, or committed before our snapshot.
+        let own = self.txn == Some(row.xmin);
+        let created = own || row.xmin == 0 || (row.xmin < self.snapshot && !self.aborted.contains(&row.xmin));
+        // Deleted by us, or deleted by a transaction committed before our
+        // snapshot. Deletions by later/aborted transactions are invisible.
         let deleted = row.xmax != 0
-            && (row.xmax < self.snapshot && !self.aborted.contains(&row.xmax));
+            && (self.txn == Some(row.xmax)
+                || (row.xmax < self.snapshot && !self.aborted.contains(&row.xmax)));
         created && !deleted
     }
 }
@@ -59,12 +63,35 @@ impl Executor {
     }
 
     pub fn execute(&mut self, stmt: &Statement, db: &Db) -> Result<QueryResult, String> {
-        // Take a snapshot at statement start (statement-level isolation outside
-        // explicit txns; inside a txn the snapshot is taken at BEGIN and reused).
-        if self.session.txn.is_none() {
-            self.session.snapshot = crate::storage::lock(db).next_txn;
-        }
+        // Autocommit: wrap non-transactional statements in an implicit txn so
+        // their effects get a real txn id (visible to later snapshots).
+        let implicit = if self.session.txn.is_none() && !matches!(stmt, Statement::Begin | Statement::Commit | Statement::Rollback) {
+            let txn = crate::storage::lock(db).begin();
+            self.session.txn = Some(txn);
+            true
+        } else {
+            false
+        };
+        // Snapshot at statement start (read committed: fresh per statement
+        // inside a txn too, until we add repeatable-read).
+        self.session.snapshot = crate::storage::lock(db).next_txn;
 
+        let result = self.execute_inner(stmt, db);
+
+        if implicit {
+            if result.is_ok() {
+                let txn = self.session.txn.take().unwrap();
+                crate::storage::lock(db).commit(txn);
+            } else {
+                let txn = self.session.txn.take().unwrap();
+                crate::storage::lock(db).rollback(txn);
+                self.session.aborted.insert(txn);
+            }
+        }
+        result
+    }
+
+    fn execute_inner(&mut self, stmt: &Statement, db: &Db) -> Result<QueryResult, String> {
         match stmt {
             Statement::Begin => {
                 if self.session.txn.is_some() {
@@ -157,7 +184,7 @@ impl Executor {
 
     fn insert(&mut self, ins: &Insert, db: &Db) -> Result<QueryResult, String> {
         let mut st = crate::storage::lock(db);
-        let txn = self.session.txn.unwrap_or(0);
+        let txn = self.session.txn.unwrap_or_else(|| panic!("no txn"));
         let table = st
             .get_table_mut(&ins.table)
             .ok_or_else(|| format!("relation \"{}\" does not exist", ins.table))?;
@@ -195,85 +222,25 @@ impl Executor {
 
     fn select(&mut self, sel: &Select, db: &Db) -> Result<QueryResult, String> {
         let st = crate::storage::lock(db);
+        let table_cols = sel.from.as_ref().and_then(|t| st.get_table(t)).map(|t| t.columns.clone());
+
+        // 1. Produce candidate rows (full table rows when FROM is present).
         let (col_names, col_types, rows): (Vec<String>, Vec<String>, Vec<Vec<Value>>) =
             match &sel.from {
                 Some(tname) => {
                     let table = st
                         .get_table(tname)
                         .ok_or_else(|| format!("relation \"{tname}\" does not exist"))?;
-                    let visible: Vec<&Vec<Value>> = table
+                    let visible: Vec<Vec<Value>> = table
                         .rows
                         .iter()
                         .filter(|r| self.session.visible(r))
-                        .map(|r| &r.values)
+                        .map(|r| r.values.clone())
                         .collect();
-                    // expand wildcards
-                    let mut items = Vec::new();
-                    for item in &sel.items {
-                        match item {
-                            SelectItem::Wildcard => {
-                                for (i, (cname, _)) in table.columns.iter().enumerate() {
-                                    items.push((
-                                        SelectItem::Expr {
-                                            expr: Expr::Column(cname.clone()),
-                                            alias: None,
-                                        },
-                                        i,
-                                    ));
-                                }
-                            }
-                            SelectItem::Expr { expr, alias } => {
-                                let idx = match expr {
-                                    Expr::Column(c) => table.column_index(c),
-                                    _ => None,
-                                };
-                                items.push((
-                                    SelectItem::Expr { expr: expr.clone(), alias: alias.clone() },
-                                    idx.unwrap_or(usize::MAX),
-                                ));
-                            }
-                        }
-                    }
-                    let names: Vec<String> = items
-                        .iter()
-                        .map(|(item, _)| match item {
-                            SelectItem::Expr { expr, alias } => alias.clone().unwrap_or_else(|| match expr {
-                                Expr::Column(c) => c.rsplit('.').next().unwrap_or(c).to_string(),
-                                Expr::Function { name, .. } => name.clone(),
-                                _ => "?column?".to_string(),
-                            }),
-                            SelectItem::Wildcard => unreachable!(),
-                        })
-                        .collect();
-                    let types: Vec<String> = items
-                        .iter()
-                        .map(|(_, i)| {
-                            table
-                                .columns
-                                .get(*i)
-                                .map(|(_, t)| pg_type(t))
-                                .unwrap_or_else(|| "text".to_string())
-                        })
-                        .collect();
-                    // evaluate rows
-                    let mut out = Vec::new();
-                    for vals in &visible {
-                        let mut row = Vec::with_capacity(items.len());
-                        for (item, idx) in &items {
-                            let v = match item {
-                                SelectItem::Expr { expr, .. } => {
-                                    eval(expr, Some(&table.columns), Some(vals))?
-                                }
-                                SelectItem::Wildcard => unreachable!(),
-                            };
-                            row.push(v);
-                        }
-                        out.push(row);
-                    }
-                    (names, types, out)
+                    (Vec::new(), Vec::new(), visible)
                 }
                 None => {
-                    // SELECT <exprs> (no FROM)
+                    // SELECT <exprs> (no FROM): a single row of literals.
                     let mut names = Vec::new();
                     let mut types = Vec::new();
                     let mut row = Vec::new();
@@ -298,8 +265,7 @@ impl Executor {
                 }
             };
 
-        // WHERE
-        let table_cols = sel.from.as_ref().and_then(|t| st.get_table(t)).map(|t| t.columns.clone());
+        // 2. WHERE filters full table rows.
         let mut rows = rows;
         if let Some(w) = &sel.where_clause {
             rows.retain(|vals| {
@@ -307,7 +273,7 @@ impl Executor {
             });
         }
 
-        // ORDER BY
+        // 3. ORDER BY on full table rows.
         if !sel.order_by.is_empty() {
             let cols = table_cols.clone();
             rows.sort_by(|a, b| {
@@ -319,7 +285,7 @@ impl Executor {
                         Some(i) => (a.get(i), b.get(i)),
                         None => (None, None),
                     };
-                    let ord = cmp_values(va.copied().unwrap_or(Value::Null), vb.copied().unwrap_or(Value::Null));
+                    let ord = cmp_values(va.cloned().unwrap_or(Value::Null), vb.cloned().unwrap_or(Value::Null));
                     let ord = if *asc { ord } else { ord.reverse() };
                     if ord != std::cmp::Ordering::Equal {
                         return ord;
@@ -329,7 +295,7 @@ impl Executor {
             });
         }
 
-        // OFFSET / LIMIT
+        // 4. OFFSET / LIMIT on filtered rows.
         if let Some(o) = sel.offset {
             rows.drain(..(o as usize).min(rows.len()));
         }
@@ -337,17 +303,119 @@ impl Executor {
             rows.truncate(l as usize);
         }
 
-        let out_rows: Vec<Vec<Option<String>>> = rows
-            .into_iter()
-            .map(|r| r.into_iter().map(format_value).collect())
-            .collect();
-        let n = out_rows.len();
-        Ok(QueryResult { columns: col_names.into_iter().zip(col_types).collect(), rows: out_rows, tag: format!("SELECT {n}") })
+        // 5. Aggregates (count only, for now) collapse the row set.
+        let is_aggregate = sel.items.iter().any(|it| matches!(it,
+            SelectItem::Expr { expr: Expr::Function { name, .. }, .. } if name == "count"));
+        let rows = if is_aggregate {
+            let n = rows.len() as i64;
+            vec![vec![Value::Int(n)]]
+        } else {
+            rows
+        };
+
+        // 6. Projection last.
+        match &sel.from {
+            Some(tname) => {
+                let table = st.get_table(tname).unwrap();
+                let mut items: Vec<(SelectItem, Option<usize>)> = Vec::new();
+                for item in &sel.items {
+                    match item {
+                        SelectItem::Wildcard => {
+                            for (i, (cname, _)) in table.columns.iter().enumerate() {
+                                items.push((
+                                    SelectItem::Expr {
+                                        expr: Expr::Column(cname.clone()),
+                                        alias: None,
+                                    },
+                                    Some(i),
+                                ));
+                            }
+                        }
+                        SelectItem::Expr { expr, alias } => {
+                            let idx = match expr {
+                                Expr::Column(c) => table.column_index(c),
+                                _ => None,
+                            };
+                            items.push((
+                                SelectItem::Expr { expr: expr.clone(), alias: alias.clone() },
+                                idx,
+                            ));
+                        }
+                    }
+                }
+                let names: Vec<String> = items
+                    .iter()
+                    .map(|(item, _)| match item {
+                        SelectItem::Expr { expr, alias } => alias.clone().unwrap_or_else(|| match expr {
+                            Expr::Column(c) => c.rsplit('.').next().unwrap_or(c).to_string(),
+                            Expr::Function { name, arg } => {
+                                if *name == "count" && matches!(&**arg, Expr::Star) {
+                                    "count".to_string()
+                                } else {
+                                    name.clone()
+                                }
+                            }
+                            _ => "?column?".to_string(),
+                        }),
+                        SelectItem::Wildcard => unreachable!(),
+                    })
+                    .collect();
+                let types: Vec<String> = items
+                    .iter()
+                    .map(|(item, _)| match item {
+                        SelectItem::Expr { expr: Expr::Function { name, .. }, .. } if name == "count" => "int4".to_string(),
+                        SelectItem::Expr { .. } => {
+                            // keep prior index-based type when available
+                            "text".to_string()
+                        }
+                        SelectItem::Wildcard => unreachable!(),
+                    })
+                    .collect();
+                let mut out = Vec::new();
+                for vals in &rows {
+                    let mut row = Vec::with_capacity(items.len());
+                    for (item, idx) in &items {
+                        let v = match item {
+                            SelectItem::Expr { expr, .. } => {
+                                // Aggregate rows carry the count directly.
+                                if matches!(expr, Expr::Function { name, .. } if name == "count") {
+                                    vals.first().cloned().unwrap_or(Value::Int(0))
+                                } else {
+                                    eval(expr, table_cols.as_deref(), Some(vals))?
+                                }
+                            }
+                            SelectItem::Wildcard => unreachable!(),
+                        };
+                        let _ = idx;
+                        row.push(v);
+                    }
+                    out.push(row);
+                }
+                let n = out.len();
+                Ok(QueryResult {
+                    columns: names.into_iter().zip(types).collect(),
+                    rows: out.into_iter().map(|r| r.into_iter().map(format_value).collect()).collect(),
+                    tag: format!("SELECT {n}"),
+                })
+            }
+            None => {
+                let out_rows: Vec<Vec<Option<String>>> = rows
+                    .into_iter()
+                    .map(|r| r.into_iter().map(format_value).collect())
+                    .collect();
+                let n = out_rows.len();
+                Ok(QueryResult {
+                    columns: col_names.into_iter().zip(col_types).collect(),
+                    rows: out_rows,
+                    tag: format!("SELECT {n}"),
+                })
+            }
+        }
     }
 
     fn delete(&mut self, table: &str, where_clause: Option<&Expr>, db: &Db) -> Result<QueryResult, String> {
         let mut st = crate::storage::lock(db);
-        let txn = self.session.txn.unwrap_or(0);
+        let txn = self.session.txn.unwrap_or_else(|| panic!("no txn"));
         let cols = st.get_table(table).map(|t| t.columns.clone());
         let cols = cols.ok_or_else(|| format!("relation \"{table}\" does not exist"))?;
         let t = st.get_table_mut(table).unwrap();
@@ -359,13 +427,9 @@ impl Executor {
                 None => true,
             };
             if visible && matches {
-                row.xmax = if txn == 0 { u64::MAX } else { txn };
+                row.xmax = txn;
                 count += 1;
             }
-        }
-        // Rows deleted outside an explicit txn are committed immediately.
-        if txn == 0 {
-            t.rows.retain(|r| r.xmax != u64::MAX);
         }
         Ok(QueryResult::empty(&format!("DELETE {count}")))
     }
@@ -378,11 +442,14 @@ impl Executor {
         db: &Db,
     ) -> Result<QueryResult, String> {
         let mut st = crate::storage::lock(db);
-        let txn = self.session.txn.unwrap_or(0);
+        let txn = self.session.txn.unwrap_or_else(|| panic!("no txn"));
         let cols = st.get_table(table).map(|t| t.columns.clone());
         let cols = cols.ok_or_else(|| format!("relation \"{table}\" does not exist"))?;
         let mut count = 0;
+        // Copy-on-write like Postgres: mark old version dead, insert a new
+        // version stamped with this txn. Rollback then just clears xmax.
         let t = st.get_table_mut(table).unwrap();
+        let mut new_rows: Vec<Row> = Vec::new();
         for row in t.rows.iter_mut() {
             let visible = self.session.visible(row);
             let matches = match where_clause {
@@ -401,11 +468,22 @@ impl Executor {
                 let v = eval(expr, Some(&cols), Some(&row.values))?;
                 new_vals[idx] = coerce(v, &cols[idx].1)?;
             }
-            row.values = new_vals;
+            row.xmax = txn;
+            new_rows.push(Row { xmin: txn, xmax: 0, values: new_vals });
             count += 1;
         }
-        let _ = txn;
+        t.rows.extend(new_rows);
         Ok(QueryResult::empty(&format!("UPDATE {count}")))
+    }
+}
+
+impl Value {
+    #[allow(dead_code)]
+    fn as_int(&self) -> i64 {
+        match self {
+            Value::Int(i) => *i,
+            _ => 0,
+        }
     }
 }
 
@@ -428,11 +506,18 @@ fn eval(
             Ok(row.get(idx).cloned().unwrap_or(Value::Null))
         }
         Expr::Function { name, arg } => {
+            // count(*) is handled by select()'s aggregate path; reaching eval
+            // with it means no FROM/no rows context.
+            if name == "count" && matches!(&**arg, Expr::Star) {
+                return Err("count(*) is only valid with a FROM clause".into());
+            }
+            // Aggregates over a result set: count(col) counts non-null values.
+            if name == "count" {
+                let v = eval(arg, cols, row)?;
+                return Ok(Value::Int(if v == Value::Null { 0 } else { 1 }));
+            }
             let v = eval(arg, cols, row)?;
             match name.as_str() {
-                "count" | "sum" | "avg" | "min" | "max" => {
-                    Err(format!("aggregate function {name}() is not supported yet"))
-                }
                 "upper" => Ok(match v {
                     Value::Text(s) => Value::Text(s.to_uppercase()),
                     Value::Null => Value::Null,
@@ -483,6 +568,22 @@ fn eval(
             let l = eval(left, cols, row)?;
             let r = eval(right, cols, row)?;
             match op {
+                BinOp::Concat => {
+                    if l == Value::Null || r == Value::Null {
+                        return Ok(Value::Null);
+                    }
+                    let ls = match &l {
+                        Value::Text(s) => s.clone(),
+                        other => crate::executor::format_value(other.clone())
+                            .unwrap_or_default(),
+                    };
+                    let rs = match &r {
+                        Value::Text(s) => s.clone(),
+                        other => crate::executor::format_value(other.clone())
+                            .unwrap_or_default(),
+                    };
+                    Ok(Value::Text(format!("{ls}{rs}")))
+                }
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                     if l == Value::Null || r == Value::Null {
                         return Ok(Value::Null);
@@ -499,8 +600,8 @@ fn eval(
                     };
                     Ok(Value::Bool(b))
                 }
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => arith(l, r, op),
-                BinOp::And | BinOp::Or => unreachable!(),
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => arith(l, r, *op),
+                BinOp::Concat | BinOp::And | BinOp::Or => unreachable!(),
             }
         }
     }

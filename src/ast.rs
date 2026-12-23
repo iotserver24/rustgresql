@@ -53,6 +53,7 @@ pub enum BinOp {
     Mul,
     Div,
     Mod,
+    Concat,
 }
 
 #[derive(Debug, Clone)]

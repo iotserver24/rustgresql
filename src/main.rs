@@ -10,7 +10,7 @@ mod parser;
 mod protocol;
 mod storage;
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 use std::sync::Arc;
 

@@ -247,8 +247,8 @@ impl Parser {
                 let expr = self.parse_expr(0)?;
                 let alias = if self.eat_keyword("as") {
                     Some(self.parse_ident()?)
-                } else if matches!(self.peek(), Token::Ident(_)) {
-                    // implicit alias
+                } else if matches!(self.peek(), Token::Ident(s) if !is_reserved(&s)) {
+                    // implicit alias (e.g. SELECT a b FROM t)
                     Some(self.parse_ident()?)
                 } else {
                     None
@@ -416,6 +416,7 @@ impl Parser {
                 Token::Symbol('*') => BinOp::Mul,
                 Token::Symbol('/') => BinOp::Div,
                 Token::Symbol('%') => BinOp::Mod,
+                Token::Symbol('|') | Token::Concat => BinOp::Concat,
                 _ => break,
             };
             let prec = precedence(op);
@@ -438,20 +439,32 @@ impl Parser {
                     BinOp::Ge
                 }
                 (o, _) => o,
-            };
-            let right = self.parse_expr(prec + 1)?;
+            };            let right = self.parse_expr(prec + 1)?;
             left = Expr::Binary { left: Box::new(left), op, right: Box::new(right) };
         }
         Ok(left)
     }
 }
 
-fn precedence(op: BinOp) -> u8 {
-    match op {
+/// Keywords that end an expression clause and must never be taken as an
+/// implicit alias or otherwise consumed greedily.
+fn is_reserved(kw: &str) -> bool {
+    matches!(
+        kw,
+        "from" | "where" | "order" | "limit" | "offset" | "group"
+            | "having" | "by" | "and" | "or" | "is" | "not" | "union"
+            | "select" | "insert" | "update" | "delete" | "into" | "values"
+            | "join" | "inner" | "left" | "right" | "on" | "as" | "when"
+            | "then" | "else" | "end" | "case" | "asc" | "desc" | "returning"
+    )
+}
+
+fn precedence(op: BinOp) -> u8 {    match op {
         BinOp::Or => 1,
         BinOp::And => 2,
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 3,
         BinOp::Add | BinOp::Sub => 4,
         BinOp::Mul | BinOp::Div | BinOp::Mod => 5,
+        BinOp::Concat => 4,
     }
 }
