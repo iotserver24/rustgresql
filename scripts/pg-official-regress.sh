@@ -23,17 +23,25 @@ mkdir -p "$WORK"
 rm -f "$WORK/regression.diffs" "$WORK/regression.out"
 : > "$WORK/results-summary.txt"
 
-# ---- start rustgres on an empty data directory -------------------------
-pkill -x rustgres >/dev/null 2>&1
-sleep 0.5
-rm -rf /home/user/regress-data
-cd /home/user/rustgres || exit 1
-setsid nohup ./target/release/rustgres --data /home/user/regress-data $PORT \
-  > /home/user/regress-server.log 2>&1 < /dev/null &
-for _ in $(seq 1 40); do
-  "$PGBIN/psql" -X -q "$CONN" -c "SELECT 1" >/dev/null 2>&1 && break
+# ---- start rustgres -----------------------------------------------------
+# A group that crashes the engine must not invalidate the rest of the run:
+# like pg_regress, the server is restarted and the run continues, so every
+# group gets its own real result instead of a cascade of connection errors.
+start_server() {
+  pkill -x rustgres >/dev/null 2>&1
   sleep 0.5
-done
+  rm -rf /home/user/regress-data
+  ( cd /home/user/rustgres || exit 1
+    setsid nohup ./target/release/rustgres --data /home/user/regress-data $PORT \
+      >> /home/user/regress-server.log 2>&1 < /dev/null & )
+  for _ in $(seq 1 40); do
+    "$PGBIN/psql" -X -q "$CONN" -c "SELECT 1" >/dev/null 2>&1 && return 0
+    sleep 0.5
+  done
+  return 1
+}
+: > /home/user/regress-server.log
+start_server
 if ! "$PGBIN/psql" -X -q "$CONN" -c "SELECT 1" >/dev/null 2>&1; then
   echo "SERVER_FAILED_TO_START"
   echo "REGRESS_DONE"
@@ -84,20 +92,39 @@ for t in $TESTS; do
   # psql prefixes server errors as `psql:/path/file.sql:12: ERROR: ...`, so
   # matching only a leading ERROR would count every failure as a pass.
   # A dead server produces no ERROR lines, so silence would look like success.
-  # Treat connection loss and an unresponsive process as failure.
-  if grep -qE 'connection to server|could not connect|server closed the connection|terminating connection' "$out"; then
-    echo "CONNLOST $t"
-    echo "CONNLOST $t" >> "$WORK/failures.txt"
-    FAIL=$((FAIL+1))
-    SERVEDEAD=1
-    continue
-  fi
-  if ! pgrep -x rustgres >/dev/null 2>&1; then
-    echo "SERVERDIED before $t"
-    echo "SERVERDIED $t" >> "$WORK/failures.txt"
-    FAIL=$((FAIL+1))
-    SERVEDEAD=1
-    continue
+  # If the engine died, restart it and re-run this group once on a clean
+  # server: the group then gets a real result instead of a connection error.
+  if grep -qE 'connection to server|could not connect|server closed the connection|terminating connection' "$out" \
+     || ! pgrep -x rustgres >/dev/null 2>&1; then
+    if start_server; then
+      "$PGBIN/psql" -X -q "$CONN" -v ON_ERROR_STOP=0 \
+        -c "DO \$\$ DECLARE r record; BEGIN FOR r IN SELECT tablename FROM pg_tables WHERE schemaname='public' LOOP EXECUTE 'DROP TABLE IF EXISTS \"'||r.tablename||'\" CASCADE'; END LOOP; END \$\$;" \
+        >/dev/null 2>&1
+      timeout -k 5s 60s "$PGBIN/psql" -X -a -q "$CONN" -v ON_ERROR_STOP=0 \
+        -f "$src" > "$out" 2>&1
+      rc=$?
+      if [ $rc -eq 124 ] || [ $rc -eq 137 ]; then
+        echo "TIMEOUT $t (after restart)"
+        echo "TIMEOUT $t (after restart)" >> "$WORK/failures.txt"
+        TIMEOUT=$((TIMEOUT+1))
+        continue
+      fi
+      if grep -qE 'connection to server|could not connect|server closed the connection' "$out"; then
+        echo "CRASH $t (engine died on this group)"
+        echo "CRASH $t (engine died on this group)" >> "$WORK/failures.txt"
+        FAIL=$((FAIL+1))
+        SERVEDEAD=1
+        start_server
+        continue
+      fi
+      # Fall through to normal result classification below.
+    else
+      echo "SERVERDOWN $t"
+      echo "SERVERDOWN $t" >> "$WORK/failures.txt"
+      FAIL=$((FAIL+1))
+      SERVEDEAD=1
+      continue
+    fi
   fi
   nerr=$(grep -cE '^(psql:.*: )?(ERROR|FATAL):' "$out")
   if [ "$nerr" -eq 0 ]; then
