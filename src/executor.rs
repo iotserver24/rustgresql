@@ -7203,6 +7203,23 @@ pub fn sort_cmp(a: &Value, b: &Value, asc: bool) -> std::cmp::Ordering {
 
 pub fn cmp_values(a: Value, b: Value) -> std::cmp::Ordering {
     use std::cmp::Ordering;
+    // Mixed types must still be strictly ordered: returning Equal for
+    // unrelated types makes the ordering intransitive, which Rust's sort
+    // detects and aborts on. Values of different kinds are ordered by kind.
+    let rank = |v: &Value| -> u8 {
+        match v {
+            Value::Null => 0,
+            Value::Bool(_) => 1,
+            Value::Int(_) => 2,
+            Value::Float(_) => 3,
+            Value::Numeric(_) => 4,
+            Value::Text(_) => 5,
+            Value::Uuid(_) => 6,
+            Value::TimestampTz(_) => 7,
+            Value::Jsonb(_) => 8,
+            Value::Array(_) => 9,
+        }
+    };
     match (a, b) {
         (Value::Null, _) | (_, Value::Null) => Ordering::Equal,
         (Value::Int(a), Value::Int(b)) => a.cmp(&b),
@@ -7225,7 +7242,21 @@ pub fn cmp_values(a: Value, b: Value) -> std::cmp::Ordering {
             .unwrap_or(Ordering::Equal),
         (Value::Text(a), Value::Text(b)) => a.cmp(&b),
         (Value::Bool(a), Value::Bool(b)) => a.cmp(&b),
-        _ => Ordering::Equal,
+        (Value::Uuid(a), Value::Uuid(b)) => a.cmp(&b),
+        (Value::TimestampTz(a), Value::TimestampTz(b)) => a.cmp(&b),
+        (Value::Jsonb(a), Value::Jsonb(b)) => a.cmp(&b),
+        (Value::Array(a), Value::Array(b)) => {
+            for (x, y) in a.iter().zip(b.iter()) {
+                let o = cmp_values(x.clone(), y.clone());
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            a.len().cmp(&b.len())
+        }
+        // Different kinds: order by kind so the comparison is total and
+        // consistent (never `Equal` for unequal values).
+        (x, y) => rank(&x).cmp(&rank(&y)),
     }
 }
 
