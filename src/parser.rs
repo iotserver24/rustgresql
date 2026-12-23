@@ -335,6 +335,150 @@ impl Parser {
                 self.pos = save;
                 self.parse_drop()
             }
+            // COMMENT ON <object> IS 'text' | NULL
+            Token::Ident(kw) if kw == "comment" => {
+                self.next();
+                self.expect_keyword("on")?;
+                while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
+                    if self.eat_keyword("is") {
+                        let text = match self.next() {
+                            Token::Str(t) => t,
+                            Token::DollarQuoted(t) => t,
+                            Token::Ident(n) if n == "null" => String::new(),
+                            t => return Err(format!("expected comment text, got {t:?}")),
+                        };
+                        self.eat_symbol(';');
+                        return Ok(Statement::CommentOn { text });
+                    }
+                    self.next();
+                }
+                return Err("COMMENT ON requires IS".into());
+            }
+            // EXPLAIN [ANALYZE] [VERBOSE] <statement>
+            Token::Ident(kw) if kw == "explain" => {
+                self.next();
+                if self.eat_symbol('(') {
+                    // EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON ...)
+                    let mut analyze = false;
+                    while !matches!(self.peek(), Token::Symbol(')') | Token::Eof) {
+                        if self.eat_keyword("analyze") || self.eat_keyword("analyse") {
+                            analyze = true;
+                        } else {
+                            self.next();
+                        }
+                    }
+                    self.expect_symbol(')')?;
+                    let stmt = self.parse_statement()?;
+                    return Ok(Statement::Explain { analyze, statement: Box::new(stmt) });
+                }
+                let mut analyze = false;
+                loop {
+                    if self.eat_keyword("analyze") || self.eat_keyword("analyse") {
+                        analyze = true;
+                    } else if self.eat_keyword("verbose") {
+                    } else {
+                        break;
+                    }
+                }
+                let stmt = self.parse_statement()?;
+                return Ok(Statement::Explain { analyze, statement: Box::new(stmt) });
+            }
+            // GRANT / REVOKE / SET ROLE / RESET ROLE: privilege metadata.
+            Token::Ident(kw) if kw == "grant" || kw == "revoke" => {
+                while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
+                    self.next();
+                }
+                self.eat_symbol(';');
+                Ok(Statement::Privilege)
+            }
+            // DECLARE name [BINARY] [INSENSITIVE] CURSOR [WITH HOLD] FOR select
+            Token::Ident(kw) if kw == "declare" => {
+                self.next();
+                let name = self.parse_ident()?;
+                loop {
+                    if self.eat_keyword("binary") || self.eat_keyword("insensitive") {
+                        continue;
+                    }
+                    if self.eat_keyword("as") {
+                        continue;
+                    }
+                    if self.eat_keyword("no") {
+                        self.eat_keyword("scroll");
+                        continue;
+                    }
+                    if self.eat_keyword("scroll") {
+                        continue;
+                    }
+                    break;
+                }
+                self.expect_keyword("cursor")?;
+                self.eat_keyword("with");
+                self.eat_keyword("hold");
+                self.eat_keyword("without");
+                self.eat_keyword("hold");
+                self.expect_keyword("for")?;
+                let query = match self.parse_statement()? {
+                    Statement::Select(sel) => sel,
+                    Statement::CompoundSelect(cs) => {
+                        return Ok(Statement::DeclareCursor {
+                            name,
+                            query: Box::new(*cs.first),
+                        })
+                    }
+                    _ => return Err("DECLARE CURSOR requires a SELECT".into()),
+                };
+                Ok(Statement::DeclareCursor { name, query: Box::new(query) })
+            }
+            Token::Ident(kw) if kw == "fetch" => {
+                self.next();
+                let mut forward = true;
+                let mut all = false;
+                let mut count: Option<i64> = None;
+                loop {
+                    if self.eat_keyword("next") || self.eat_keyword("prior") {
+                        if self.toks.get(self.pos - 1) == Some(&Token::Ident("prior".into())) {
+                            forward = false;
+                        }
+                        continue;
+                    }
+                    if self.eat_keyword("forward") {
+                        forward = true;
+                        continue;
+                    }
+                    if self.eat_keyword("backward") {
+                        forward = false;
+                        continue;
+                    }
+                    if self.eat_keyword("all") {
+                        all = true;
+                        continue;
+                    }
+                    if self.eat_keyword("first") || self.eat_keyword("last") {
+                        continue;
+                    }
+                    if self.eat_keyword("from") || self.eat_keyword("in") {
+                        break;
+                    }
+                    if let Token::Int(n) = self.peek() {
+                        self.next();
+                        count = Some(n);
+                        continue;
+                    }
+                    if matches!(self.peek(), Token::Ident(_)) {
+                        break;
+                    }
+                    break;
+                }
+                self.eat_keyword("from");
+                self.eat_keyword("in");
+                let name = self.parse_ident()?;
+                Ok(Statement::FetchCursor { name, forward, count, all })
+            }
+            Token::Ident(kw) if kw == "close" => {
+                self.next();
+                let name = self.parse_ident()?;
+                Ok(Statement::CloseCursor { name })
+            }
             Token::Ident(kw) if kw == "truncate" => {
                 self.next();
                 self.eat_keyword("table");

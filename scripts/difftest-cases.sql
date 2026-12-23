@@ -729,3 +729,35 @@ TRUNCATE tr1;
 SELECT count(*) FROM tr1;
 INSERT INTO tr1 VALUES (9);
 SELECT v FROM tr1;
+
+---
+
+-- COMMENT ON and GRANT are accepted without changing results
+CREATE TABLE cm (v int);
+COMMENT ON TABLE cm IS 'a comment';
+COMMENT ON COLUMN cm.v IS NULL;
+GRANT SELECT ON cm TO PUBLIC;
+INSERT INTO cm VALUES (1);
+SELECT v FROM cm;
+
+---
+
+-- Cursors: DECLARE / FETCH / CLOSE
+CREATE TABLE cu (v int);
+INSERT INTO cu VALUES (1), (2), (3);
+BEGIN;
+DECLARE c1 CURSOR FOR SELECT v FROM cu ORDER BY v;
+FETCH 1 FROM c1;
+FETCH 2 FROM c1;
+FETCH ALL FROM c1;
+CLOSE c1;
+COMMIT;
+
+---
+
+-- EXPLAIN runs (plan text itself is PostgreSQL-internal: costs, timings and
+-- row estimates differ by design, so it is checked for acceptance only).
+CREATE TABLE ex2 (v int);
+INSERT INTO ex2 VALUES (1);
+EXPLAIN SELECT v FROM ex2;
+SELECT count(*) FROM ex2;

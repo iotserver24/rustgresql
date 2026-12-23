@@ -49,6 +49,10 @@ function canon(s) {
     .replace(/^\s*\^+\s*$/gm, '')
     .replace(/^psql: (error|warning):.*$/gim, 'CONNERR')
     .replace(/sudo: error initializing audit plugin.*/g, '')
+    // EXPLAIN output is engine-internal (costs, timings, row estimates), so
+    // plan lines are dropped for comparison. Acceptance is still verified:
+    // the statement must not error.
+    .replace(/^(Seq Scan|Index Scan|Nested Loop|Subquery Scan|Values Scan|Result|Aggregate|Sort|Unique|Limit|Group Key|Planning Time|Execution Time|Filter:|Sort Key:|->).*$/gm, '<plan>')
     .replace(/[ \t]+/g, ' ')
     .split('\n').map(l => l.trim()).filter(Boolean).join('\n');
 }

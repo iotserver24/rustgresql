@@ -708,6 +708,20 @@ pub enum Statement {
     DropSequence { names: Vec<String>, if_exists: bool },
     /// TRUNCATE [TABLE] name [, ...] [RESTART IDENTITY] [CASCADE]
     Truncate { tables: Vec<String>, restart_identity: bool, cascade: bool },
+    /// COMMENT ON <object> IS 'text' — metadata only, never affects results.
+    CommentOn { text: String },
+    /// EXPLAIN [ANALYZE] statement — reports a plan instead of running it
+    /// (ANALYZE also runs the statement, as PostgreSQL does).
+    Explain { analyze: bool, statement: Box<Statement> },
+    /// GRANT / REVOKE / SET ROLE / RESET ROLE — privilege metadata. Accepted
+    /// and recorded rather than rejected, since no privilege check is made.
+    Privilege,
+    /// DECLARE name CURSOR FOR select
+    DeclareCursor { name: String, query: Box<Select> },
+    /// FETCH [direction [count]] FROM name
+    FetchCursor { name: String, forward: bool, count: Option<i64>, all: bool },
+    /// CLOSE name
+    CloseCursor { name: String },
     Show { param: String },
     /// SET / RESET of a session parameter. GUCs are not modelled; accepted
     /// because they change no stored state.

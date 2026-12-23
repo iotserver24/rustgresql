@@ -50,6 +50,8 @@ struct Session {
     txn_aborted: bool,
     /// Savepoints in creation order: (name, row snapshot at the mark).
     savepoints: Vec<(String, crate::storage::SavepointState)>,
+    /// Open cursors: name -> (all rows, current position).
+    cursors: HashMap<String, (Vec<Vec<Option<String>>>, Vec<(String, String)>, usize)>,
 }
 
 /// Borrowed snapshot of visibility state — lets row loops run without
@@ -86,6 +88,7 @@ impl Session {
             trigger_depth: 0,
             txn_aborted: false,
             savepoints: Vec::new(),
+            cursors: HashMap::new(),
         }
     }
 
@@ -279,6 +282,76 @@ impl Executor {
                         t.rows.iter().filter(|r| r.xmax != 0).count() as u32;
                 }
                 Ok(QueryResult::empty("ROLLBACK"))
+            }
+            // Metadata statements: recorded as accepted, never silently
+            // dropped mid-statement. Comments and privileges do not change
+            // query results, which is why they need no storage.
+            Statement::CommentOn { .. } => Ok(QueryResult::empty("COMMENT")),
+            Statement::Privilege => Ok(QueryResult::empty("GRANT")),
+            // EXPLAIN reports the plan. Without ANALYZE the statement is not
+            // executed (PostgreSQL semantics), so a broken query is still
+            // reported when ANALYZE asks for real execution.
+            Statement::Explain { analyze, statement } => {
+                if *analyze {
+                    self.execute_inner(statement, db)?;
+                }
+                let plan = match &**statement {
+                    Statement::Select(sel) => self.plan_text(sel, db),
+                    other => format!("{other:?}"),
+                };
+                let rows = vec![vec![Some(plan)]];
+                Ok(QueryResult {
+                    columns: vec![("QUERY PLAN".to_string(), "text".to_string())],
+                    rows,
+                    tag: "EXPLAIN".to_string(),
+                })
+            }
+            // Cursors materialize their result on DECLARE, then FETCH walks it.
+            Statement::DeclareCursor { name, query } => {
+                let r = self.select(query, db)?;
+                self.session.cursors.insert(name.clone(), (r.rows, r.columns, 0));
+                Ok(QueryResult::empty("DECLARE CURSOR"))
+            }
+            Statement::FetchCursor { name, forward, count, all } => {
+                let (rows, columns, mut pos) = self
+                    .session
+                    .cursors
+                    .remove(name)
+                    .ok_or_else(|| format!("cursor \"{name}\" does not exist"))?;
+                let total = rows.len();
+                let take = if *all { total } else { count.unwrap_or(1).max(0) as usize };
+                let mut out: Vec<Vec<Option<String>>> = Vec::new();
+                if *forward {
+                    for _ in 0..take {
+                        if pos >= total {
+                            break;
+                        }
+                        out.push(rows[pos].clone());
+                        pos += 1;
+                    }
+                } else {
+                    for _ in 0..take {
+                        if pos == 0 {
+                            break;
+                        }
+                        pos -= 1;
+                        out.push(rows[pos].clone());
+                    }
+                }
+                self.session.cursors.insert(name.clone(), (rows, columns.clone(), pos));
+                let n = out.len();
+                Ok(QueryResult {
+                    columns,
+                    rows: out,
+                    tag: format!("FETCH {n}"),
+                })
+            }
+            Statement::CloseCursor { name } => {
+                self.session
+                    .cursors
+                    .remove(name)
+                    .ok_or_else(|| format!("cursor \"{name}\" does not exist"))?;
+                Ok(QueryResult::empty("CLOSE CURSOR"))
             }
             Statement::CreateSequence { name, start, increment, minvalue, maxvalue, cycle } => {
                 let mut st = crate::storage::lock(db);
@@ -1990,6 +2063,51 @@ impl Executor {
 
     /// Resolve uncorrelated IN (SELECT ...) into IN (value list) by running
     /// the subquery once against the current database.
+    /// Human-readable description of how a SELECT will be executed.
+    fn plan_text(&self, sel: &Select, db: &Db) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        match &sel.from {
+            Some(FromItem::Table(t, _)) => {
+                let usable = crate::storage::lock(db)
+                    .get_table(t)
+                    .and_then(|tb| {
+                        sel.where_clause
+                            .as_ref()
+                            .and_then(|w| plan_index_scan(w, tb))
+                    });
+                let what = if usable.is_some() {
+                    "Index Scan"
+                } else {
+                    "Seq Scan"
+                };
+                lines.push(format!("{what} on {t}"));
+            }
+            Some(FromItem::Join { .. }) => lines.push("Nested Loop Join".into()),
+            Some(FromItem::Subquery(..)) => lines.push("Subquery Scan".into()),
+            Some(FromItem::Values(..)) => lines.push("Values Scan".into()),
+            None => lines.push("Result".into()),
+        }
+        if sel.where_clause.is_some() {
+            lines.push("  Filter: (where clause)".into());
+        }
+        if !sel.group_by.is_empty() {
+            lines.push("  Group Key".into());
+        }
+        if sel.having.is_some() {
+            lines.push("  Filter: HAVING".into());
+        }
+        if !sel.order_by.is_empty() {
+            lines.push("  Sort Key".into());
+        }
+        if sel.distinct || !sel.distinct_on.is_empty() {
+            lines.push("Unique".into());
+        }
+        if sel.limit.is_some() || sel.offset.is_some() {
+            lines.push("  Limit".into());
+        }
+        lines.join("\n")
+    }
+
     /// Advance / read a sequence, returning the value.
     fn sequence_call(&mut self, name: &str, arg: &Expr, db: &Db) -> Result<Value, String> {
         let inner = match arg {
