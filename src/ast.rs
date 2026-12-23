@@ -278,7 +278,7 @@ pub enum Statement {
     },
     AlterTable(AlterTable),
     /// CREATE [UNIQUE] INDEX name ON table (column)
-    CreateIndex { name: String, table: String, column: String, unique: bool, if_not_exists: bool },
+    CreateIndex { name: String, table: String, columns: Vec<String>, unique: bool, if_not_exists: bool },
     /// SQL-level PREPARE — parsed AST + param types cached under a name
     SqlPrepare {
         name: String,

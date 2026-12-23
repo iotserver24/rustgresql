@@ -15,7 +15,10 @@ impl TestDb {
     pub fn exec(&mut self, sql: &str) -> Vec<String> {
         let mut tags = Vec::new();
         for stmt in parser::parse(sql).unwrap() {
-            let r = self.ex.execute(&stmt, &self.db).unwrap();
+            let r = self
+                .ex
+                .execute(&stmt, &self.db)
+                .unwrap_or_else(|e| panic!("EXEC FAILED [{sql}]: {e}"));
             tags.push(format!("{} | {:?}", r.tag, r.rows));
         }
         tags
@@ -352,4 +355,32 @@ fn union_and_derived_tables() {
     assert_eq!(tags[0], "SELECT 2 | [[Some(\"e\"), Some(\"2\")], [Some(\"w\"), Some(\"1\")]]");
 }
 
+
+
+#[test]
+fn composite_index_lookup_and_unique() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE w (user_id int, anime_id int, note text);");
+    td.exec("CREATE UNIQUE INDEX w_uk ON w (user_id, anime_id);");
+    td.exec("INSERT INTO w VALUES (1, 10, 'a'), (1, 20, 'b'), (2, 10, 'c');");
+    // same (user_id, anime_id) pair must be rejected (unique violation panics
+    // the exec helper — same assertion style as unique_index_enforced_on_insert)
+    let dup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        td.exec("INSERT INTO w VALUES (1, 10, 'x');")
+    }));
+    assert!(dup.is_err(), "duplicate pair must violate the unique constraint");
+    // the table still has 3 rows (insert was rejected)
+    let tags = td.exec("SELECT count(*) FROM w;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"3\")]]");
+    // different pair with same first column is fine
+    td.exec("INSERT INTO w VALUES (1, 30, 'd');");
+    // index scan on the composite key
+    let tags = td.exec("SELECT note FROM w WHERE user_id = 2 AND anime_id = 10;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"c\")]]");
+    // index still maintained after delete + insert
+    td.exec("DELETE FROM w WHERE user_id = 1 AND anime_id = 20;");
+    td.exec("INSERT INTO w VALUES (1, 20, 'b2');");
+    let tags = td.exec("SELECT count(*) FROM w WHERE user_id = 1;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"3\")]]");
+}
 

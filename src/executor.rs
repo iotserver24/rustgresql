@@ -204,8 +204,8 @@ impl Executor {
                 }
                 Ok(QueryResult::empty("DROP INDEX"))
             }
-            Statement::CreateIndex { name, table, column, unique, if_not_exists } => {
-                self.create_index(name, table, column, *unique, *if_not_exists, db)
+            Statement::CreateIndex { name, table, columns, unique, if_not_exists } => {
+                self.create_index(name, table, columns, *unique, *if_not_exists, db)
             }
             Statement::AlterTable(at) => self.alter_table(at, db),
             Statement::InsertSelect(iss) => self.insert_select(iss, db),
@@ -471,42 +471,55 @@ impl Executor {
                 .collect::<Result<_, _>>()?,
             None => (0..ncols).collect(),
         };
-        let mut count = 0;
-        for expr_row in &ins.rows {
-            if expr_row.len() != target_idx.len() {
-                return Err(format!(
-                    "INSERT has more expressions than target columns"
-                ));
-            }
-            let mut values = vec![Value::Null; ncols];
-            // apply column defaults for unspecified columns
-            for (i, (_, _, default)) in table.columns.iter().enumerate() {
-                if !target_idx.contains(&i) {
-                    if let Some(d) = default {
-                        values[i] = coerce(eval_default(d)?, &table.columns[i].1)?;
+        let start_len = table.rows.len();
+        let start_dirty = table.dirty_rows;
+        let explicit = self.session.explicit_txn;
+        let applied = (|table: &mut Table| -> Result<usize, String> {
+            let mut count = 0;
+            for expr_row in &ins.rows {
+                if expr_row.len() != target_idx.len() {
+                    return Err("INSERT has more expressions than target columns".to_string());
+                }
+                let mut values = vec![Value::Null; ncols];
+                // apply column defaults for unspecified columns
+                for (i, (_, _, default)) in table.columns.iter().enumerate() {
+                    if !target_idx.contains(&i) {
+                        if let Some(d) = default {
+                            values[i] = coerce(eval_default(d)?, &table.columns[i].1)?;
+                        }
                     }
                 }
+                for (idx, expr) in target_idx.iter().zip(expr_row) {
+                    let v = eval(expr, None, None)?;
+                    values[*idx] = coerce(v, &table.columns[*idx].1)?;
+                }
+                table.next_oid += 1;
+                table.rows.push(Row { xmin: txn, xmax: 0, values });
+                // Visibility fast-path accounting. A row needs a visibility check
+                // iff some open snapshot could see it as uncommitted-or-future:
+                // rows inserted while ANY explicit snapshot is open (they may be
+                // invisible to it), or inside our own explicit txn (uncommitted
+                // until COMMIT). Autocommit inserts with no open snapshots commit
+                // before the lock releases — no scan can observe them uncommitted.
+                if explicit || snap_open {
+                    table.dirty_rows = table.dirty_rows.saturating_add(1);
+                }
+                Self::index_insert(table, table.rows.len() - 1)?;
+                count += 1;
             }
-            for (idx, expr) in target_idx.iter().zip(expr_row) {
-                let v = eval(expr, None, None)?;
-                values[*idx] = coerce(v, &table.columns[*idx].1)?;
+            Ok(count)
+        })(table);
+        match applied {
+            Ok(count) => Ok(QueryResult::empty(&format!("INSERT 0 {count}"))),
+            Err(e) => {
+                // Statement-level atomicity (Postgres: a failing INSERT rolls
+                // back every row it already added, leaving indexes consistent).
+                table.rows.truncate(start_len);
+                table.dirty_rows = start_dirty;
+                Self::index_rebuild(table);
+                Err(e)
             }
-            let oid = table.next_oid;
-            table.next_oid += 1;
-            table.rows.push(Row { xmin: txn, xmax: 0, values });
-            // Visibility fast-path accounting. A row needs a visibility check
-            // iff some open snapshot could see it as uncommitted-or-future:
-            // rows inserted while ANY explicit snapshot is open (they may be
-            // invisible to it), or inside our own explicit txn (uncommitted
-            // until COMMIT). Autocommit inserts with no open snapshots commit
-            // before the lock releases — no scan can observe them uncommitted.
-            if self.session.explicit_txn || snap_open {
-                table.dirty_rows = table.dirty_rows.saturating_add(1);
-            }
-            Self::index_insert(table, table.rows.len() - 1)?;
-            count += 1;
         }
-        Ok(QueryResult::empty(&format!("INSERT 0 {count}")))
     }
 
     /// INSERT INTO t [(cols)] SELECT ... — run the select, insert its rows.
@@ -542,26 +555,42 @@ impl Executor {
                 .collect::<Result<_, _>>()?,
             None => (0..ncols).collect(),
         };
-        let mut count = 0;
-        for vals in &src {
-            let mut row_vals = vec![Value::Null; ncols];
-            for (i, (_, _, default)) in table.columns.iter().enumerate() {
-                if !target_idx.contains(&i) {
-                    if let Some(d) = default {
-                        row_vals[i] = coerce(eval_default(d)?, &table.columns[i].1)?;
+        let start_len = table.rows.len();
+        let start_dirty = table.dirty_rows;
+        let explicit = self.session.explicit_txn;
+        let applied = (|table: &mut Table| -> Result<usize, String> {
+            let mut count = 0;
+            for vals in &src {
+                let mut row_vals = vec![Value::Null; ncols];
+                for (i, (_, _, default)) in table.columns.iter().enumerate() {
+                    if !target_idx.contains(&i) {
+                        if let Some(d) = default {
+                            row_vals[i] = coerce(eval_default(d)?, &table.columns[i].1)?;
+                        }
                     }
                 }
+                for (idx, v) in target_idx.iter().zip(vals) {
+                    row_vals[*idx] = coerce(v.clone(), &table.columns[*idx].1)?;
+                }
+                table.next_oid += 1;
+                table.rows.push(Row { xmin: txn, xmax: 0, values: row_vals });
+                if explicit || snap_open {
+                    table.dirty_rows = table.dirty_rows.saturating_add(1);
+                }
+                Self::index_insert(table, table.rows.len() - 1)?;
+                count += 1;
             }
-            for (idx, v) in target_idx.iter().zip(vals) {
-                row_vals[*idx] = coerce(v.clone(), &table.columns[*idx].1)?;
+            Ok(count)
+        })(table);
+        match applied {
+            Ok(count) => Ok(QueryResult::empty(&format!("INSERT 0 {count}"))),
+            Err(e) => {
+                table.rows.truncate(start_len);
+                table.dirty_rows = start_dirty;
+                Self::index_rebuild(table);
+                Err(e)
             }
-            table.rows.push(Row { xmin: txn, xmax: 0, values: row_vals });
-            if self.session.explicit_txn || snap_open {
-                table.dirty_rows = table.dirty_rows.saturating_add(1);
-            }
-            count += 1;
         }
-        Ok(QueryResult::empty(&format!("INSERT 0 {count}")))
     }
 
     /// Substitute bound parameter values for Param(n) nodes throughout an
@@ -690,7 +719,7 @@ impl Executor {
         &mut self,
         name: &str,
         table: &str,
-        column: &str,
+        columns: &[String],
         unique: bool,
         if_not_exists: bool,
         db: &Db,
@@ -705,14 +734,22 @@ impl Executor {
         if t.indexes.contains_key(name) {
             return Ok(QueryResult::empty("CREATE INDEX"));
         }
-        let ci = t
-            .column_index(column)
-            .ok_or_else(|| format!("column \"{column}\" does not exist"))?;
+        let cis: Vec<usize> = columns
+            .iter()
+            .map(|c| {
+                t.column_index(c)
+                    .ok_or_else(|| format!("column \"{c}\" does not exist"))
+            })
+            .collect::<Result<_, _>>()?;
+        let cols: Vec<String> = columns.to_vec();
         let mut map = std::collections::BTreeMap::new();
         for (ri, row) in t.rows.iter().enumerate() {
-            let key = match normalize_key(row.values[ci].clone()) {
+            // Composite key tuple; any NULL component keeps the row out
+            // (Postgres default: NULLs are not indexed).
+            let key: Vec<Value> = cis.iter().map(|&ci| row.values[ci].clone()).collect();
+            let key = match normalize_tuple(key) {
                 Some(k) => k,
-                None => continue, // NULLs not indexed (Postgres default)
+                None => continue,
             };
             let entry = map.entry(Some(key)).or_insert_with(Vec::new);
             if unique && !entry.is_empty() {
@@ -724,33 +761,50 @@ impl Executor {
         }
         t.indexes.insert(
             name.to_string(),
-            Index { column: column.to_string(), unique, map },
+            Index { columns: cols, unique, map },
         );
         Ok(QueryResult::empty("CREATE INDEX"))
+    }
+
+    /// Composite key for a row: values of the indexed columns; None if any
+    /// component is NULL (Postgres default excludes NULLs from unique/btree).
+    fn index_key(t: &Table, idx: &Index, ri: usize) -> Option<Vec<Value>> {
+        let mut key = Vec::with_capacity(idx.columns.len());
+        for c in &idx.columns {
+            let ci = t.column_index(c)?;
+            match normalize_key(t.rows[ri].values[ci].clone()) {
+                Some(v) => key.push(v),
+                None => return None,
+            }
+        }
+        Some(key)
     }
 
     /// Maintain all indexes of a table after a row insert at position `ri`.
     /// Enforces unique constraints at insert time (like Postgres does on
     /// every INSERT, not just at CREATE INDEX).
     fn index_insert(t: &mut Table, ri: usize) -> Result<(), String> {
-        let updates: Vec<(String, Option<Value>)> = t
+        // Compute each index's key for this row up front (borrow split:
+        // index_key reads t.rows, the loop mutates t.indexes).
+        let keys: Vec<Option<Vec<Value>>> = t
             .indexes
             .values()
-            .map(|idx| {
-                let ci = t.column_index(&idx.column).unwrap();
-                (idx.column.clone(), normalize_key(t.rows[ri].values[ci].clone()))
-            })
+            .map(|idx| Self::index_key(t, idx, ri))
             .collect();
-        for (iname, idx) in t.indexes.iter_mut() {
-            let key = updates
-                .iter()
-                .find(|(c, _)| *c == idx.column)
-                .and_then(|(_, k)| k.clone());
+        for ((iname, idx), key) in t.indexes.iter_mut().zip(keys) {
             if let Some(k) = key {
-                if idx.unique && idx.map.get(&Some(k.clone())).is_some_and(|v| !v.is_empty()) {
-                    return Err(format!(
-                        "duplicate key value violates unique constraint \"{iname}\""
-                    ));
+                if idx.unique {
+                    // Unique check ignores entries pointing at dead rows
+                    // (xmax set): their keys no longer block inserts.
+                    let clash = idx
+                        .map
+                        .get(&Some(k.clone()))
+                        .map_or(false, |v| v.iter().any(|&r| t.rows[r].xmax == 0));
+                    if clash {
+                        return Err(format!(
+                            "duplicate key value violates unique constraint \"{iname}\""
+                        ));
+                    }
                 }
                 idx.map.entry(Some(k)).or_default().push(ri);
             }
@@ -759,31 +813,32 @@ impl Executor {
     }
 
     /// Rebuild all indexes of a table (positions shift after delete).
+    /// Dead rows (xmax set) are excluded: their keys must not block unique
+    /// re-inserts (Postgres: dead tuples are not index-visible).
     fn index_rebuild(t: &mut Table) {
-        let col_vals: Vec<(String, Vec<Value>)> = t
-            .indexes
-            .keys()
-            .map(|c| {
-                let ci = t.column_index(c).unwrap();
-                (c.clone(), t.rows.iter().map(|r| r.values[ci].clone()).collect())
-            })
-            .collect();
-        let uniques: Vec<(String, bool)> = t
+        // Snapshot index specs, rebuild each from scratch.
+        let specs: Vec<(String, Vec<String>, bool)> = t
             .indexes
             .iter()
-            .map(|(n, i)| (n.clone(), i.unique))
+            .map(|(n, i)| (n.clone(), i.columns.clone(), i.unique))
             .collect();
         t.indexes.clear();
-        for (name, unique) in uniques {
-            let (_, vals) = col_vals.iter().find(|(c, _)| c == &name).unwrap();
+        for (name, cols, unique) in specs {
+            let cis: Vec<usize> = cols
+                .iter()
+                .map(|c| t.column_index(c).unwrap())
+                .collect();
             let mut map = std::collections::BTreeMap::new();
-            for (ri, v) in vals.iter().enumerate() {
-                if let Some(k) = normalize_key(v.clone()) {
+            for (ri, row) in t.rows.iter().enumerate() {
+                if row.xmax != 0 {
+                    continue; // dead: not index-visible
+                }
+                let key: Vec<Value> = cis.iter().map(|&ci| row.values[ci].clone()).collect();
+                if let Some(k) = normalize_tuple(key) {
                     map.entry(Some(k)).or_insert_with(Vec::new).push(ri);
                 }
             }
-            let col_name = name.clone();
-            t.indexes.insert(name, Index { column: col_name, unique, map });
+            t.indexes.insert(name, Index { columns: cols, unique, map });
         }
     }
 
@@ -1050,6 +1105,11 @@ impl Executor {
                 t.rows.retain(|r| {
                     !(r.xmax != 0 && r.xmax < snapshot && !self.session.aborted.contains(&r.xmax))
                 });
+                // Pruning shifts row positions: index entries would point at
+                // the wrong (or past-the-end) rows, so rebuild them.
+                if t.rows.len() != before {
+                    Self::index_rebuild(t);
+                }
                 t.dirty_rows = t.dirty_rows.saturating_sub((before - t.rows.len()) as u32);
                 // Recompute exactly-but-conservatively: xmax'd rows always
                 // need checks; xmin rows need checks whenever any explicit
@@ -1168,7 +1228,8 @@ impl Executor {
             return Ok(QueryResult {
                 columns: vec![("count".into(), "int8".into())],
                 rows: vec![vec![Some(n.to_string())]],
-                tag: format!("SELECT {n}"),
+                // Tag = number of RESULT rows (1), not the count value.
+                tag: "SELECT 1".to_string(),
             });
         }
 
@@ -1278,7 +1339,7 @@ impl Executor {
             return Ok(QueryResult {
                 columns: vec![("count".into(), "int8".into())],
                 rows: vec![vec![Some(n.to_string())]],
-                tag: format!("SELECT {n}"),
+                tag: "SELECT 1".to_string(),
             });
         }
 
@@ -2834,6 +2895,14 @@ fn pg_type(t: &DataType) -> String {
     t.name().to_string()
 }
 
+/// Composite key: None if any component is NULL (not indexed).
+fn normalize_tuple(key: Vec<Value>) -> Option<Vec<Value>> {
+    if key.iter().any(|v| matches!(v, Value::Null)) {
+        return None;
+    }
+    Some(key.into_iter().map(|v| normalize_key(v.clone()).unwrap_or(v)).collect())
+}
+
 /// Planner: if WHERE is (or contains, conjunctively) a simple predicate on an
 /// indexed column, return candidate row positions from that index plus a flag
 /// telling whether the index provably applied EVERY conjunct (whole WHERE
@@ -2861,10 +2930,15 @@ fn plan_index_scan(w: &Expr, table: &Table) -> Option<(Vec<usize>, bool)> {
     }
 
     for idx in table.indexes.values() {
+        // Composite matching: conjuncts bound the index's columns in order.
+        // Column k of the index is constrained only if columns 0..k all have
+        // exact-equality conjuncts (btree prefix semantics).
         let mut lo: Option<Value> = None;
         let mut hi: Option<Value> = None;
         let mut consumed = 0usize;
         let mut exact = true;
+        // Which index column each conjunct binds (None = residual).
+        let mut eq_prefix = 0usize; // count of leading == constrained columns
         for c in &conjuncts {
             let (col, op, lit) = match c {
                 Expr::Binary { left, op, right } => match (&**left, &**right) {
@@ -2874,16 +2948,32 @@ fn plan_index_scan(w: &Expr, table: &Table) -> Option<(Vec<usize>, bool)> {
                 },
                 _ => { exact = false; continue; }
             };
-            if *col != idx.column {
-                exact = false;
-                continue;
-            }
+            // Column position within the index (short-name compare: qualified
+            // refs from joins store table.col; indexes store bare names).
+            let short = col.rsplit('.').next().unwrap_or(col);
+            let pos = idx.columns.iter().position(|ic| ic == short);
+            let pos = match pos {
+                Some(p) if p <= eq_prefix || p == 0 => p,
+                // A column is only usable when all prior columns have
+                // equality bounds (btree prefix rule).
+                _ => { exact = false; continue; }
+            };
             // Bounds use shifted literals (exclusive -> inclusive) so a plain
             // inclusive BTreeMap range works; exactness tracked per-op.
             match op {
                 BinOp::Eq => {
-                    lo = Some(lit.clone());
-                    hi = Some(lit.clone());
+                    if pos == eq_prefix {
+                        eq_prefix += 1;
+                    }
+                    // Fold into lo/hi as a single-component bound on the
+                    // first column only when the index is single-column or
+                    // every prior column has an Eq conjunct (handled below
+                    // by tuple building). For v1: track scalar bounds for
+                    // the first column; full tuple matching needs all-Eq.
+                    let better_lo = lo.as_ref().map_or(true, |cur| cmp_values(lit.clone(), cur.clone()) != std::cmp::Ordering::Less);
+                    if better_lo { lo = Some(lit.clone()); }
+                    let better_hi = hi.as_ref().map_or(true, |cur| cmp_values(lit.clone(), cur.clone()) != std::cmp::Ordering::Greater);
+                    if better_hi { hi = Some(lit.clone()); }
                     consumed += 1;
                 }
                 BinOp::Ge => {
@@ -2914,7 +3004,42 @@ fn plan_index_scan(w: &Expr, table: &Table) -> Option<(Vec<usize>, bool)> {
             }
         }
         if consumed > 0 {
-            let candidates = idx.range(lo.as_ref(), hi.as_ref());
+            let candidates = if idx.columns.len() == 1 {
+                idx.range(lo.as_ref(), hi.as_ref())
+            } else {
+                // Composite: equality tuple when the leading columns have Eq
+                // conjuncts (re-scan the conjuncts for a full-prefix tuple),
+                // else fall back to first-column range over the tuple map.
+                let mut tuple: Vec<Value> = Vec::new();
+                for c in &conjuncts {
+                    if let Expr::Binary { left, op: BinOp::Eq, right } = c {
+                        let (col, lit) = match (&**left, &**right) {
+                            (Expr::Column(cn), Expr::Literal(v)) => (cn, v),
+                            (Expr::Literal(v), Expr::Column(cn)) => (cn, v),
+                            _ => continue,
+                        };
+                        let short = col.rsplit('.').next().unwrap_or(col);
+                        if idx.columns.get(tuple.len()) == Some(&short.to_string()) {
+                            tuple.push(lit.clone());
+                        }
+                    }
+                }
+                if tuple.len() == idx.columns.len() {
+                    idx.lookup_tuple(&tuple)
+                } else if tuple.is_empty() {
+                    idx.range(lo.as_ref(), hi.as_ref())
+                } else {
+                    // Prefix tuple + range on the next column: approximate —
+                    // scan the prefix-equal entries (conservative, exact via
+                    // the residual filter).
+                    idx.lookup_tuple(&tuple)
+                        .into_iter()
+                        .chain(idx.range(lo.as_ref(), hi.as_ref()))
+                        .collect::<std::collections::HashSet<usize>>()
+                        .into_iter()
+                        .collect::<Vec<usize>>()
+                }
+            };
             return Some((candidates, exact && consumed == conjuncts.len()));
         }
     }

@@ -459,11 +459,12 @@ impl Parser {
             self.next();
         }
         self.expect_symbol('(')?;
-        // single-column indexes (v1): take the first column, skip the rest
-        let column = self.parse_ident()?;
+        // Composite indexes: all listed columns (v1 supports the plain
+        // multi-column btree; expressions in indexes come later).
+        let mut columns = vec![self.parse_ident()?];
         loop {
             match self.next() {
-                Token::Symbol(',') => { self.parse_ident()?; }
+                Token::Symbol(',') => { columns.push(self.parse_ident()?); }
                 Token::Symbol(')') => break,
                 Token::Eof => return Err("unterminated index columns".into()),
                 _ => {}
@@ -473,7 +474,7 @@ impl Parser {
         if self.eat_keyword("where") {
             self.parse_expr(0)?;
         }
-        Ok(Statement::CreateIndex { name, table, column, unique, if_not_exists })
+        Ok(Statement::CreateIndex { name, table, columns, unique, if_not_exists })
     }
 
     fn parse_alter_table(&mut self) -> Result<Statement, String> {

@@ -29,43 +29,64 @@ pub struct Table {
     pub dirty_rows: u32,
 }
 
-/// One index over a single column. Keys are normalized Values (None = NULL,
-/// excluded from unique enforcement per Postgres default); each key maps
-/// to the positions of live rows holding it (duplicates allowed unless unique).
+/// One index over one or more columns (composite like PG's multi-column
+/// btree). Keys are tuples of normalized Values (None = NULL, excluded from
+/// unique enforcement per Postgres default); each key maps to the positions
+/// of rows holding it (duplicates allowed unless unique).
 #[derive(Debug, Clone)]
 pub struct Index {
-    pub column: String,
+    pub columns: Vec<String>,
     pub unique: bool,
-    /// key -> row positions (into table.rows, maintained on mutation)
-    pub map: std::collections::BTreeMap<Option<Value>, Vec<usize>>,
+    /// key tuple -> row positions (into table.rows, maintained on mutation)
+    pub map: std::collections::BTreeMap<Option<Vec<Value>>, Vec<usize>>,
 }
 
 impl Index {
-    /// Equality lookup: row positions for one key (NULL key matches nothing).
+    /// Composite equality lookup: row positions for one key tuple
+    /// (NULL in any component matches nothing, per Postgres IS-NOT-TRUE
+    /// btree semantics for full-match lookups).
     pub fn lookup(&self, key: &Value) -> Vec<usize> {
-        match normalize(key.clone()) {
-            None => Vec::new(),
-            Some(k) => self.map.get(&Some(k)).cloned().unwrap_or_default(),
-        }
+        // Single-column convenience lookup (key = value on the first column
+        // with all other columns unconstrained is not expressible here; the
+        // executor builds full tuples via make_key instead).
+        self.lookup_tuple(&[key.clone()])
     }
 
-    /// Range scan: rows with key in [lo, hi] (either side open).
+    /// Equality lookup with a full key tuple (shorter tuples prefix-match:
+    /// a k-column prefix uses the first k components).
+    pub fn lookup_tuple(&self, keys: &[Value]) -> Vec<usize> {
+        if keys.iter().any(|k| matches!(k, Value::Null)) {
+            return Vec::new();
+        }
+        let norm: Vec<Value> = keys.iter().map(|k| normalize(k.clone()).unwrap()).collect();
+        // Prefix scan: entries whose first n components match.
+        self.map
+            .range(Some(norm.clone())..)
+            .take_while(|(k, _)| match k {
+                Some(ks) => ks.len() >= norm.len()
+                    && ks.iter().zip(&norm).all(|(a, b)| a == b),
+                None => false,
+            })
+            .flat_map(|(_, v)| v.iter().copied())
+            .collect()
+    }
+
+    /// Range scan over the FIRST indexed column: rows with col in [lo, hi].
+    /// Composite keys match when their first component is in range.
     pub fn range(&self, lo: Option<&Value>, hi: Option<&Value>) -> Vec<usize> {
+        use std::collections::Bound;
         use std::collections::Bound::*;
-        let l = match lo {
-            Some(v) => match normalize(v.clone()) {
-                Some(k) => Included(Some(k)),
-                None => return Vec::new(),
-            },
-            None => Unbounded,
+        let mk = |v: &Value, incl: bool| -> Bound<Option<Vec<Value>>> {
+            match normalize(v.clone()) {
+                Some(k) => {
+                    let b = Some(vec![k]);
+                    if incl { Included(b) } else { Excluded(b) }
+                }
+                None => Unbounded,
+            }
         };
-        let h = match hi {
-            Some(v) => match normalize(v.clone()) {
-                Some(k) => Included(Some(k)),
-                None => return Vec::new(),
-            },
-            None => Unbounded,
-        };
+        let l = lo.map_or(Unbounded, |v| mk(v, true));
+        let h = hi.map_or(Unbounded, |v| mk(v, true));
         self.map.range((l, h)).flat_map(|(_, v)| v.iter().copied()).collect()
     }
 }

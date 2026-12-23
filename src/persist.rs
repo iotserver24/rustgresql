@@ -179,14 +179,18 @@ pub fn stmt_to_sql(stmt: &Statement) -> Option<String> {
             s.push_str(");");
             Some(s)
         }
-        Statement::CreateIndex { name, table, column, unique, if_not_exists } => {
+        Statement::CreateIndex { name, table, columns, unique, if_not_exists } => {
             Some(format!(
-                "CREATE {}INDEX {}\"{}\" ON \"{}\" (\"{}\");",
+                "CREATE {}INDEX {}\"{}\" ON \"{}\" ({});",
                 if *unique { "UNIQUE " } else { "" },
                 if *if_not_exists { "IF NOT EXISTS " } else { "" },
                 name.replace('"', "\"\""),
                 table.replace('"', "\"\""),
-                column.replace('"', "\"\"")
+                columns
+                    .iter()
+                    .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ))
         }
         Statement::DropTable { name, if_exists } => Some(format!(
