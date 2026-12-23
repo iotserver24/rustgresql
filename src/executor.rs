@@ -113,11 +113,15 @@ impl Session {
 /// Session state (transaction, aborted set) lives in a per-connection Box.
 pub struct Executor {
     session: Session,
+    /// View names currently being expanded, for cycle detection. A view that
+    /// selects from itself (directly or through others) would otherwise
+    /// recurse until the thread's stack is exhausted, aborting the process.
+    view_stack: Vec<String>,
 }
 
 impl Executor {
     pub fn new() -> Self {
-        Executor { session: Session::new() }
+        Executor { session: Session::new(), view_stack: Vec::new() }
     }
 
     pub fn in_txn(&self) -> bool {
@@ -125,6 +129,29 @@ impl Executor {
     }
 
     pub fn execute(&mut self, stmt: &Statement, db: &Db) -> Result<QueryResult, String> {
+        // A panic anywhere in statement evaluation must become an error for
+        // THIS statement, never a dead server: the regression suite showed one
+        // panic killing the process and every later group then "passing"
+        // because nothing ran.
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.execute_guarded(stmt, db)
+        })) {
+            Ok(r) => r,
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                // Leave the session usable: clear the implicit transaction the
+                // panicking statement opened, so the next statement is sane.
+                self.session.txn = None;
+                Err(format!("XX000: internal error: {msg}"))
+            }
+        }
+    }
+
+    fn execute_guarded(&mut self, stmt: &Statement, db: &Db) -> Result<QueryResult, String> {
         // An aborted transaction only accepts ROLLBACK/COMMIT; everything
         // else is refused, exactly like Postgres. Without this, a failed
         // statement's earlier writes would still be committed.
@@ -2526,6 +2553,9 @@ impl Executor {
                 if r.columns.len() != 1 {
                     return Err("subquery must return only one column".into());
                 }
+                if r.columns.is_empty() {
+                    return Ok(Expr::Literal(Value::Null));
+                }
                 // Results come back rendered as text; coerce back to the
                 // subquery's own column type so numeric comparisons are numeric
                 // rather than text-vs-number.
@@ -2798,6 +2828,12 @@ impl Executor {
                 st.views.get(tname).cloned()
             };
             if let Some(v) = found {
+                if self.view_stack.iter().any(|n| n == tname) {
+                    return Err(format!(
+                        "infinite recursion detected in view \"{tname}\""
+                    ));
+                }
+                self.view_stack.push(tname.clone());
                 let mut inner = v.query.clone();
                 if !v.columns.is_empty() {
                     // Explicit view column names: alias the body's items.
@@ -2814,7 +2850,10 @@ impl Executor {
                     SelectBody::Plain(Box::new(inner)),
                     Some(alias.clone().unwrap_or_else(|| tname.clone())),
                 ));
-                return self.select(&outer, db);
+                // Pop regardless of outcome so the next statement is clean.
+                let res = self.select(&outer, db);
+                self.view_stack.pop();
+                return res;
             }
         }
         // 0b. Materialize CTEs into temp tables visible only to this statement.
@@ -3771,7 +3810,12 @@ impl Executor {
                     let mut row = Vec::with_capacity(plan.len() + win_values.len());
                     for p in plan.iter().flatten() {
                         let v = match p {
-                            Proj::Idx(i) => vals[*i].clone(),
+                            // The planned index comes from the table's
+                            // column list, which can be wider than an
+                            // individual row (partitioned/derived reads).
+                            Proj::Idx(i) => {
+                                vals.get(*i).cloned().unwrap_or(Value::Null)
+                            }
                             Proj::Count => vals.first().cloned().unwrap_or(Value::Int(0)),
                             Proj::Eval(expr) => eval(expr, table_cols.as_deref(), Some(vals))?,
                         };

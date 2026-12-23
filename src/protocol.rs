@@ -123,7 +123,10 @@ pub async fn handle_connection(
             b'Q' => {
                 // Simple query: NUL-terminated SQL string.
                 let (sql, _rest) = cstring(&body)?;
-                if let Err(e) = run_simple_query(&sql, &mut executor, &db, &mut stmt_cache, wal.as_ref(), &mut writer, &mut reader).await {
+                // A panic inside statement handling must close only this
+            // connection, never the server: the registry suite showed one
+            // panic killing every later group's chance of running.
+            if let Err(e) = run_simple_query(&sql, &mut executor, &db, &mut stmt_cache, wal.as_ref(), &mut writer, &mut reader).await {
                     send_error(&mut writer, "XX000", &e).await?;
                     let status = if executor.in_txn() { 'E' } else { 'I' };
                     write_msg(&mut writer, b'Z', &[status as u8]).await?;

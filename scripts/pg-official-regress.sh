@@ -50,7 +50,7 @@ else
           | tr ' ' '\n' | grep -E '^[a-z0-9_]+$' | awk '!seen[$0]++')
 fi
 
-PASS=0; FAIL=0; BLOCKED=0; TIMEOUT=0; TOTAL=0
+PASS=0; FAIL=0; BLOCKED=0; TIMEOUT=0; TOTAL=0; SERVEDEAD=0
 : > "$WORK/failures.txt"
 
 for t in $TESTS; do
@@ -83,6 +83,22 @@ for t in $TESTS; do
   fi
   # psql prefixes server errors as `psql:/path/file.sql:12: ERROR: ...`, so
   # matching only a leading ERROR would count every failure as a pass.
+  # A dead server produces no ERROR lines, so silence would look like success.
+  # Treat connection loss and an unresponsive process as failure.
+  if grep -qE 'connection to server|could not connect|server closed the connection|terminating connection' "$out"; then
+    echo "CONNLOST $t"
+    echo "CONNLOST $t" >> "$WORK/failures.txt"
+    FAIL=$((FAIL+1))
+    SERVEDEAD=1
+    continue
+  fi
+  if ! pgrep -x rustgres >/dev/null 2>&1; then
+    echo "SERVERDIED before $t"
+    echo "SERVERDIED $t" >> "$WORK/failures.txt"
+    FAIL=$((FAIL+1))
+    SERVEDEAD=1
+    continue
+  fi
   nerr=$(grep -cE '^(psql:.*: )?(ERROR|FATAL):' "$out")
   if [ "$nerr" -eq 0 ]; then
     # An empty result set is not a pass: the script must have produced output.
@@ -101,6 +117,9 @@ for t in $TESTS; do
   fi
 done
 
+if [ "${SERVEDEAD:-0}" = "1" ]; then
+  echo "WARNING: the server died during the run; remaining groups are not passes"
+fi
 {
   echo "TOTAL=$TOTAL"
   echo "PASS=$PASS"
