@@ -835,3 +835,42 @@ fn window_functions_project_the_right_column_count() {
         "SELECT 3 | [[Some(\"a\"), Some(\"1\"), Some(\"1\")], [Some(\"a\"), Some(\"2\"), Some(\"2\")], [Some(\"b\"), Some(\"3\"), Some(\"1\")]]"
     );
 }
+
+#[test]
+fn unknown_column_errors_even_on_an_empty_table() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE ec (v int);");
+    // Per-row evaluation would never run on an empty table, which used to make
+    // this silently succeed. PostgreSQL reports it at plan time.
+    let stmts = crate::parser::parse("SELECT nope FROM ec;").unwrap();
+    let err = match td.ex.execute(&stmts[0], &td.db) {
+        Ok(_) => panic!("expected an error for an unknown column"),
+        Err(e) => e,
+    };
+    assert!(err.contains("does not exist"), "unexpected message: {err}");
+    // A valid column still works.
+    let tags = td.exec("SELECT v FROM ec;");
+    assert_eq!(tags[0], "SELECT 0 | []");
+}
+
+#[test]
+fn introspection_catalogs_answer_like_postgres() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE intro (id int NOT NULL, name text);");
+    // pg_class joined to pg_namespace, schema-qualified, as ORM tools do.
+    let tags = td.exec(
+        "SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'r' AND n.nspname = 'public' ORDER BY c.relname;",
+    );
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"intro\")]]");
+    // information_schema.columns with type and nullability.
+    let tags = td.exec(
+        "SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_name = 'intro' ORDER BY ordinal_position;",
+    );
+    assert_eq!(
+        tags[0],
+        "SELECT 2 | [[Some(\"id\"), Some(\"integer\"), Some(\"NO\")], [Some(\"name\"), Some(\"text\"), Some(\"YES\")]]"
+    );
+    // pg_tables.
+    let tags = td.exec("SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = 'public' ORDER BY tablename;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"intro\")]]");
+}

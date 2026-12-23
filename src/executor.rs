@@ -2916,6 +2916,20 @@ impl Executor {
                     })
                     .collect();
                 // Row-at-a-time eval against the merged rows.
+                // Resolve every projected column up front, so a bad column is
+                // reported even when the table yields no rows.
+                if let Some(tc) = table_cols.as_deref() {
+                    for (item, _) in &items {
+                        if let SelectItem::Expr { expr, .. } = item {
+                            if !is_aggregate_expr(expr) {
+                                validate_columns(expr, tc)?;
+                            }
+                        }
+                    }
+                    if let Some(w) = &where_resolved {
+                        validate_columns(w, tc)?;
+                    }
+                }
                 let mut out = Vec::with_capacity(rows.len());
                 for vals in rows.iter() {
                     let mut row = Vec::with_capacity(items.len());
@@ -3071,6 +3085,19 @@ impl Executor {
                         (SelectItem::Wildcard, _) => unreachable!(),
                     })
                     .collect();
+                // Resolve every projected column up front: per-row evaluation
+                // would not run at all on an empty table, so a bad column
+                // would silently succeed there (PostgreSQL reports it when the
+                // query is planned).
+                if let Some(tc) = table_cols.as_deref() {
+                    for (item, _) in &items {
+                        if let SelectItem::Expr { expr, .. } = item {
+                            if !is_aggregate_expr(expr) {
+                                validate_columns(expr, tc)?;
+                            }
+                        }
+                    }
+                }
                 // Window functions: computed over the full filtered row set.
                 let (win_names, win_values) = self.compute_window_fns(&items, table_cols.as_deref().unwrap_or(&[]), &rows)?;
                 let has_window = !win_names.is_empty();
@@ -3927,6 +3954,43 @@ fn dedup_rows(rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
 
 // Index keys: NULLs are excluded from B-tree indexes (Postgres default:
 // NULLs are not equal to anything, kept out of unique enforcement).
+
+/// Validate that every column reference in `expr` resolves against `cols`,
+/// using the same rules eval applies. Called before a scan so a bad column is
+/// reported even when the table has no rows (PostgreSQL reports it at plan
+/// time; deferring to per-row evaluation made the error disappear on an empty
+/// table, silently returning success).
+fn is_aggregate_expr(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Function { name, .. }
+            if matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max")
+    ) || matches!(e, Expr::DistinctAgg { .. } | Expr::FilterAgg { .. } | Expr::WindowFn { .. })
+}
+
+fn validate_columns(expr: &Expr, cols: &[(String, DataType, Option<Expr>)]) -> Result<(), String> {
+    let mut err: Option<String> = None;
+    for_each_column(expr, &mut |name| {
+        if err.is_some() {
+            return;
+        }
+        let exact = cols.iter().any(|(n, _, _)| n == name);
+        if exact {
+            return;
+        }
+        let short = name.rsplit('.').next().unwrap_or(name);
+        let loose = cols
+            .iter()
+            .any(|(n, _, _)| n.rsplit('.').next().unwrap_or(n) == short);
+        if !loose {
+            err = Some(format!("column \"{name}\" does not exist"));
+        }
+    });
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
 
 /// Does any subquery in this statement reference one of `prefixes`?
 fn select_needs_correlation(sel: &Select, prefixes: &[String]) -> bool {

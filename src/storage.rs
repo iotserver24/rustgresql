@@ -267,7 +267,13 @@ impl Storage {
     /// (`IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = ...)`),
     /// so returning nothing would make every guard take the wrong branch.
     pub fn catalog(&self, name: &str) -> Option<Table> {
-        let lower = name.to_lowercase();
+        // Schema-qualified names (pg_catalog.pg_class, information_schema
+        // .columns) resolve to the same synthesized rows as the bare name.
+        let full = name.to_lowercase();
+        let lower = match full.rsplit_once('.') {
+            Some((_, bare)) => bare.to_string(),
+            None => full,
+        };
         let (cols, rows): (Vec<(&str, &str)>, Vec<Vec<Value>>) = match lower.as_str() {
             "pg_constraint" => {
                 let mut rows = Vec::new();
@@ -314,6 +320,150 @@ impl Storage {
                     rows,
                 )
             }
+            // pg_attribute: one row per column. Introspection tools (drizzle-kit,
+            // Prisma) join this to pg_class to describe a table.
+            "pg_attribute" => {
+                let mut rows = Vec::new();
+                for (tname, t) in &self.tables {
+                    for (i, (cname, cty, _)) in t.columns.iter().enumerate() {
+                        rows.push(vec![
+                            Value::Int(oid_of(tname)),
+                            Value::Text(cname.clone()),
+                            Value::Int((i + 1) as i64),
+                            Value::Int(type_oid(cty)),
+                            Value::Bool(false), // attnotnull: derived separately
+                            Value::Bool(false), // attisdropped
+                            Value::Int(0),      // attndims
+                        ]);
+                    }
+                }
+                (
+                    vec![
+                        ("attrelid", "int4"),
+                        ("attname", "text"),
+                        ("attnum", "int2"),
+                        ("atttypid", "int4"),
+                        ("attnotnull", "bool"),
+                        ("attisdropped", "bool"),
+                        ("attndims", "int2"),
+                    ],
+                    rows,
+                )
+            }
+            // pg_index: one row per index.
+            "pg_index" => {
+                let mut rows = Vec::new();
+                for t in self.tables.values() {
+                    for (iname, idx) in &t.indexes {
+                        rows.push(vec![
+                            Value::Int(oid_of(iname)),
+                            Value::Int(oid_of(&t.name)),
+                            Value::Bool(idx.unique),
+                            Value::Bool(true), // indisvalid
+                        ]);
+                    }
+                }
+                (
+                    vec![
+                        ("indexrelid", "int4"),
+                        ("indrelid", "int4"),
+                        ("indisunique", "bool"),
+                        ("indisvalid", "bool"),
+                    ],
+                    rows,
+                )
+            }
+            // pg_tables: the view every ORM lists tables through.
+            "pg_tables" => {
+                let rows: Vec<Vec<Value>> = self
+                    .tables
+                    .keys()
+                    .map(|t| {
+                        vec![
+                            Value::Text("public".into()),
+                            Value::Text(t.clone()),
+                            Value::Text("postgres".into()),
+                        ]
+                    })
+                    .collect();
+                (
+                    vec![("schemaname", "text"), ("tablename", "text"), ("tableowner", "text")],
+                    rows,
+                )
+            }
+            // information_schema.columns: the standard introspection view.
+            "columns" => {
+                let mut rows = Vec::new();
+                for (tname, t) in &self.tables {
+                    for (i, (cname, cty, _)) in t.columns.iter().enumerate() {
+                        let not_null = self
+                            .not_null
+                            .get(tname)
+                            .map(|s| s.contains(cname))
+                            .unwrap_or(false);
+                        let (data_type, udt, max_len) = pg_type_names(cty);
+                        rows.push(vec![
+                            Value::Text("test".into()),               // table_catalog
+                            Value::Text("public".into()),             // table_schema
+                            Value::Text(tname.clone()),               // table_name
+                            Value::Text(cname.clone()),               // column_name
+                            Value::Int((i + 1) as i64),               // ordinal_position
+                            Value::Null,                              // column_default
+                            Value::Text(if not_null { "NO" } else { "YES" }.into()),
+                            Value::Text(data_type),
+                            Value::Text(udt),
+                            max_len.map(Value::Int).unwrap_or(Value::Null),
+                            Value::Text("NO".into()),                 // is_identity
+                            Value::Text("NEVER".into()),              // is_generated
+                        ]);
+                    }
+                }
+                (
+                    vec![
+                        ("table_catalog", "text"),
+                        ("table_schema", "text"),
+                        ("table_name", "text"),
+                        ("column_name", "text"),
+                        ("ordinal_position", "int4"),
+                        ("column_default", "text"),
+                        ("is_nullable", "text"),
+                        ("data_type", "text"),
+                        ("udt_name", "text"),
+                        ("character_maximum_length", "int4"),
+                        ("is_identity", "text"),
+                        ("is_generated", "text"),
+                    ],
+                    rows,
+                )
+            }
+            // information_schema.tables: the other half of introspection.
+            "tables" => {
+                let rows: Vec<Vec<Value>> = self
+                    .tables
+                    .keys()
+                    .map(|t| {
+                        vec![
+                            Value::Text("test".into()),
+                            Value::Text("public".into()),
+                            Value::Text(t.clone()),
+                            Value::Text("BASE TABLE".into()),
+                        ]
+                    })
+                    .collect();
+                (
+                    vec![
+                        ("table_catalog", "text"),
+                        ("table_schema", "text"),
+                        ("table_name", "text"),
+                        ("table_type", "text"),
+                    ],
+                    rows,
+                )
+            }
+            "pg_database" => (
+                vec![("datname", "text"), ("oid", "int4")],
+                vec![vec![Value::Text("test".into()), Value::Int(oid_of("test"))]],
+            ),
             "pg_namespace" => (
                 vec![("nspname", "text"), ("oid", "int4")],
                 vec![vec![Value::Text("public".into()), Value::Int(oid_of("public"))]],
@@ -343,6 +493,41 @@ impl Storage {
 
 /// Stable synthetic oid for a catalog object name (catalogs only need
 /// referential consistency between pg_class and pg_namespace).
+/// Real pg_type oids for the types we support, so introspection tools see
+/// the same type identity PostgreSQL reports.
+fn type_oid(ty: &DataType) -> i64 {
+    match ty {
+        DataType::Bool => 16,
+        DataType::Int => 23,
+        DataType::BigInt => 20,
+        DataType::Real => 700,
+        DataType::Double => 701,
+        DataType::Numeric => 1700,
+        DataType::Text => 25,
+        DataType::Uuid => 2950,
+        DataType::Jsonb => 3802,
+        DataType::TimestampTz => 1184,
+    }
+}
+
+/// (data_type, udt_name, character_maximum_length) for information_schema.
+fn pg_type_names(ty: &DataType) -> (String, String, Option<i64>) {
+    match ty {
+        DataType::Bool => ("boolean".into(), "bool".into(), None),
+        DataType::Int => ("integer".into(), "int4".into(), None),
+        DataType::BigInt => ("bigint".into(), "int8".into(), None),
+        DataType::Real => ("real".into(), "float4".into(), None),
+        DataType::Double => ("double precision".into(), "float8".into(), None),
+        DataType::Numeric => ("numeric".into(), "numeric".into(), None),
+        DataType::Text => ("text".into(), "text".into(), None),
+        DataType::Uuid => ("uuid".into(), "uuid".into(), None),
+        DataType::Jsonb => ("jsonb".into(), "jsonb".into(), None),
+        DataType::TimestampTz => {
+            ("timestamp with time zone".into(), "timestamptz".into(), None)
+        }
+    }
+}
+
 fn oid_of(name: &str) -> i64 {
     let mut h: i64 = 5381;
     for b in name.bytes() {

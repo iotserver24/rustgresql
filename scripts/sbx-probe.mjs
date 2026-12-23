@@ -40,8 +40,9 @@ $RG -c "CREATE TABLE wf (g text, v int); INSERT INTO wf VALUES ('a',1),('a',2),(
 $PG -c "CREATE TABLE wf (g text, v int); INSERT INTO wf VALUES ('a',1),('a',2),('b',3);" >/dev/null 2>&1
 $RG -c "CREATE TABLE hv (g text, v int); INSERT INTO hv VALUES ('a',1),('a',2),('b',5),('c',1);" >/dev/null 2>&1
 $PG -c "CREATE TABLE hv (g text, v int); INSERT INTO hv VALUES ('a',1),('a',2),('b',5),('c',1);" >/dev/null 2>&1
-run "SELECT t.v, u.w FROM (VALUES (1), (2)) AS t(v) JOIN (VALUES (1), (3)) AS u(w) ON t.v = u.w"
-run "SELECT count(*) FROM (VALUES (1), (2), (3)) AS t(v) WHERE v > 1"
+run "SELECT 1 / 0"
+run "SELECT missing_col FROM information_schema.tables"
+run "SELECT * FROM no_such_table"
 echo ALL_DONE`;
 await sbx.files.write('/home/user/probe.sh', script);
 await sbx.commands.run('chmod +x /home/user/probe.sh', 15000);

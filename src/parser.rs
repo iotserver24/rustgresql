@@ -1485,13 +1485,27 @@ impl Parser {
         Ok(FromItem::Subquery(body, alias))
     }
 
+    /// Table name, possibly schema-qualified: pg_catalog.pg_class,
+    /// information_schema.columns. The dotted form is preserved so the
+    /// catalog lookup can tell which schema is meant.
+    fn parse_table_name(&mut self) -> Result<String, String> {
+        let mut name = self.parse_ident()?;
+        while self.peek() == Token::Symbol('.') {
+            self.next();
+            name = format!("{name}.{}", self.parse_ident()?);
+        }
+        Ok(name)
+    }
+
     fn parse_from_item(&mut self) -> Result<FromItem, String> {
         let mut left = if self.eat_symbol('(') {
             let item = self.parse_from_paren_item()?;
             item
         } else {
-            let name = self.parse_ident()?;
-            let alias = if matches!(self.peek(), Token::Ident(s) if !is_reserved(&s)) {
+            let name = self.parse_table_name()?;
+            let alias = if self.eat_keyword("as") {
+                Some(self.parse_ident()?)
+            } else if matches!(self.peek(), Token::Ident(s) if !is_reserved(&s)) {
                 Some(self.parse_ident()?)
             } else {
                 None
@@ -1521,7 +1535,7 @@ impl Parser {
                 let inner = self.parse_from_paren_item()?;
                 inner
             } else {
-                let name = self.parse_ident()?;
+                let name = self.parse_table_name()?;
                 let alias = if self.eat_keyword("as") {
                     Some(self.parse_ident()?)
                 } else if matches!(self.peek(), Token::Ident(s) if !is_reserved(&s)) {
