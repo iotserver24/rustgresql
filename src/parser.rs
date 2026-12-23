@@ -418,10 +418,11 @@ impl Parser {
             self.expect_keyword("not")?;
             self.expect_keyword("exists")?;
         }
-        let _name = self.parse_ident()?;
+        let unique = self.eat_keyword("unique");
+        let name = self.parse_ident()?;
         self.expect_keyword("on")?;
         // possibly schema-qualified table name
-        let _table = self.parse_ident()?;
+        let table = self.parse_ident()?;
         if self.eat_symbol('.') {
             self.parse_ident()?;
         }
@@ -429,22 +430,22 @@ impl Parser {
         if self.eat_keyword("using") {
             self.next();
         }
-        if self.eat_symbol('(') {
-            let mut depth = 1;
-            while depth > 0 {
-                match self.next() {
-                    Token::Symbol('(') => depth += 1,
-                    Token::Symbol(')') => depth -= 1,
-                    Token::Eof => return Err("unterminated index columns".into()),
-                    _ => {}
-                }
+        self.expect_symbol('(')?;
+        // single-column indexes (v1): take the first column, skip the rest
+        let column = self.parse_ident()?;
+        loop {
+            match self.next() {
+                Token::Symbol(',') => { self.parse_ident()?; }
+                Token::Symbol(')') => break,
+                Token::Eof => return Err("unterminated index columns".into()),
+                _ => {}
             }
         }
-        // optional WHERE clause
+        // optional WHERE clause (partial index) — parsed, not yet supported
         if self.eat_keyword("where") {
             self.parse_expr(0)?;
         }
-        Ok(Statement::NoOp("DO".into()))
+        Ok(Statement::CreateIndex { name, table, column, unique })
     }
 
     fn parse_alter_table(&mut self) -> Result<Statement, String> {

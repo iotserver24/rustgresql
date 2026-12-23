@@ -20,6 +20,57 @@ pub struct Table {
     pub columns: Vec<(String, DataType, Option<crate::ast::Expr>)>, // (name, type, default)
     pub rows: Vec<Row>,
     pub next_oid: i64, // synthetic oid for INSERT tags
+    /// Secondary indexes: name -> (column, key -> row positions, unique).
+    /// The map is ordered, so range scans and ORDER BY come free.
+    pub indexes: std::collections::BTreeMap<String, Index>,
+}
+
+/// One index over a single column. Keys are normalized Values (None = NULL,
+/// excluded from unique enforcement per Postgres default); each key maps
+/// to the positions of live rows holding it (duplicates allowed unless unique).
+#[derive(Debug, Clone)]
+pub struct Index {
+    pub column: String,
+    pub unique: bool,
+    /// key -> row positions (into table.rows, maintained on mutation)
+    pub map: std::collections::BTreeMap<Option<Value>, Vec<usize>>,
+}
+
+impl Index {
+    /// Equality lookup: row positions for one key (NULL key matches nothing).
+    pub fn lookup(&self, key: &Value) -> Vec<usize> {
+        match normalize(key.clone()) {
+            None => Vec::new(),
+            Some(k) => self.map.get(&Some(k)).cloned().unwrap_or_default(),
+        }
+    }
+
+    /// Range scan: rows with key in [lo, hi] (either side open).
+    pub fn range(&self, lo: Option<&Value>, hi: Option<&Value>) -> Vec<usize> {
+        use std::collections::Bound::*;
+        let l = match lo {
+            Some(v) => match normalize(v.clone()) {
+                Some(k) => Included(Some(k)),
+                None => return Vec::new(),
+            },
+            None => Unbounded,
+        };
+        let h = match hi {
+            Some(v) => match normalize(v.clone()) {
+                Some(k) => Included(Some(k)),
+                None => return Vec::new(),
+            },
+            None => Unbounded,
+        };
+        self.map.range((l, h)).flat_map(|(_, v)| v.iter().copied()).collect()
+    }
+}
+
+fn normalize(v: Value) -> Option<Value> {
+    match v {
+        Value::Null => None,
+        other => Some(other),
+    }
 }
 
 impl Table {

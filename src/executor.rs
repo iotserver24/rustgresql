@@ -6,7 +6,7 @@
 //! xmax is 0 or belongs to an uncommitted/aborted txn.
 
 use crate::ast::*;
-use crate::storage::{Db, Row, Table};
+use crate::storage::{Db, Index, Row, Table};
 use std::collections::HashMap;
 
 /// A completed statement result, ready to be encoded for the wire.
@@ -152,6 +152,9 @@ impl Executor {
                 Ok(QueryResult::empty("ROLLBACK"))
             }
             Statement::CreateTable(ct) => self.create_table(ct, db),
+            Statement::CreateIndex { name, table, column, unique } => {
+                self.create_index(name, table, column, *unique, db)
+            }
             Statement::AlterTable(at) => self.alter_table(at, db),
             Statement::InsertSelect(iss) => self.insert_select(iss, db),
             Statement::DropTable { name, if_exists } => self.drop_table(name, *if_exists, db),
@@ -227,6 +230,7 @@ impl Executor {
                                 .map(|v| Row { xmin: 0, xmax: 0, values: v })
                                 .collect(),
                             next_oid: 1,
+                            indexes: std::collections::BTreeMap::new(),
                         },
                     ));
                 }
@@ -314,6 +318,7 @@ impl Executor {
                     .collect(),
                 rows: Vec::new(),
                 next_oid: 1,
+                indexes: std::collections::BTreeMap::new(),
             },
         );
         Ok(QueryResult::empty("CREATE TABLE"))
@@ -398,6 +403,7 @@ impl Executor {
             let oid = table.next_oid;
             table.next_oid += 1;
             table.rows.push(Row { xmin: txn, xmax: 0, values });
+            Self::index_insert(table, table.rows.len() - 1)?;
             count += 1;
         }
         Ok(QueryResult::empty(&format!("INSERT 0 {count}")))
@@ -566,6 +572,103 @@ impl Executor {
             }
             other => other.clone(),
         })
+    }
+
+    fn create_index(
+        &mut self,
+        name: &str,
+        table: &str,
+        column: &str,
+        unique: bool,
+        db: &Db,
+    ) -> Result<QueryResult, String> {
+        let mut st = crate::storage::lock(db);
+        let t = st
+            .get_table_mut(table)
+            .ok_or_else(|| format!("relation \"{table}\" does not exist"))?;
+        if t.indexes.contains_key(name) {
+            return Err(format!("relation \"{name}\" already exists"));
+        }
+        let ci = t
+            .column_index(column)
+            .ok_or_else(|| format!("column \"{column}\" does not exist"))?;
+        let mut map = std::collections::BTreeMap::new();
+        for (ri, row) in t.rows.iter().enumerate() {
+            let key = match normalize_key(row.values[ci].clone()) {
+                Some(k) => k,
+                None => continue, // NULLs not indexed (Postgres default)
+            };
+            let entry = map.entry(Some(key)).or_insert_with(Vec::new);
+            if unique && !entry.is_empty() {
+                return Err(format!(
+                    "could not create unique index \"{name}\" — duplicate key value violates unique constraint"
+                ));
+            }
+            entry.push(ri);
+        }
+        t.indexes.insert(
+            name.to_string(),
+            Index { column: column.to_string(), unique, map },
+        );
+        Ok(QueryResult::empty("CREATE INDEX"))
+    }
+
+    /// Maintain all indexes of a table after a row insert at position `ri`.
+    /// Enforces unique constraints at insert time (like Postgres does on
+    /// every INSERT, not just at CREATE INDEX).
+    fn index_insert(t: &mut Table, ri: usize) -> Result<(), String> {
+        let updates: Vec<(String, Option<Value>)> = t
+            .indexes
+            .values()
+            .map(|idx| {
+                let ci = t.column_index(&idx.column).unwrap();
+                (idx.column.clone(), normalize_key(t.rows[ri].values[ci].clone()))
+            })
+            .collect();
+        for (iname, idx) in t.indexes.iter_mut() {
+            let key = updates
+                .iter()
+                .find(|(c, _)| *c == idx.column)
+                .and_then(|(_, k)| k.clone());
+            if let Some(k) = key {
+                if idx.unique && idx.map.get(&Some(k.clone())).is_some_and(|v| !v.is_empty()) {
+                    return Err(format!(
+                        "duplicate key value violates unique constraint \"{iname}\""
+                    ));
+                }
+                idx.map.entry(Some(k)).or_default().push(ri);
+            }
+        }
+        Ok(())
+    }
+
+    /// Rebuild all indexes of a table (positions shift after delete).
+    fn index_rebuild(t: &mut Table) {
+        let col_vals: Vec<(String, Vec<Value>)> = t
+            .indexes
+            .keys()
+            .map(|c| {
+                let ci = t.column_index(c).unwrap();
+                (c.clone(), t.rows.iter().map(|r| r.values[ci].clone()).collect())
+            })
+            .collect();
+        let uniques: Vec<(String, bool)> = t
+            .indexes
+            .iter()
+            .map(|(n, i)| (n.clone(), i.unique))
+            .collect();
+        t.indexes.clear();
+        for (name, unique) in uniques {
+            let (_, vals) = col_vals.iter().find(|(c, _)| c == &name).unwrap();
+            let mut map = std::collections::BTreeMap::new();
+            for (ri, v) in vals.iter().enumerate() {
+                if let Some(k) = normalize_key(v.clone()) {
+                    map.entry(Some(k)).or_insert_with(Vec::new).push(ri);
+                }
+            }
+            let col_name = name.clone();
+            t.indexes.insert(name, Index { column: col_name, unique, map });
+        }
     }
 
     /// Resolve uncorrelated IN (SELECT ...) into IN (value list) by running
@@ -740,6 +843,7 @@ impl Executor {
                         .map(|v| Row { xmin: 0, xmax: 0, values: v })
                         .collect(),
                     next_oid: 1,
+                    indexes: std::collections::BTreeMap::new(),
                 },
             ));
         }
@@ -760,27 +864,74 @@ impl Executor {
                 .map(|(_, t)| t.clone())
                 .or_else(|| session_ctes.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone()))
         };
-        let table_cols = sel
-            .from
-            .as_ref()
-            .and_then(|t| cte_lookup(t).or_else(|| st.get_table(t).cloned()))
-            .map(|t| t.columns.clone());
+        let table_cols: Option<Vec<(String, DataType, Option<Expr>)>> = match &sel.from {
+            Some(tname) => match cte_lookup(tname) {
+                Some(t) => Some(t.columns.clone()),
+                None => st.get_table(tname).map(|t| t.columns.clone()),
+            },
+            None => None,
+        };
 
         // 1+2 combined: filter on BORROWED rows (no clone), then clone only
-        // survivors. Materializing the full table just to filter it was the
-        // scan-path hot spot.
-        let (col_names, col_types, rows): (Vec<String>, Vec<String>, Vec<Vec<Value>>) =
-            match &sel.from {
-                Some(tname) => {
-                    let table = match cte_lookup(tname) {
-                        Some(t) => t,
-                        None => st
-                            .get_table(tname)
-                            .cloned()
-                            .ok_or_else(|| format!("relation \"{tname}\" does not exist"))?,
-                    };
-                    let table_cols_ref = table.columns.clone();
-                    let mut rows: Vec<Vec<Value>> = Vec::new();
+        // survivors. The table itself is borrowed (cloned only if a CTE —
+        // CTEs are owned by this statement; real tables are behind the lock).
+        enum Source<'a> {
+            Owned(Table),
+            Borrowed(&'a Table),
+        }
+        impl<'a> std::ops::Deref for Source<'a> {
+            type Target = Table;
+            fn deref(&self) -> &Table {
+                match self {
+                    Source::Owned(t) => t,
+                    Source::Borrowed(t) => t,
+                }
+            }
+        }
+        let src: Source = match &sel.from {
+            Some(tname) => match cte_lookup(tname) {
+                Some(t) => Source::Owned(t),
+                None => match st.get_table(tname) {
+                    Some(t) => Source::Borrowed(t),
+                    None => return Err(format!("relation \"{tname}\" does not exist")),
+                },
+            },
+            None => Source::Owned(Table {
+                name: String::new(),
+                columns: Vec::new(),
+                rows: Vec::new(),
+                next_oid: 1,
+                indexes: std::collections::BTreeMap::new(),
+            }),
+        };
+        let table: &Table = &src;
+
+        // Fast path: bare `SELECT count(*) FROM t [WHERE ...]` — count
+        // matching rows without cloning any row values (the generic path
+        // clones every survivor just to count it; PG never does).
+        if sel.from.is_some()
+            && sel.order_by.is_empty()
+            && sel.limit.is_none()
+            && sel.offset.is_none()
+            && sel.items.len() == 1
+            && matches!(&sel.items[0], SelectItem::Expr { expr: Expr::Function { name, arg }, .. } if name == "count" && matches!(&**arg, Expr::Star))
+        {
+            let table_cols_ref = table.columns.clone();
+            let mut n: i64 = 0;
+            match where_resolved.as_ref().and_then(|w| plan_index_scan(w, table)) {
+                Some((idxs, exact)) => {
+                    for ri in idxs {
+                        let r = &table.rows[ri];
+                        if !self.session.visible(r) {
+                            continue;
+                        }
+                        if !exact && !matches!(eval(where_resolved.as_ref().unwrap(), Some(&table_cols_ref), Some(&r.values)), Ok(Value::Bool(true))) {
+                            continue;
+                        }
+                        n += 1;
+                    }
+                }
+                None => {
                     for r in &table.rows {
                         if !self.session.visible(r) {
                             continue;
@@ -790,7 +941,63 @@ impl Executor {
                                 continue;
                             }
                         }
-                        rows.push(r.values.clone());
+                        n += 1;
+                    }
+                }
+            }
+            return Ok(QueryResult {
+                columns: vec![("count".into(), "int8".into())],
+                rows: vec![vec![Some(n.to_string())]],
+                tag: format!("SELECT {n}"),
+            });
+        }
+
+        // 1+2 combined: filter on BORROWED rows (no clone), then clone only
+        // survivors. Materializing the full table just to filter it was the
+        // scan-path hot spot.
+        let (col_names, col_types, rows): (Vec<String>, Vec<String>, Vec<Vec<Value>>) =
+            match &sel.from {
+                Some(_) => {
+                    let table_cols_ref = table.columns.clone();
+                    let mut rows: Vec<Vec<Value>> = Vec::new();
+
+                    // Planner: try an index scan for simple predicates on an
+                    // indexed column. Falls back to a seq scan otherwise.
+                    let index_rows: Option<(Vec<usize>, bool)> = where_resolved
+                        .as_ref()
+                        .and_then(|w| plan_index_scan(w, table));
+                    match index_rows {
+                        Some((idxs, exact)) => {
+                            for ri in idxs {
+                                let r = &table.rows[ri];
+                                if !self.session.visible(r) {
+                                    continue;
+                                }
+                                // Residual check only if the index applied
+                                // just part of WHERE.
+                                if !exact {
+                                    if let Some(w) = &where_resolved {
+                                        if !matches!(eval(w, Some(&table_cols_ref), Some(&r.values)), Ok(Value::Bool(true))) {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                rows.push(r.values.clone());
+                            }
+                        }
+                        None => {
+                            for r in &table.rows {
+                                if !self.session.visible(r) {
+                                    continue;
+                                }
+                                if let Some(w) = &where_resolved {
+                                    if !matches!(eval(w, Some(&table_cols_ref), Some(&r.values)), Ok(Value::Bool(true))) {
+                                        continue;
+                                    }
+                                }
+                                rows.push(r.values.clone());
+                            }
+                        }
                     }
                     (Vec::new(), Vec::new(), rows)
                 }
@@ -824,8 +1031,12 @@ impl Executor {
         let mut rows = rows;
         if sel.from.is_none() {
             if let Some(w) = &where_resolved {
+                let tc: Option<&[(String, DataType, Option<Expr>)]> = match &table_cols {
+                    Some(v) => Some(v.as_slice()),
+                    None => None,
+                };
                 rows.retain(|vals| {
-                    matches!(eval(w, table_cols.as_deref(), Some(vals)), Ok(Value::Bool(true)))
+                    matches!(eval(w, tc, Some(vals)), Ok(Value::Bool(true)))
                 });
             }
         }
@@ -864,12 +1075,12 @@ impl Executor {
         // 3. ORDER BY on full table rows — column indexes resolved ONCE
         // per query, not per row.
         if !sel.order_by.is_empty() {
-            let cols = table_cols.clone();
             let key_idx: Vec<Option<usize>> = sel
                 .order_by
                 .iter()
-                .map(|(col, _)| {
-                    cols.as_ref().and_then(|c| c.iter().position(|(n, _, _)| n == col))
+                .map(|(col, _)| match &table_cols {
+                    Some(c) => c.iter().position(|(n, _, _)| n == col),
+                    None => None,
                 })
                 .collect();
             let asc_flags: Vec<bool> = sel.order_by.iter().map(|(_, a)| *a).collect();
@@ -906,11 +1117,17 @@ impl Executor {
             rows
         };
 
-        // 6. Projection last.
+        // 6. Projection last (table borrowed; only CTEs are owned).
         match &sel.from {
             Some(tname) => {
-                let table = cte_lookup(tname)
-                    .unwrap_or_else(|| st.get_table(tname).cloned().unwrap());
+                let src2: Source = match cte_lookup(tname) {
+                    Some(t) => Source::Owned(t),
+                    None => match st.get_table(tname) {
+                        Some(t) => Source::Borrowed(t),
+                        None => return Err(format!("relation \"{tname}\" does not exist")),
+                    },
+                };
+                let table: &Table = &src2;
                 let mut items: Vec<(SelectItem, Option<usize>)> = Vec::new();
                 for item in &sel.items {
                     match item {
@@ -1052,7 +1269,8 @@ impl Executor {
         let snapshots = st.open_snapshots();
         let t = st.get_table_mut(table).unwrap();
         let mut count = 0;
-        for row in t.rows.iter_mut() {
+        let mut deleted: Vec<usize> = Vec::new();
+        for (idx, row) in t.rows.iter_mut().enumerate() {
             let visible = vis.visible(row);
             let matches = match &where_resolved {
                 Some(w) => matches!(eval(w, Some(&cols), Some(&row.values)), Ok(Value::Bool(true))),
@@ -1061,7 +1279,13 @@ impl Executor {
             if visible && matches {
                 row.xmax = txn;
                 count += 1;
+                deleted.push(idx);
             }
+        }
+        // Index maintenance: deleting rows invalidates their positions, so
+        // rebuild every index of the table (cheap at these sizes, exact).
+        if !deleted.is_empty() {
+            Self::index_rebuild(t);
         }
         Ok(QueryResult::empty(&format!("DELETE {count}")))
     }
@@ -1202,7 +1426,20 @@ impl Executor {
             new_rows.push(Row { xmin: txn, xmax: 0, values: new_vals });
             count += 1;
         }
+        let base = t.rows.len();
         t.rows.extend(new_rows);
+        // HOT-style: only rebuild indexes if any indexed column was touched.
+        let indexed_touched = t
+            .indexes
+            .keys()
+            .any(|c| assignments.iter().any(|(col, _)| col == c));
+        if indexed_touched {
+            Self::index_rebuild(t);
+        } else {
+            for i in base..t.rows.len() {
+                Self::index_insert(t, i)?;
+            }
+        }
         Ok(QueryResult::empty(&format!("UPDATE {count}")))
     }
 }
@@ -1214,6 +1451,15 @@ impl Value {
             Value::Int(i) => *i,
             _ => 0,
         }
+    }
+}
+
+/// Index keys: NULLs are excluded from B-tree indexes (Postgres default:
+/// NULLs are not equal to anything, kept out of unique enforcement).
+fn normalize_key(v: Value) -> Option<Value> {
+    match v {
+        Value::Null => None,
+        other => Some(other),
     }
 }
 
@@ -1814,4 +2060,120 @@ fn infer_type(v: &Value) -> String {
 
 fn pg_type(t: &DataType) -> String {
     t.name().to_string()
+}
+
+/// Planner: if WHERE is (or contains, conjunctively) a simple predicate on an
+/// indexed column, return candidate row positions from that index plus a flag
+/// telling whether the index provably applied EVERY conjunct (whole WHERE
+/// consumed exactly — caller may skip the residual re-check).
+/// Handles: col = lit, col < / <= / > / >= lit, and AND-chains of these,
+/// merging all bounds on the indexed column into one range.
+/// Non-matching predicates remain as residual checks at the call site.
+fn plan_index_scan(w: &Expr, table: &Table) -> Option<(Vec<usize>, bool)> {
+    let mut conjuncts: Vec<&Expr> = Vec::new();
+    fn flatten<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+        match e {
+            Expr::Binary { left, op: BinOp::And, right } => {
+                flatten(left, out);
+                flatten(right, out);
+            }
+            other => out.push(other),
+        }
+    }
+    flatten(w, &mut conjuncts);
+
+    // lit_below/lit_above are exact only for integers and text; for other
+    // types the shifted bound is approximate and needs the residual check.
+    fn exact_shift(v: &Value) -> bool {
+        matches!(v, Value::Int(_) | Value::Text(_))
+    }
+
+    for idx in table.indexes.values() {
+        let mut lo: Option<Value> = None;
+        let mut hi: Option<Value> = None;
+        let mut consumed = 0usize;
+        let mut exact = true;
+        for c in &conjuncts {
+            let (col, op, lit) = match c {
+                Expr::Binary { left, op, right } => match (&**left, &**right) {
+                    (Expr::Column(cn), Expr::Literal(v)) => (cn, op, v),
+                    (Expr::Literal(v), Expr::Column(cn)) => (cn, op, v),
+                    _ => { exact = false; continue; }
+                },
+                _ => { exact = false; continue; }
+            };
+            if *col != idx.column {
+                exact = false;
+                continue;
+            }
+            // Bounds use shifted literals (exclusive -> inclusive) so a plain
+            // inclusive BTreeMap range works; exactness tracked per-op.
+            match op {
+                BinOp::Eq => {
+                    lo = Some(lit.clone());
+                    hi = Some(lit.clone());
+                    consumed += 1;
+                }
+                BinOp::Ge => {
+                    let better = lo.as_ref().map_or(true, |cur| cmp_values(lit.clone(), cur.clone()) != std::cmp::Ordering::Less);
+                    if better { lo = Some(lit.clone()); }
+                    consumed += 1;
+                }
+                BinOp::Gt => {
+                    let shifted = lit_above(lit);
+                    let better = lo.as_ref().map_or(true, |cur| cmp_values(shifted.clone(), cur.clone()) != std::cmp::Ordering::Less);
+                    if better { lo = Some(shifted); }
+                    if !exact_shift(lit) { exact = false; }
+                    consumed += 1;
+                }
+                BinOp::Le => {
+                    let better = hi.as_ref().map_or(true, |cur| cmp_values(lit.clone(), cur.clone()) != std::cmp::Ordering::Greater);
+                    if better { hi = Some(lit.clone()); }
+                    consumed += 1;
+                }
+                BinOp::Lt => {
+                    let shifted = lit_below(lit);
+                    let better = hi.as_ref().map_or(true, |cur| cmp_values(shifted.clone(), cur.clone()) != std::cmp::Ordering::Greater);
+                    if better { hi = Some(shifted); }
+                    if !exact_shift(lit) { exact = false; }
+                    consumed += 1;
+                }
+                _ => exact = false,
+            }
+        }
+        if consumed > 0 {
+            let candidates = idx.range(lo.as_ref(), hi.as_ref());
+            return Some((candidates, exact && consumed == conjuncts.len()));
+        }
+    }
+    None
+}
+
+/// Exclusive upper bound helper for col < lit.
+fn lit_below(v: &Value) -> Value {
+    match v {
+        Value::Int(i) => Value::Int(i - 1),
+        Value::Float(f) => Value::Float(f - f64::EPSILON),
+        Value::Text(s) => {
+            let mut b = s.clone();
+            b.pop();
+            b.push('\u{10FFFF}');
+            Value::Text(b)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Inclusive lower bound helper for col > lit.
+fn lit_above(v: &Value) -> Value {
+    match v {
+        Value::Int(i) => Value::Int(i + 1),
+        Value::Float(f) => Value::Float(f + f64::EPSILON),
+        Value::Text(s) => {
+            let mut b = s.clone();
+            b.push('\0');
+            Value::Text(b)
+        }
+        other => other.clone(),
+    }
 }
