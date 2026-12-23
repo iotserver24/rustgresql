@@ -17,7 +17,7 @@ and are never edited.
 | Suite | Result |
 |---|---|
 | PostgreSQL 18 official regression (`src/test/regress`) | **PASS 5 / FAIL 220 / BLOCKED 5 / TIMEOUT 1** (231 groups) |
-| Differential suite vs live PostgreSQL 18 | **91 / 91 cases match** |
+| Differential suite vs live PostgreSQL 18 | **93 / 93 cases match** |
 | Application migrations (real Drizzle schema) | **61 / 61 pass** |
 | Unit tests | **52 / 52 pass** |
 
@@ -46,11 +46,14 @@ than guesswork, plus a harness flaw:
 | Planned column index exceeding a row's width | index-out-of-bounds panic | returns NULL |
 | Scalar subquery returning zero columns | panic indexing `columns[0]` | returns NULL |
 | Harness counted a dead server as passes | reported 111/231 falsely | connection-loss and dead-process now FAIL + warning |
+| `cmp_values` returned `Equal` across different types | intransitive ordering; Rust's sort aborts the process | total order: different kinds ordered by kind |
+| `SELECT *` inside an aggregate query | `unreachable!()` panic | contributes a name instead |
 
-Remaining known stability gap: one pathological group exhausts the sandbox's
-4 GB memory cap (`memory allocation failed`), aborting the process. The run
-therefore still ends early and later groups are reported as failures, never as
-passes.
+Remaining known stability gap: the run still ends early — the server dies late
+in the suite (currently around group 40 of the order, losing the remaining ~63
+groups to connection loss, which are correctly reported as FAIL). Fixing this is
+the single highest-value next step, because those 63 groups have never actually
+been executed and their true state is unknown.
 
 ## Remaining work, quantified
 
