@@ -1464,7 +1464,43 @@ impl Parser {
                     Token::Ident(k) => k,
                     t => format!("{t:?}"),
                 };
-                actions.push(AlterAction::Unsupported { sql: name.to_uppercase() });
+                // ATTACH/DETACH PARTITION and ENABLE/DISABLE TRIGGER are
+                // accepted: they change partitioning metadata that this
+                // engine now models, or trigger state it does not gate on.
+                if name == "attach" && self.eat_keyword("partition") {
+                    let child = self.parse_table_name()?;
+                    self.expect_keyword("for")?;
+                    self.expect_keyword("values")?;
+                    let bound = if self.eat_keyword("from") {
+                        self.expect_symbol('(')?;
+                        let st_i = self.pos;
+                        self.skip_parens()?;
+                        let lo = split_bound_list(&self.tokens_to_text(st_i, self.pos - 1));
+                        self.expect_keyword("to")?;
+                        self.expect_symbol('(')?;
+                        let st_i = self.pos;
+                        self.skip_parens()?;
+                        let hi = split_bound_list(&self.tokens_to_text(st_i, self.pos - 1));
+                        PartitionBound::Range { lo, hi }
+                    } else if self.eat_keyword("in") {
+                        self.expect_symbol('(')?;
+                        let st_i = self.pos;
+                        self.skip_parens()?;
+                        PartitionBound::List(split_bound_list(&self.tokens_to_text(st_i, self.pos - 1)))
+                    } else if self.eat_keyword("default") {
+                        PartitionBound::Default
+                    } else {
+                        return Err("expected FOR VALUES after ATTACH PARTITION".into());
+                    };
+                    actions.push(AlterAction::AttachPartition { child, bound });
+                } else if name == "detach" && self.eat_keyword("partition") {
+                    let child = self.parse_table_name()?;
+                    actions.push(AlterAction::DetachPartition { child });
+                } else if name == "enable" || name == "disable" {
+                    // no trigger gating, so the statement is a no-op
+                } else {
+                    actions.push(AlterAction::Unsupported { sql: name.to_uppercase() });
+                }
             }
             if self.eat_symbol(',') {
                 continue;
@@ -2569,6 +2605,15 @@ impl Parser {
             }
             Token::QuotedIdent(s) => Expr::Column(s),
             Token::Param(n) => Expr::Param(n as usize),
+            Token::Symbol('$') => {
+                // $name (psql-style) is a client-side variable; at the server
+                // it is reported the way PostgreSQL reports a missing param.
+                if let Token::Ident(name) = self.peek() {
+                    self.next();
+                    return Err(format!("there is no parameter ${name} in this query"));
+                }
+                return Err("there is no parameter $ in this query".into());
+            }
             t => return Err(format!("unexpected token in expression: {t:?}")),
         };
 

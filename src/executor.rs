@@ -967,6 +967,19 @@ impl Executor {
                     }
                     st.constraints.remove(name);
                 }
+                // ATTACH PARTITION registers an existing table as a child.
+                AlterAction::AttachPartition { child, bound } => {
+                    let mut st = crate::storage::lock(db);
+                    if st.get_table(child).is_none() {
+                        return Err(format!("relation \"{child}\" does not exist"));
+                    }
+                    st.partition_of
+                        .insert(child.clone(), (at.table.clone(), bound.clone()));
+                }
+                AlterAction::DetachPartition { child } => {
+                    let mut st = crate::storage::lock(db);
+                    st.partition_of.remove(child);
+                }
                 AlterAction::Unsupported { sql } => {
                     return Err(format!("ALTER TABLE {sql} is not supported"));
                 }

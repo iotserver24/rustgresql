@@ -67,6 +67,10 @@ pub enum AlterAction {
     SetNotNull { column: String, not_null: bool },
     /// DROP COLUMN [IF EXISTS] name
     DropColumn { column: String, if_exists: bool },
+    /// ALTER TABLE parent ATTACH PARTITION child FOR VALUES ...
+    AttachPartition { child: String, bound: crate::ast::PartitionBound },
+    /// ALTER TABLE parent DETACH PARTITION child
+    DetachPartition { child: String },
     /// DROP CONSTRAINT [IF EXISTS] name
     DropConstraint { name: String, if_exists: bool },
     /// Anything we parse but cannot apply (ENABLE TRIGGER, OWNER TO, ...).

@@ -317,6 +317,10 @@ impl Storage {
                         Value::Int(oid_of(t)),
                         Value::Int(oid_of("public")),
                         Value::Text("r".to_string()),
+                        Value::Int(0),    // reltoastrelid
+                        Value::Int(0),    // relfilenode
+                        Value::Bool(false), // relrowsecurity
+                        Value::Bool(true),  // relispopulated
                     ]);
                 }
                 for v in self.views.keys() {
@@ -325,6 +329,10 @@ impl Storage {
                         Value::Int(oid_of(v)),
                         Value::Int(oid_of("public")),
                         Value::Text("v".to_string()),
+                        Value::Int(0),
+                        Value::Int(0),
+                        Value::Bool(false),
+                        Value::Bool(true),
                     ]);
                 }
                 // Sequences are pg_class entries with relkind 'S'.
@@ -334,6 +342,10 @@ impl Storage {
                         Value::Int(oid_of(s)),
                         Value::Int(oid_of("public")),
                         Value::Text("S".to_string()),
+                        Value::Int(0),
+                        Value::Int(0),
+                        Value::Bool(false),
+                        Value::Bool(true),
                     ]);
                 }
                 // Index names live in pg_class too (relkind 'i').
@@ -344,11 +356,24 @@ impl Storage {
                             Value::Int(oid_of(idx)),
                             Value::Int(oid_of("public")),
                             Value::Text("i".to_string()),
+                            Value::Int(0),
+                            Value::Int(0),
+                            Value::Bool(false),
+                            Value::Bool(true),
                         ]);
                     }
                 }
                 (
-                    vec![("relname", "text"), ("oid", "int4"), ("relnamespace", "int4"), ("relkind", "text")],
+                    vec![
+                        ("relname", "text"),
+                        ("oid", "int4"),
+                        ("relnamespace", "int4"),
+                        ("relkind", "text"),
+                        ("reltoastrelid", "int4"),
+                        ("relfilenode", "int4"),
+                        ("relrowsecurity", "bool"),
+                        ("relispopulated", "bool"),
+                    ],
                     rows,
                 )
             }
@@ -492,6 +517,43 @@ impl Storage {
                     rows,
                 )
             }
+            // pg_init_privs: the catalog holding initial ACLs. Empty is the
+            // honest answer (no default privileges are created), but the
+            // relation must exist for tools that probe it.
+            "pg_init_privs" => (
+                vec![
+                    ("objoid", "int4"),
+                    ("classoid", "int4"),
+                    ("objsubid", "int4"),
+                    ("privtype", "text"),
+                    ("initprivs", "text"),
+                ],
+                Vec::new(),
+            ),
+            // pg_depend / pg_shdepend: object dependency tracking. Nothing is
+            // recorded, but the relations must resolve.
+            "pg_depend" => (
+                vec![
+                    ("classid", "int4"),
+                    ("objid", "int4"),
+                    ("objsubid", "int4"),
+                    ("refclassid", "int4"),
+                    ("refobjid", "int4"),
+                    ("deptype", "text"),
+                ],
+                Vec::new(),
+            ),
+            "pg_shdepend" => (
+                vec![
+                    ("dbid", "int4"),
+                    ("classid", "int4"),
+                    ("objid", "int4"),
+                    ("refclassid", "int4"),
+                    ("refobjid", "int4"),
+                    ("deptype", "text"),
+                ],
+                Vec::new(),
+            ),
             "pg_database" => (
                 vec![("datname", "text"), ("oid", "int4")],
                 vec![vec![Value::Text("test".into()), Value::Int(oid_of("test"))]],

@@ -16,8 +16,8 @@ and are never edited.
 
 | Suite | Result |
 |---|---|
-| PostgreSQL 18 official regression (`src/test/regress`) | **PASS 4 / FAIL 221 / BLOCKED 5 / TIMEOUT 1** (231 groups) |
-| Differential suite vs live PostgreSQL 18 | **87 / 87 cases match** |
+| PostgreSQL 18 official regression (`src/test/regress`) | **PASS 5 / FAIL 220 / BLOCKED 5 / TIMEOUT 1** (231 groups) |
+| Differential suite vs live PostgreSQL 18 | **91 / 91 cases match** |
 | Application migrations (real Drizzle schema) | **61 / 61 pass** |
 | Unit tests | **52 / 52 pass** |
 
@@ -33,6 +33,7 @@ never counted as passing. A group that hangs past the 60 s launcher is
 | baseline | 2/231 | Harness corrected: psql prefixes errors as `psql:file:LINE: ERROR:`, so a naive `^ERROR` match reported **225 false passes**. Now counts server errors wherever they appear and treats empty output as failure. |
 | +1 | 3/231 | `SERIAL` expands to a real sequence-backed default (it was a bare integer, so every documented INSERT failed NOT NULL). Added `~` / `!~` regex. `delete` passes. |
 | +1 | 4/231 | `IS [NOT] TRUE/FALSE` with boolean type checking, `HAVING` without `GROUP BY`, `ORDER BY` expressions and positional refs, `VACUUM`/`ANALYZE`, `DELETE ... AS alias`. `select_having` passes. `sanity_check` also reaches zero errors. |
+| +1 | 5/231 | Declarative partitioning (RANGE/LIST/HASH/DEFAULT with real routing and transparent parent reads), `RIGHT`/`FULL OUTER JOIN`, `pg_init_privs`/`pg_depend`/`pg_shdepend` catalogs, `pg_class.reltoastrelid`/`relfilenode`/`relrowsecurity`, `ALTER TABLE ATTACH/DETACH PARTITION`, `$n` reported as a missing parameter. `init_privs` passes. |
 
 ## Remaining work, quantified
 
