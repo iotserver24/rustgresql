@@ -177,6 +177,9 @@ pub struct Storage {
     /// Constraint name -> (table, constraint). Names are unique per database
     /// like Postgres.
     pub constraints: HashMap<String, (String, Constraint)>,
+    /// NOT NULL columns, per table. Kept beside `tables` rather than in the
+    /// column tuple so existing column handling is untouched.
+    pub not_null: HashMap<String, std::collections::HashSet<String>>,
     pub next_txn: u64,
     /// Sessions inside an explicit transaction (they hold a fixed snapshot
     /// and may still need old row versions).

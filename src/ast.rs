@@ -37,6 +37,8 @@ pub struct ColumnDef {
     pub name: String,
     pub ty: DataType,
     pub default: Option<Expr>,
+    /// NOT NULL / PRIMARY KEY: a NULL value is rejected on write.
+    pub not_null: bool,
 }
 
 #[derive(Debug, Clone)]

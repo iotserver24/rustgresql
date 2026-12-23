@@ -427,3 +427,111 @@ DELETE FROM dl WHERE v % 2 = 0;
 SELECT v FROM dl ORDER BY v;
 DELETE FROM dl;
 SELECT count(*) FROM dl;
+
+---
+
+-- Column type round-trip: bool, bigint, real, double, text, numeric, uuid
+CREATE TABLE tg (b boolean, i bigint, r real, d double precision, s text, n numeric);
+INSERT INTO tg VALUES (true, 9000000000, 1.5, 2.25, 'hi', 10.50);
+SELECT b, i, r, d, s, n FROM tg;
+INSERT INTO tg (b) VALUES ('yes');
+SELECT count(*) FROM tg;
+
+---
+
+-- Date/time literals: date arithmetic and comparisons
+CREATE TABLE dt (d date);
+INSERT INTO dt VALUES ('2020-01-15'), ('2021-06-30');
+SELECT d FROM dt ORDER BY d;
+SELECT count(*) FROM dt WHERE d > '2020-06-01';
+
+---
+
+-- CHECK constraints: reject on insert, accept on pass, and on update
+CREATE TABLE ck (v int CHECK (v > 0));
+INSERT INTO ck VALUES (5);
+INSERT INTO ck VALUES (-1);
+SELECT v FROM ck;
+UPDATE ck SET v = -5 WHERE v = 5;
+SELECT v FROM ck;
+
+---
+
+-- NOT NULL enforcement
+CREATE TABLE nn (v int NOT NULL);
+INSERT INTO nn VALUES (1);
+INSERT INTO nn VALUES (NULL);
+SELECT count(*) FROM nn;
+
+---
+
+-- PRIMARY KEY uniqueness and NULL rejection
+CREATE TABLE pk (id int PRIMARY KEY, v text);
+INSERT INTO pk VALUES (1, 'a');
+INSERT INTO pk VALUES (1, 'b');
+INSERT INTO pk VALUES (NULL, 'c');
+SELECT * FROM pk;
+
+---
+
+-- Self-referential FK and ON DELETE CASCADE
+CREATE TABLE node (id int PRIMARY KEY, parent int REFERENCES node(id) ON DELETE CASCADE);
+INSERT INTO node VALUES (1, NULL), (2, 1), (3, 2);
+SELECT count(*) FROM node;
+DELETE FROM node WHERE id = 1;
+SELECT count(*) FROM node;
+
+---
+
+-- ON DELETE SET NULL
+CREATE TABLE sp (id int PRIMARY KEY);
+CREATE TABLE sc (id int, pid int REFERENCES sp(id) ON DELETE SET NULL);
+INSERT INTO sp VALUES (1);
+INSERT INTO sc VALUES (10, 1);
+DELETE FROM sp WHERE id = 1;
+SELECT id, pid FROM sc;
+
+---
+
+-- INSERT ... SELECT round-trip
+CREATE TABLE src (v int);
+INSERT INTO src VALUES (1), (2), (3);
+CREATE TABLE dst (v int);
+INSERT INTO dst SELECT v * 10 FROM src WHERE v > 1;
+SELECT v FROM dst ORDER BY v;
+
+---
+
+-- NULLIF / COALESCE / GREATEST / LEAST chains
+SELECT COALESCE(NULL, NULL, 'fallback');
+SELECT NULLIF(5, 5), NULLIF(5, 6);
+SELECT GREATEST(1, 5, 3), LEAST(1, 5, 3);
+
+---
+
+-- Text casting and concatenation
+SELECT 'a' || 'b' || 'c';
+SELECT 1 || 'x';
+SELECT CAST(42 AS text), CAST('42' AS int);
+SELECT upper('MiXeD'), length(''), length(NULL);
+
+---
+
+-- Subquery in WHERE with IN / NOT IN and NULL handling
+CREATE TABLE si (v int);
+INSERT INTO si VALUES (1), (2), (3), (NULL);
+SELECT count(*) FROM si WHERE v IN (1, 3);
+SELECT count(*) FROM si WHERE v NOT IN (1, 3);
+
+---
+
+-- Correlated subquery in SELECT list
+CREATE TABLE co (id int, v int);
+INSERT INTO co VALUES (1, 100), (2, 200), (3, 300);
+SELECT id, (SELECT max(x.v) FROM co x WHERE x.id <= co.id) FROM co ORDER BY id;
+SELECT id, (SELECT count(*) FROM co x WHERE x.v > co.v) AS bigger FROM co ORDER BY id;
+
+---
+
+-- Nested subquery three levels deep
+SELECT v FROM (SELECT v FROM (SELECT v FROM si WHERE v IS NOT NULL) t1 WHERE v > 1) t2 ORDER BY v;

@@ -485,15 +485,20 @@ impl Parser {
             // UNIQUE/PRIMARY KEY/CHECK, then keep going.
             let mut default = None;
             let mut pending_cname: Option<String> = None;
+            let mut not_null = false;
             loop {
                 if self.eat_keyword("not") {
                     self.expect_keyword("null")?;
+                    // NOT NULL used to be parsed and thrown away, so the
+                    // column accepted NULLs.
+                    not_null = true;
                 } else if self.eat_keyword("primary") {
                     self.expect_keyword("key")?;
                     if self.eat_symbol('(') {
                         self.skip_parens()?;
                     }
-                    // Column-level PRIMARY KEY implies UNIQUE.
+                    // PRIMARY KEY implies NOT NULL as well as UNIQUE.
+                    not_null = true;
                     autoname += 1;
                     let cname = pending_cname.take()
                         .unwrap_or_else(|| format!("{name}_{col}_pkey{autoname}"));
@@ -588,7 +593,7 @@ impl Parser {
                     break;
                 }
             }
-            columns.push(ColumnDef { name: col, ty, default });
+            columns.push(ColumnDef { name: col, ty, default, not_null });
             if self.eat_symbol(',') {
                 continue;
             }
@@ -756,7 +761,7 @@ impl Parser {
                         if_not_exists = true;
                     }
                     actions.push(AlterAction::AddColumn {
-                        column: ColumnDef { name: col, ty, default },
+                        column: ColumnDef { name: col, ty, default, not_null: false },
                         if_not_exists: ine,
                     });
                 }

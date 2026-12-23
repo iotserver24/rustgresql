@@ -592,6 +592,25 @@ impl Executor {
         // must exist and the FK/UNIQUE definition is stored under a name so
         // later writes are checked (previously inline constraints were
         // parsed and silently dropped).
+        // NOT NULL is a column property, recorded per table.
+        let mut nn: std::collections::HashSet<String> = ct
+            .columns
+            .iter()
+            .filter(|c| c.not_null)
+            .map(|c| c.name.clone())
+            .collect();
+        // PRIMARY KEY implies NOT NULL; a plain UNIQUE constraint does not
+        // (NULLs are allowed and never conflict).
+        for (cname, def) in &ct.constraints {
+            if let ConstraintDef::Unique { columns } = def {
+                if cname.contains("pkey") || cname.contains("primary") {
+                    nn.extend(columns.iter().cloned());
+                }
+            }
+        }
+        if !nn.is_empty() {
+            st.not_null.insert(ct.name.clone(), nn);
+        }
         for (cname, def) in &ct.constraints {
             if st.constraints.contains_key(cname) {
                 return Err(format!("constraint \"{cname}\" already exists"));
@@ -925,6 +944,7 @@ impl Executor {
         // a later CREATE TABLE can declare the same names (migrations rely on
         // this — 0059 drops and recreates a table with identical constraints).
         st.constraints.retain(|_, (owner, _)| owner != name);
+        st.not_null.remove(name);
         // Triggers and indexes on the table go with it too.
         st.triggers.retain(|_, t| t.table != name);
         // Views that referenced it would now be dangling; Postgres requires a
@@ -964,6 +984,9 @@ impl Executor {
                 }
             }
         }
+        // NOT NULL columns for this table (empty when none are declared).
+        let nn_cols: std::collections::HashSet<String> =
+            st.not_null.get(&ins.table).cloned().unwrap_or_default();
         let table = st
             .get_table_mut(&ins.table)
             .ok_or_else(|| format!("relation \"{}\" does not exist", ins.table))?;
@@ -1005,14 +1028,35 @@ impl Executor {
                     values[*idx] = coerce(v, &table.columns[*idx].1)?;
                 }
                 table.next_oid += 1;
+                // NOT NULL is enforced before the row lands.
+                for (i, (cname, _, _)) in table_cols.iter().enumerate() {
+                    if matches!(values[i], Value::Null) && nn_cols.contains(cname) {
+                        return Err(format!(
+                            "null value in column \"{cname}\" violates not-null constraint"
+                        ));
+                    }
+                }
                 // Stored UNIQUE / FOREIGN KEY constraints are enforced here,
                 // before the row lands (Postgres checks on write, so a
                 // constraint that is only recorded would be a lie).
+                // Rows added earlier in this statement must be visible to the
+                // UNIQUE check and to self-referential FK lookups, so the
+                // snapshot is rebuilt per row rather than taken once.
+                let live_rows: Vec<Row> = if cons.iter().any(|(_, o, c)| {
+                    o == &ins.table
+                        && matches!(c, crate::storage::Constraint::ForeignKey { ref_table, .. } if ref_table == &ins.table)
+                }) || cons.iter().any(|(_, o, c)| {
+                    o == &ins.table && matches!(c, crate::storage::Constraint::Unique { .. })
+                }) {
+                    table.rows.clone()
+                } else {
+                    own_rows.clone()
+                };
                 Self::check_constraints(
                     &cons,
                     &ins.table,
                     &table_cols,
-                    &own_rows,
+                    &live_rows,
                     &cons_refs,
                     &values,
                 )?;
@@ -1358,9 +1402,17 @@ impl Executor {
                             None => continue,
                         }
                     };
-                    let found = rrows
+                    let mut found = rrows
                         .iter()
                         .any(|r: &Vec<Value>| rcis.iter().zip(&key).all(|(&ci, k)| &r[ci] == k));
+                    // Self-referential FK: a parent inserted earlier in THIS
+                    // statement is not in the pre-statement snapshot, so the
+                    // rows already added by this INSERT must be consulted.
+                    if !found && ref_table == table {
+                        found = own_rows
+                            .iter()
+                            .any(|r: &Row| rcis.iter().zip(&key).all(|(&ci, k)| &r.values[ci] == k));
+                    }
                     if !found {
                         return Err(format!(
                             "insert or update on table \"{table}\" violates foreign key constraint \"{cname}\""
@@ -3036,26 +3088,78 @@ impl Executor {
         parent_keys: &[Vec<Value>],
         db: &Db,
     ) -> Result<usize, String> {
-        let mut st = crate::storage::lock(db);
-        let t = st
-            .get_table_mut(child_table)
-            .ok_or_else(|| format!("relation \"{child_table}\" does not exist"))?;
-        let cis: Vec<usize> = child_cols
-            .iter()
-            .map(|c| t.column_index(c).ok_or_else(|| format!("column \"{c}\" does not exist")))
-            .collect::<Result<_, _>>()?;
-        let mut n = 0;
-        for row in t.rows.iter_mut() {
-            if row.xmax != 0 {
-                continue;
+        // Collect the deleted rows' whole values: grandchildren may reference
+        // them, and their own ON DELETE action has to run too (a one-level
+        // cascade leaves orphans behind).
+        let (mut n, deleted_rows): (usize, Vec<Vec<Value>>) = {
+            let mut st = crate::storage::lock(db);
+            let t = st
+                .get_table_mut(child_table)
+                .ok_or_else(|| format!("relation \"{child_table}\" does not exist"))?;
+            let cis: Vec<usize> = child_cols
+                .iter()
+                .map(|c| t.column_index(c).ok_or_else(|| format!("column \"{c}\" does not exist")))
+                .collect::<Result<_, _>>()?;
+            let mut n = 0;
+            let mut gone: Vec<Vec<Value>> = Vec::new();
+            for row in t.rows.iter_mut() {
+                if row.xmax != 0 {
+                    continue;
+                }
+                let key: Vec<Value> = cis.iter().map(|&i| row.values[i].clone()).collect();
+                if parent_keys.iter().any(|pk| pk == &key) {
+                    row.xmax = self.session.txn.unwrap_or(0);
+                    gone.push(row.values.clone());
+                    n += 1;
+                }
             }
-            let key: Vec<Value> = cis.iter().map(|&i| row.values[i].clone()).collect();
-            if parent_keys.iter().any(|pk| pk == &key) {
-                row.xmax = self.session.txn.unwrap_or(0);
-                n += 1;
+            Self::index_rebuild(t);
+            (n, gone)
+        };
+        if deleted_rows.is_empty() {
+            return Ok(n);
+        }
+        // Recurse: constraints whose ref_table is this child table.
+        let specs: Vec<(String, Vec<String>, Option<String>, Vec<Vec<Value>>)> = {
+            let st = crate::storage::lock(db);
+            let mut out = Vec::new();
+            for (_, (owner, c)) in st.constraints.iter() {
+                if let crate::storage::Constraint::ForeignKey {
+                    columns, ref_table, ref_columns, on_delete,
+                } = c
+                {
+                    if ref_table != child_table {
+                        continue;
+                    }
+                    let Some(ct) = st.get_table(child_table) else { continue };
+                    let rcis: Vec<usize> = if ref_columns.is_empty() {
+                        vec![0]
+                    } else {
+                        match ref_columns.iter().map(|c| ct.column_index(c)).collect() {
+                            Some(v) => v,
+                            None => continue,
+                        }
+                    };
+                    let keys: Vec<Vec<Value>> = deleted_rows
+                        .iter()
+                        .map(|vals| rcis.iter().map(|&i| vals[i].clone()).collect())
+                        .collect();
+                    out.push((owner.clone(), columns.clone(), on_delete.clone(), keys));
+                }
+            }
+            out
+        };
+        for (grandchild, gcols, action, gkeys) in &specs {
+            match action.as_deref() {
+                Some("cascade") => {
+                    n += self.delete_children_by_reference(grandchild, gcols, gkeys, db)?;
+                }
+                Some("set null") => {
+                    self.null_children_by_reference(grandchild, gcols, gkeys, db)?;
+                }
+                _ => {}
             }
         }
-        Self::index_rebuild(t);
         Ok(n)
     }
 
@@ -3138,6 +3242,9 @@ impl Executor {
         let txn = self.session.txn.unwrap_or_else(|| panic!("no txn"));
         let cols = st.get_table(table).map(|t| t.columns.clone());
         let cols = cols.ok_or_else(|| format!("relation \"{table}\" does not exist"))?;
+        // NOT NULL columns for this table (enforced on the post-update row).
+        let upd_not_null: std::collections::HashSet<String> =
+            st.not_null.get(table).cloned().unwrap_or_default();
         // Constraint snapshot for UPDATE enforcement: the updated values must
         // keep UNIQUE keys unique and FK keys resolvable (checked before any
         // row is modified, so a violation leaves the statement atomic).
@@ -3280,6 +3387,13 @@ impl Executor {
                 for (i, v) in &staged {
                     after[*i] = v.clone();
                 }
+                for (i, (cname, _, _)) in cols.iter().enumerate() {
+                    if matches!(after[i], Value::Null) && upd_not_null.contains(cname) {
+                        return Err(format!(
+                            "null value in column \"{cname}\" violates not-null constraint"
+                        ));
+                    }
+                }
                 let survivors: Vec<Vec<Value>> = t
                     .rows
                     .iter()
@@ -3388,6 +3502,13 @@ impl Executor {
                 for (i, v) in &staged {
                     after[*i] = v.clone();
                 }
+                for (i, (cname, _, _)) in cols.iter().enumerate() {
+                    if matches!(after[i], Value::Null) && upd_not_null.contains(cname) {
+                        return Err(format!(
+                            "null value in column \"{cname}\" violates not-null constraint"
+                        ));
+                    }
+                }
                 let pre = row.values.clone();
                 let survivors: Vec<Vec<Value>> = all_live_before
                     .iter()
@@ -3416,6 +3537,13 @@ impl Executor {
             // from the survivor set, mirroring the index-scan path). The
             // survivor snapshot must be taken before this row is marked —
             // `row` is inside the mutable t.rows borrow.
+            for (i, (cname, _, _)) in cols.iter().enumerate() {
+                if matches!(new_vals[i], Value::Null) && upd_not_null.contains(cname) {
+                    return Err(format!(
+                        "null value in column \"{cname}\" violates not-null constraint"
+                    ));
+                }
+            }
             let pre_values = row.values.clone();
             let mut survivors: Vec<Vec<Value>> = all_live_before
                 .iter()
