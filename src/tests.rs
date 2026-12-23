@@ -110,7 +110,7 @@ fn snapshot_isolation_between_sessions() {
     td.exec("CREATE TABLE t (a int);");
     td.exec("INSERT INTO t VALUES (1);");
 
-    // Session A opens a transaction; session B inserts and commits.
+    // Session A opens a transaction; session B inserts (autocommit).
     let mut a = Executor::new();
     let begin = parser::parse("BEGIN;").unwrap();
     a.execute(&begin[0], &td.db).unwrap();
@@ -118,11 +118,7 @@ fn snapshot_isolation_between_sessions() {
     let ins = parser::parse("INSERT INTO t VALUES (9);").unwrap();
     b.execute(&ins[0], &td.db).unwrap();
 
-    // A must not see B's uncommitted... (B is in autocommit: it committed
-    // immediately). A's snapshot was taken at BEGIN, so the new row is
-    // invisible until A's next statement... in READ COMMITTED it WOULD be
-    // visible; we implemented txn snapshot reuse (repeatable read style),
-    // so A sees only the original row.
+    // A's snapshot was taken at BEGIN: B's new row invisible to A.
     let sel = parser::parse("SELECT a FROM t;").unwrap();
     let r = a.execute(&sel[0], &td.db).unwrap();
     assert_eq!(r.rows.len(), 1, "snapshot isolation: {:?}", r.rows);
@@ -187,7 +183,6 @@ fn new_types_and_defaults() {
     );
     let tags = td.exec("INSERT INTO events (n) VALUES (1);");
     assert_eq!(tags[0], "INSERT 0 1 | []");
-    // defaults filled in; uuid is a valid uuid string, ts is UTC form
     let tags = td.exec("SELECT id, meta, at FROM events;");
     assert!(tags[0].contains("Some(\"{}\")"), "{:?}", tags[0]);
     assert!(tags[0].contains("+00\""), "{:?}", tags[0]);
@@ -203,7 +198,7 @@ fn timestamptz_parsing() {
     td.exec("CREATE TABLE t (at timestamptz);");
     td.exec("INSERT INTO t VALUES ('2026-12-23 10:30:00+02'), ('2026-12-23T08:30:00Z');");
     let tags = td.exec("SELECT at FROM t ORDER BY at;");
-    // both normalize to UTC: 08:30 and 08:30... wait: 10:30+02 = 08:30 UTC, 08:30Z = 08:30 UTC — equal
+    // both normalize to UTC 08:30
     assert_eq!(
         tags[0],
         "SELECT 2 | [[Some(\"2026-12-23 08:30:00.000+00\")], [Some(\"2026-12-23 08:30:00.000+00\")]]"
@@ -222,7 +217,6 @@ fn alter_table_add_column() {
         tags[0],
         "SELECT 2 | [[Some(\"1\"), Some(\"x\")], [Some(\"2\"), Some(\"x\")]]"
     );
-    // new inserts also get the default
     td.exec("INSERT INTO t (a) VALUES (3);");
     let tags = td.exec("SELECT b FROM t WHERE a = 3;");
     assert_eq!(tags[0], "SELECT 1 | [[Some(\"x\")]]");
@@ -235,7 +229,37 @@ fn uuid_type_validation() {
     td.exec("INSERT INTO t VALUES ('550e8400-e29b-41d4-a716-446655440000');");
     let tags = td.exec("SELECT id FROM t;");
     assert_eq!(tags[0], "SELECT 1 | [[Some(\"550e8400-e29b-41d4-a716-446655440000\")]]");
-    // invalid uuid rejected
     let stmts = parser::parse("INSERT INTO t VALUES ('nope');").unwrap();
     assert!(td.ex.execute(&stmts[0], &td.db).is_err());
+}
+
+#[test]
+fn case_parse_probe() {
+    // probe increasingly complex forms to find the exact failure
+    for (i, sql) in [
+        "SELECT CASE WHEN 1 <= 2 THEN 250 ELSE 9 END;",
+        "SELECT CASE WHEN p <= 2 THEN 250 END FROM s;",
+        "SELECT CASE WHEN p <= 2 THEN 250 WHEN p <= 5 THEN 350 END FROM s;",
+        "SELECT CASE WHEN p <= 2 THEN 250 ELSE LEAST(p, 9) END FROM s;",
+        "SELECT CASE WHEN p <= 2 THEN 250 ELSE LEAST(GREATEST(p * 3, 1200), 2500) END FROM s;",
+    ].iter().enumerate() {
+        match parser::parse(sql) {
+            Ok(_) => println!("probe {} OK", i),
+            Err(e) => println!("probe {} FAIL: {}", i, e),
+        }
+    }
+}
+
+#[test]
+fn case_execution_updates() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE s (p int, a bool);");
+    td.exec("INSERT INTO s VALUES (10, true), (200, true), (400, false);");
+    let tags = td.exec(
+        "UPDATE s SET p = CASE WHEN p <= 15 THEN 250 WHEN p <= 50 THEN 350 WHEN p <= 120 THEN 500 WHEN p <= 300 THEN 800 ELSE LEAST(GREATEST(p * 3, 1200), 2500) END WHERE a = true;",
+    );
+    assert_eq!(tags[0], "UPDATE 2 | []");
+    let r = td.exec("SELECT p FROM s ORDER BY p;");
+    // 10 -> 250 (p <= 15), 200 -> 800 (p <= 300), 400 untouched
+    assert_eq!(r[0], "SELECT 3 | [[Some(\"250\")], [Some(\"400\")], [Some(\"800\")]]");
 }

@@ -42,6 +42,26 @@ impl Parser {
             false
         }
     }
+
+    /// Skip tokens through the closing paren of an already-consumed '(',
+    /// handling nesting; errors on EOF (never loops forever).
+    fn skip_parens(&mut self) -> Result<(), String> {
+        let mut depth = 1i32;
+        loop {
+            match self.next() {
+                Token::Symbol('(') => depth += 1,
+                Token::Symbol(')') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                }
+                Token::Eof => return Err("unterminated parenthesis".into()),
+                _ => {}
+            }
+        }
+    }
+
     fn expect_keyword(&mut self, kw: &str) -> Result<(), String> {
         if self.eat_keyword(kw) {
             Ok(())
@@ -93,9 +113,22 @@ impl Parser {
                 // CREATE [UNIQUE] INDEX / CREATE TRIGGER / CREATE FUNCTION etc
                 let save = self.pos;
                 self.next();
-                if self.eat_keyword("unique") {}
+                self.eat_keyword("unique");
                 if self.eat_keyword("index") {
                     return self.parse_create_index();
+                }
+                if self.eat_keyword("function")
+                    || self.eat_keyword("trigger")
+                    || self.eat_keyword("view")
+                    || self.eat_keyword("type")
+                    || self.eat_keyword("extension")
+                    || self.eat_keyword("policy")
+                {
+                    // skip to end (handles $$ bodies via the DollarQuoted token)
+                    while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
+                        self.next();
+                    }
+                    return Ok(Statement::NoOp("DO".into()));
                 }
                 self.pos = save;
                 self.parse_create()
@@ -180,9 +213,7 @@ impl Parser {
         };
         // strip type modifiers like varchar(255), numeric(10,2)
         if self.eat_symbol('(') {
-            while !self.eat_symbol(')') {
-                self.next();
-            }
+            self.skip_parens()?;
         }
         Ok(ty)
     }
@@ -240,15 +271,11 @@ impl Parser {
                 } else if self.eat_keyword("primary") {
                     self.expect_keyword("key")?;
                     if self.eat_symbol('(') {
-                        while !self.eat_symbol(')') {
-                            self.next();
-                        }
+                        self.skip_parens()?;
                     }
                 } else if self.eat_keyword("unique") {
                     if self.eat_symbol('(') {
-                        while !self.eat_symbol(')') {
-                            self.next();
-                        }
+                        self.skip_parens()?;
                     }
                 } else if self.eat_keyword("default") {
                     default = Some(self.parse_default_expr()?);
@@ -260,9 +287,7 @@ impl Parser {
                         self.next();
                     }
                     if self.eat_symbol('(') {
-                        while !self.eat_symbol(')') {
-                            self.next();
-                        }
+                        self.skip_parens()?;
                     }
                     // ON DELETE/UPDATE actions
                     while self.eat_keyword("on") {
@@ -280,9 +305,7 @@ impl Parser {
                     }
                 } else if self.eat_keyword("check") {
                     self.expect_symbol('(')?;
-                    while !self.eat_symbol(')') {
-                        self.next();
-                    }
+                    self.skip_parens()?;
                 } else if self.eat_keyword("constraint") {
                     // CONSTRAINT <name> <constraint...> — skip the name, then
                     // keep looping so the following UNIQUE/PRIMARY/... is consumed
@@ -420,9 +443,7 @@ impl Parser {
                                 self.next();
                             }
                             if self.eat_symbol('(') {
-                                while !self.eat_symbol(')') {
-                                    self.next();
-                                }
+                                self.skip_parens()?;
                             }
                             while self.eat_keyword("on") {
                                 self.next();
@@ -448,7 +469,11 @@ impl Parser {
                 // other actions (ALTER COLUMN, DROP COLUMN, ENABLE, ...)
                 self.next();
                 self.skip_to_action_boundary();
-                continue;
+                // boundary is ',' (more actions) or ';' / EOF (done)
+                if self.eat_symbol(',') {
+                    continue;
+                }
+                break;
             }
             if self.eat_symbol(',') {
                 continue;
@@ -569,9 +594,7 @@ impl Parser {
         if self.eat_keyword("on") {
             self.expect_keyword("conflict")?;
             if self.eat_symbol('(') {
-                while !self.eat_symbol(')') {
-                    self.next();
-                }
+                self.skip_parens()?;
             }
             if self.eat_keyword("do") {
                 if self.eat_keyword("nothing") {
@@ -722,7 +745,7 @@ impl Parser {
             }
             Token::Ident(kw) if kw == "case" => {
                 // CASE [WHEN cond THEN val]... [ELSE val] END
-                self.next(); // case
+                // (the 'case' token is already consumed by the match)
                 let mut branches: Vec<(Expr, Expr)> = Vec::new();
                 let mut else_branch: Option<Expr> = None;
                 while self.eat_keyword("when") {
