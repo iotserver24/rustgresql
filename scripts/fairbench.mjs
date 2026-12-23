@@ -19,9 +19,9 @@ for i in range(200):
 for i in range(100):
     print("UPDATE fb SET score = score + 1 WHERE active = false;")
 `;
-await sbx.files.write('/tmp/gen.py', gen);
-await run('python3 /tmp/gen.py > /tmp/fair.sql', 60000);
-await run('wc -l /tmp/fair.sql', 20000);
+await sbx.files.write('/home/user/gen.py', gen);
+await run('python3 /home/user/gen.py > /home/user/fair.sql', 60000);
+await run('wc -l /home/user/fair.sql', 20000);
 
 const script = [
   '#!/bin/bash',
@@ -33,7 +33,7 @@ const script = [
   "psql -q 'host=127.0.0.1 port=5433 dbname=test' -c 'DROP TABLE IF EXISTS fb;' > /dev/null 2>&1",
   'cd /home/user',
   'st=$(date +%s%N)',
-  'psql -q "host=127.0.0.1 port=5433 dbname=test" -f /tmp/fair.sql > /tmp/rg.out 2>&1',
+  'psql -q "host=127.0.0.1 port=5433 dbname=test" -f /home/user/fair.sql > /tmp/rg.out 2>&1',
   'en=$(date +%s%N)',
   'echo RG_FAIR_MS=$(( (en-st)/1000000 ))',
   'echo RG_ERRS=$(grep -c ERROR /tmp/rg.out)',
@@ -41,7 +41,7 @@ const script = [
   '# pg18: fresh db, same file',
   "psql -q 'host=127.0.0.1 port=5434 user=postgres password=bench dbname=postgres' -c 'DROP DATABASE IF EXISTS fair WITH (FORCE);' -c 'CREATE DATABASE fair;' > /dev/null 2>&1",
   'st=$(date +%s%N)',
-  'psql -q "host=127.0.0.1 port=5434 user=postgres password=bench dbname=fair" -f /tmp/fair.sql > /tmp/pg.out 2>&1',
+  'psql -q "host=127.0.0.1 port=5434 user=postgres password=bench dbname=fair" -f /home/user/fair.sql > /tmp/pg.out 2>&1',
   'en=$(date +%s%N)',
   'echo PG18_FAIR_MS=$(( (en-st)/1000000 ))',
   'echo PG18_ERRS=$(grep -c ERROR /tmp/pg.out)',

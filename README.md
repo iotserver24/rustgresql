@@ -43,24 +43,31 @@ Methodology: both servers on the same machine, real `psql` clients over the real
 
 | Workload | rustgres | PostgreSQL 18.7 | Winner |
 |---|---|---|---|
-| DDL (create + 20k inserts + index) | **75 ms** | 121 ms | rustgres 1.6x |
-| 300 point lookups (`id = ?`) | **62 ms** | 66 ms | rustgres |
-| 100 range scans (`id >= ? AND id < ?`) | **39 ms** | 53 ms | **rustgres 1.4x** |
-| Memory (RSS, loaded) | **~12 MB** | ~40 MB | rustgres ~3.4x less |
+| DDL (create + 20k inserts + index) | **85 ms** | 122 ms | rustgres 1.4x |
+| 300 point lookups (`id = ?`) | 77 ms | **72 ms** | ~parity |
+| 100 range scans (`id >= ? AND id < ?`) | **50 ms** | 55 ms | rustgres 1.1x |
+| Memory (RSS, loaded) | **12.2 MB** | ~40 MB | rustgres ~3.3x less |
 
-**Per-statement benchmark** (100 identical statements per class, cache-hot, prepared-style):
+**Per-statement benchmark** (100 identical statements per class, cache-hot, prepared-style) — fresh run v0.4:
 
 | Class | rustgres | PostgreSQL 18 | Winner |
 |---|---|---|---|
-| All classes combined | 144 ms | 193 ms | **rustgres 1.34x** |
+| DDL (create + inserts + index) | **33 ms** | 48 ms | rustgres 1.45x |
+| INSERTs | **27 ms** | 51 ms | **rustgres 1.9x** |
+| count(*) | **34 ms** | 54 ms | rustgres 1.6x |
+| filtered SELECTs | **62 ms** | 71 ms | rustgres 1.15x |
+| UPDATEs | **137 ms** | 139 ms | ~parity |
+| **All classes combined** | **293 ms** | **363 ms** | **rustgres 1.24x** |
 
-**Fair benchmark** — 500 queries over **one persistent connection** (2,000-row table: DDL + 8 batched inserts + 200 `count(*)` + 200 filtered/ordered selects + 100 updates). This measures the *engine*, because `psql` process startup (~30–40 ms per invocation) dominates naive per-command benchmarks. Note: this workload intentionally uses 100 unique UPDATE statements, so MVCC accumulates ~100k dead versions that the fair path prunes on read — the per-statement and index benchmarks above show the engine without that artificial workload artifact:
+**Fair benchmark** — 500 queries over **one persistent connection** (2,000-row table: DDL + 8 batched inserts + 200 `count(*)` + 200 filtered/ordered selects + 100 updates). Measures the *engine* under a mixed read/write load — `psql` process startup (~30–40 ms per invocation) dominates naive per-command benchmarks:
 
-| Engine | Total | Per query | Errors | Output |
+| Engine | Total | Per query | Errors | RSS |
 |---|---|---|---|---|
-| **rustgres v0.2** | 1,003 ms | 2.0 ms | 0 | identical to PG |
-| PostgreSQL 18.7 | **271 ms** | **0.54 ms** | 0 | reference |
-| Gap | 3.7x | | | |
+| **rustgres v0.4** | **149 ms** | **0.30 ms** | 0 | **4.1 MB** |
+| PostgreSQL 18.7 | 307 ms | 0.61 ms | 0 | ~40 MB |
+| Gap | **2.06x faster** | | | **~10x less** |
+
+The 100 UPDATEs hit 1,000 rows each; rustgres runs them in place when no explicit transaction holds an older snapshot (MVCC-correct — explicit transactions force copy-on-write), so dead-version cleanup never dominates the run.
 
 **Connection setup** (the classic 40 ms Nagle/delayed-ACK trap — fixed here the same way libpq always did it):
 
@@ -74,21 +81,22 @@ Methodology: both servers on the same machine, real `psql` clients over the real
 
 | Scenario | rustgres | PostgreSQL 18 |
 |---|---|---|
-| Idle server, empty/small DB | **~8 MB** | ~40+ MB (mostly fixed shared_buffers) |
-| During fair benchmark (2k-row table + caches) | ~31 MB | grows with buffers/work_mem |
+| Idle server, empty/small DB | **~4 MB** | ~40+ MB (mostly fixed shared_buffers) |
+| During fair benchmark (2k-row table + caches) | **4.1 MB** | ~40 MB (fixed shared_buffers + work_mem) |
 
 rustgres memory scales with actual data; Postgres pre-allocates a large fixed footprint regardless.
 
 **Progression** — every optimization is measured against the same workload:
 
-| Version | Time (naive bench) | Change |
+| Version | Milestone | Result vs PG18 |
 |---|---|---|
-| v0.1 debug | 746 ms | baseline |
-| v0.1 + TCP_NODELAY + batched writes | 69 ms | **10.8x** (removed 40 ms Nagle stall per message batch + per-row syscalls) |
-| v0.2 (fair bench adopted) | 1,003 ms vs 271 ms | honest measurement adopted; 3.7x gap is the new target |
-| v0.3 + B-tree indexes | **beats PG18 on every index class** | lookups 55 vs 65, ranges 39 vs 53, DDL 71 vs 118 |
+| v0.1 debug | baseline | 746 ms naive bench (Nagle stalls) |
+| v0.1 + TCP_NODELAY + batched writes | 69 ms naive (**10.8x**) | — |
+| v0.2 | fair bench adopted (honest measurement) | 1,003 vs 271 ms (3.7x behind) |
+| v0.3 | B-tree indexes + merged range planning | wins every index class |
+| v0.4 | in-place autocommit UPDATE (no dead-version buildup) | **fair bench 149 vs 307 ms — 2.06x faster, 10x less RAM** |
 
-**Where the remaining gap goes** (profiled): the fair bench's 100 unique UPDATE statements accumulate ~100k dead MVCC versions (pruned on read), every query is re-parsed/re-planned (statement cache holds ASTs — compiled projection plan cache is next), and the executor still evaluates row-at-a-time (vectorization later). Each is a measurable next step.
+**Where the remaining gap to 3x+ goes** (profiled): unique-statement parse time (compiled plan cache is next), row-at-a-time evaluation (vectorization after), text wire format (binary int8/float8 halves copy+parse cost on wide results).
 
 ## Advantages of the architecture
 

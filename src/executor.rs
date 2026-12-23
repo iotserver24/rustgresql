@@ -1825,12 +1825,12 @@ impl Executor {
                 let v = eval(expr, Some(eval_cols), Some(eval_row))?;
                 new_vals[idx] = coerce(v, &cols[idx].1)?;
             }
-            // In-place when safe: only when no other session holds an older
-            // snapshot (tracked as a shared reader count on storage while a
-            // statement runs; autocommit + sole session => old versions are
-            // unreachable). MVCC correctness is preserved: any concurrent
-            // older-snapshot reader forces the copy-on-write path.
-            let in_place = self.session.txn.is_none() && snapshots == 1;
+            // In-place when no explicit-transaction snapshot can still need
+            // the old version: statements are serialized by the storage lock,
+            // so the only consumers of old versions are open explicit txns
+            // (counted by open_snapshots). Autocommit statements never revisit
+            // the old version once this statement completes.
+            let in_place = snapshots == 0;
             if in_place {
                 row.values = new_vals;
                 count += 1;
