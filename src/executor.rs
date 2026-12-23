@@ -152,14 +152,65 @@ impl Executor {
                 Ok(QueryResult::empty("ROLLBACK"))
             }
             Statement::CreateTable(ct) => self.create_table(ct, db),
-            Statement::CreateIndex { name, table, column, unique } => {
-                self.create_index(name, table, column, *unique, db)
+            Statement::DropIndex { names, if_exists } => {
+                let mut st = crate::storage::lock(db);
+                for name in names {
+                    // Find the owning table by scanning index names (index
+                    // names are unique per database like Postgres's).
+                    let owner = st.tables.iter_mut().find(|(_, t)| t.indexes.contains_key(name));
+                    match owner {
+                        Some((_, t)) => {
+                            t.indexes.remove(name);
+                        }
+                        None if *if_exists => {}
+                        None => return Err(format!("index \"{name}\" does not exist")),
+                    }
+                }
+                Ok(QueryResult::empty("DROP INDEX"))
+            }
+            Statement::CreateIndex { name, table, column, unique, if_not_exists } => {
+                self.create_index(name, table, column, *unique, *if_not_exists, db)
             }
             Statement::AlterTable(at) => self.alter_table(at, db),
             Statement::InsertSelect(iss) => self.insert_select(iss, db),
             Statement::DropTable { name, if_exists } => self.drop_table(name, *if_exists, db),
             Statement::Insert(ins) => self.insert(ins, db),
             Statement::Select(sel) => self.select(sel, db),
+            Statement::CompoundSelect(cs) => {
+                // Execute all arms left to right; UNION ALL appends, UNION
+                // dedups the accumulated set.
+                let first = self.select(&cs.first, db)?;
+                let mut columns = first.columns;
+                let mut rows = first.rows;
+                for (_, sel) in &cs.rest {
+                    let r = self.select(sel, db)?;
+                    if columns.len() != r.columns.len() {
+                        return Err(format!(
+                            "each UNION query must have the same number of columns ({} vs {})",
+                            columns.len(), r.columns.len()
+                        ));
+                    }
+                    // Column names come from the first arm (Postgres behavior);
+                    // later arms' names are ignored.
+                    for row in r.rows {
+                        rows.push(row);
+                    }
+                }
+                // UNION (without ALL) dedups the whole result; ALL arms don't.
+                // Simple v1 semantics: any non-ALL arm makes the result distinct.
+                let has_distinct = cs.rest.iter().any(|(all, _)| !all);
+                if has_distinct {
+                    let mut deduped: Vec<Vec<Option<String>>> = Vec::new();
+                    for row in rows {
+                        if !deduped.contains(&row) {
+                            deduped.push(row);
+                        }
+                    }
+                    rows = deduped;
+                }
+                let n = rows.len();
+                Ok(QueryResult { columns, rows, tag: format!("SELECT {n}") })
+            }
             Statement::Delete { table, where_clause } => {
                 self.delete(table, where_clause.as_ref(), db)
             }
@@ -534,6 +585,14 @@ impl Executor {
                 if let Some(w) = &sel.where_clause {
                     s.where_clause = Some(self.bind_params(w, params)?);
                 }
+                if let Some(h) = &sel.having {
+                    s.having = Some(self.bind_params(h, params)?);
+                }
+                s.group_by = s
+                    .group_by
+                    .iter()
+                    .map(|g| self.bind_params(g, params))
+                    .collect::<Result<_, String>>()?;
                 Statement::Select(s)
             }
             Statement::Update { table, assignments, where_clause, .. } => {
@@ -580,14 +639,18 @@ impl Executor {
         table: &str,
         column: &str,
         unique: bool,
+        if_not_exists: bool,
         db: &Db,
     ) -> Result<QueryResult, String> {
         let mut st = crate::storage::lock(db);
         let t = st
             .get_table_mut(table)
             .ok_or_else(|| format!("relation \"{table}\" does not exist"))?;
-        if t.indexes.contains_key(name) {
+        if t.indexes.contains_key(name) && !if_not_exists {
             return Err(format!("relation \"{name}\" already exists"));
+        }
+        if t.indexes.contains_key(name) {
+            return Ok(QueryResult::empty("CREATE INDEX"));
         }
         let ci = t
             .column_index(column)
@@ -809,8 +872,21 @@ impl Executor {
         Ok((names, computed))
     }
 
-    fn select(&mut self, sel: &Select, db: &Db) -> Result<QueryResult, String> {
-        // 0. Materialize CTEs into temp tables visible only to this statement.
+    /// Execute a FROM-subquery body (plain select or UNION compound).
+    fn run_select_body(&mut self, body: &SelectBody, db: &Db) -> Result<QueryResult, String> {
+        match body {
+            SelectBody::Plain(s) => self.select(s, db),
+            SelectBody::Compound(cs) => self.execute(&Statement::CompoundSelect((cs.as_ref()).clone()), db),
+        }
+    }
+
+    /// exec_join is a free function (no executor); materialize a subquery body
+    /// through a throwaway executor.
+    fn run_select_body_fn(&mut self, body: &SelectBody, db: &Db) -> Result<QueryResult, String> {
+        self.run_select_body(body, db)
+    }
+
+    fn select(&mut self, sel: &Select, db: &Db) -> Result<QueryResult, String> {        // 0. Materialize CTEs into temp tables visible only to this statement.
         // We materialize into a side map consulted by get_table fallback.
         let mut cte_tables: Vec<(String, Table)> = Vec::new();
         for (name, cols, body) in &sel.ctes {
@@ -854,8 +930,72 @@ impl Executor {
             Some(w) => Some(self.resolve_subqueries(w, db)?),
             None => None,
         };
+        let having_resolved = match &sel.having {
+            Some(h) => Some(self.resolve_subqueries(h, db)?),
+            None => None,
+        };
+
+        // Join trees lock themselves (the lock is not reentrant) — execute
+        // the whole join BEFORE taking the storage lock. Derived tables
+        // (FROM (SELECT...)) run sub-selects that may lock too — materialize
+        // them here as well.
+        let joined: Option<Table> = match &sel.from {
+            Some(FromItem::Join { .. }) => Some(exec_join(sel.from.as_ref().unwrap(), db)?),
+            Some(FromItem::Subquery(sub, alias)) => {
+                let r = self.run_select_body(sub, db)?;
+                let cols: Vec<(String, DataType, Option<Expr>)> = r
+                    .columns
+                    .iter()
+                    .map(|(n, t)| (n.clone(), type_from_name(t), None))
+                    .collect();
+                // QueryResult rows are stringified; coerce back to the
+                // column types so outer aggregates see native values.
+                let rows: Vec<Row> = r
+                    .rows
+                    .iter()
+                    .map(|vals| Row {
+                        xmin: 0,
+                        xmax: 0,
+                        values: vals
+                            .iter()
+                            .zip(&cols)
+                            .map(|(c, (_, ty, _))| {
+                                match c {
+                                    None => Value::Null,
+                                    Some(s) => match ty {
+                                        DataType::Int | DataType::BigInt | DataType::Real | DataType::Double => {
+                                            match s.parse::<i64>() {
+                                                Ok(i) => Value::Int(i),
+                                                Err(_) => Value::Float(s.parse::<f64>().unwrap_or(0.0)),
+                                            }
+                                        }
+                                        DataType::Bool => Value::Bool(s == "t" || s == "true"),
+                                        _ => Value::Text(s.clone()),
+                                    },
+                                }
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                let name = alias.clone().unwrap_or_default();
+                Some(Table { name, columns: cols, rows, next_oid: 1, indexes: std::collections::BTreeMap::new() })
+            }
+            _ => None,
+        };
 
         let mut st = crate::storage::lock(db);
+        // Dead-tuple pruning (our VACUUM) first: rows whose deleting txn
+        // committed before the oldest live snapshot can never be seen by
+        // anyone — drop them so scans don't wade through dead versions.
+        // Done before `src` borrows the table so the mutable borrow is free.
+        if let Some(FromItem::Table(tname, _)) = &sel.from {
+            if let Some(t) = st.get_table_mut(tname) {
+                let snapshot = self.session.snapshot;
+                t.rows.retain(|r| {
+                    !(r.xmax != 0 && r.xmax < snapshot && !self.session.aborted.contains(&r.xmax))
+                });
+            }
+        }
         let session_ctes: Vec<(String, Table)> = self.session.ctes.clone();
         let cte_lookup = move |name: &str| {
             cte_tables
@@ -865,10 +1005,15 @@ impl Executor {
                 .or_else(|| session_ctes.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone()))
         };
         let table_cols: Option<Vec<(String, DataType, Option<Expr>)>> = match &sel.from {
-            Some(tname) => match cte_lookup(tname) {
+            Some(FromItem::Table(tname, _)) => match cte_lookup(tname) {
                 Some(t) => Some(t.columns.clone()),
                 None => st.get_table(tname).map(|t| t.columns.clone()),
             },
+            // Join: the merged table's columns (owned by `joined`). Derived
+            // table: the materialized sub-select's columns (owned by `joined`).
+            Some(FromItem::Join { .. }) | Some(FromItem::Subquery(..)) => {
+                joined.as_ref().map(|t| t.columns.clone())
+            }
             None => None,
         };
 
@@ -889,13 +1034,16 @@ impl Executor {
             }
         }
         let src: Source = match &sel.from {
-            Some(tname) => match cte_lookup(tname) {
+            Some(FromItem::Table(tname, _)) => match cte_lookup(tname) {
                 Some(t) => Source::Owned(t),
                 None => match st.get_table(tname) {
                     Some(t) => Source::Borrowed(t),
                     None => return Err(format!("relation \"{tname}\" does not exist")),
                 },
             },
+            Some(FromItem::Join { .. }) => Source::Owned(joined.clone().unwrap()),
+            // Derived table: materialized above into `joined`.
+            Some(FromItem::Subquery(..)) => Source::Owned(joined.clone().unwrap()),
             None => Source::Owned(Table {
                 name: String::new(),
                 columns: Vec::new(),
@@ -1060,18 +1208,6 @@ impl Executor {
             });
         }
 
-        // 2c. Dead-tuple pruning (our VACUUM): rows whose deleting txn
-        // committed before the oldest live snapshot can never be seen by
-        // anyone — drop them so scans don't wade through dead versions.
-        if let Some(tname) = &sel.from {
-            if let Some(t) = st.get_table_mut(tname) {
-                let snapshot = self.session.snapshot;
-                t.rows.retain(|r| {
-                    !(r.xmax != 0 && r.xmax < snapshot && !self.session.aborted.contains(&r.xmax))
-                });
-            }
-        }
-
         // 3. ORDER BY on full table rows — column indexes resolved ONCE
         // per query, not per row.
         if !sel.order_by.is_empty() {
@@ -1107,19 +1243,297 @@ impl Executor {
             rows.truncate(l as usize);
         }
 
-        // 5. Aggregates (count only, for now) collapse the row set.
+        // 5. Aggregates + GROUP BY / HAVING. With GROUP BY, aggregate
+        // functions collapse each group to one row; without, they collapse
+        // everything (count(*)'s earlier fast path already returned).
         let is_aggregate = sel.items.iter().any(|it| matches!(it,
-            SelectItem::Expr { expr: Expr::Function { name, .. }, .. } if name == "count"));
-        let rows = if is_aggregate {
-            let n = rows.len() as i64;
-            vec![vec![Value::Int(n)]]
+            SelectItem::Expr { expr: Expr::Function { name, .. }, .. }
+            if matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max")));
+        let rows = if !sel.group_by.is_empty() || sel.having.is_some() {
+            let table_cols_ref = table_cols.clone().unwrap_or_default();
+            // Compute group keys once per row (no re-eval per group).
+            let mut grouped: Vec<((Vec<Value>, Vec<Option<String>>), Vec<Vec<Value>>)> = Vec::new();
+            for vals in &rows {
+                let key: Vec<Value> = sel
+                    .group_by
+                    .iter()
+                    .map(|g| eval(g, Some(&table_cols_ref), Some(vals)).unwrap_or(Value::Null))
+                    .collect();
+                let entry = grouped.iter_mut().find(|((k, _), _)| *k == key);
+                match entry {
+                    Some(((_, _), acc)) => acc.push(vals.clone()),
+                    None => grouped.push(((key, vec![None]), vec![vals.clone()])),
+                }
+            }
+            // HAVING: evaluate against a synthesized row of group-key values.
+            let mut out: Vec<Vec<Value>> = Vec::new();
+            for ((key, _), grp) in &mut grouped {
+                if let Some(h) = &having_resolved {
+                    // HAVING may reference group keys positionally or aggregate
+                    // over the group — evaluate aggregates per-group below.
+                    if !matches!(eval_aggregate(h, &sel.items, &table_cols_ref, key, grp), Ok(Value::Bool(true))) {
+                        continue;
+                    }
+                }
+                // Collapse each aggregate item over the group.
+                let mut row: Vec<Value> = Vec::with_capacity(sel.items.len());
+                for it in &sel.items {
+                    if let SelectItem::Expr { expr, .. } = it {
+                        row.push(eval_aggregate(expr, &sel.items, &table_cols_ref, key, grp)?);
+                    }
+                }
+                let _ = key;
+                out.push(row);
+            }
+            // Group path already produced final rows: emit directly (the
+            // generic projection would re-run eval on aggregate expressions,
+            // which only exist in eval_aggregate).
+            let names: Vec<String> = sel
+                .items
+                .iter()
+                .map(|it| match it {
+                    SelectItem::Expr { expr, alias } => alias.clone().unwrap_or_else(|| match expr {
+                        Expr::Column(c) => c.rsplit('.').next().unwrap_or(c).to_string(),
+                        Expr::Function { name, arg } => {
+                            if *name == "count" && matches!(&**arg, Expr::Star) {
+                                "count".to_string()
+                            } else {
+                                name.clone()
+                            }
+                        }
+                        _ => "?column?".to_string(),
+                    }),
+                    SelectItem::Wildcard => unreachable!(),
+                })
+                .collect();
+            let types: Vec<String> = out
+                .first()
+                .map(|r| r.iter().map(infer_type).collect())
+                .unwrap_or_else(|| vec!["text".to_string(); names.len()]);
+            let n = out.len();
+            // ORDER BY / LIMIT on grouped output (positional column refs).
+            if !sel.order_by.is_empty() {
+                let key_idx: Vec<Option<usize>> = sel
+                    .order_by
+                    .iter()
+                    .map(|(col, _)| names.iter().position(|n| n == col))
+                    .collect();
+                let asc_flags: Vec<bool> = sel.order_by.iter().map(|(_, a)| *a).collect();
+                out.sort_by(|a, b| {
+                    for (j, &asc) in asc_flags.iter().enumerate() {
+                        let ord = cmp_values(
+                            key_idx[j].and_then(|i| a.get(i)).cloned().unwrap_or(Value::Null),
+                            key_idx[j].and_then(|i| b.get(i)).cloned().unwrap_or(Value::Null),
+                        );
+                        let ord = if asc { ord } else { ord.reverse() };
+                        if ord != std::cmp::Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    std::cmp::Ordering::Equal
+                });
+            }
+            if let Some(o) = sel.offset {
+                out.drain(..(o as usize).min(out.len()));
+            }
+            if let Some(l) = sel.limit {
+                out.truncate(l as usize);
+            }
+            return Ok(QueryResult {
+                columns: names.into_iter().zip(types).collect(),
+                rows: out.into_iter().map(|r| r.into_iter().map(format_value).collect()).collect(),
+                tag: format!("SELECT {n}"),
+            });
+        } else if is_aggregate {
+            // Global aggregate (no GROUP BY): one group of all rows, routed
+            // through eval_aggregate so sum/avg/min/max work like count.
+            let table_cols_ref = table_cols.clone().unwrap_or_default();
+            let items: Vec<Expr> = sel
+                .items
+                .iter()
+                .filter_map(|it| match it {
+                    SelectItem::Expr { expr, .. } => Some(expr.clone()),
+                    _ => None,
+                })
+                .collect();
+            let mut row: Vec<Value> = Vec::with_capacity(items.len());
+            for e in &items {
+                row.push(eval_aggregate(e, &sel.items, &table_cols_ref, &[], &rows)?);
+            }
+            let names: Vec<String> = sel
+                .items
+                .iter()
+                .filter_map(|it| match it {
+                    SelectItem::Expr { expr, alias } => Some(
+                        alias
+                            .clone()
+                            .unwrap_or_else(|| match expr {
+                                Expr::Function { name, arg } => {
+                                    if *name == "count" && matches!(&**arg, Expr::Star) {
+                                        "count".to_string()
+                                    } else {
+                                        name.clone()
+                                    }
+                                }
+                                _ => "?column?".to_string(),
+                            }),
+                    ),
+                    SelectItem::Wildcard => unreachable!(),
+                })
+                .collect();
+            let types: Vec<String> = row.iter().map(infer_type).collect();
+            let n = row.len();
+            return Ok(QueryResult {
+                columns: names.into_iter().zip(types).collect(),
+                rows: vec![row.into_iter().map(format_value).collect()],
+                tag: format!("SELECT {n}"),
+            });
         } else {
             rows
         };
 
         // 6. Projection last (table borrowed; only CTEs are owned).
         match &sel.from {
-            Some(tname) => {
+            Some(FromItem::Join { .. }) => {
+                // Merged join table is already owned by `src`.
+                let table: &Table = &src;
+                let mut items: Vec<(SelectItem, Option<usize>)> = Vec::new();
+                for item in &sel.items {
+                    match item {
+                        SelectItem::Wildcard => {
+                            for (i, (cname, _, _)) in table.columns.iter().enumerate() {
+                                items.push((
+                                    SelectItem::Expr {
+                                        expr: Expr::Column(cname.clone()),
+                                        alias: None,
+                                    },
+                                    Some(i),
+                                ));
+                            }
+                        }
+                        SelectItem::Expr { expr, alias } => {
+                            let idx = match expr {
+                                Expr::Column(c) => table.column_index(c),
+                                _ => None,
+                            };
+                            items.push((
+                                SelectItem::Expr { expr: expr.clone(), alias: alias.clone() },
+                                idx,
+                            ));
+                        }
+                    }
+                }
+                let names: Vec<String> = items
+                    .iter()
+                    .map(|(item, _)| match item {
+                        SelectItem::Expr { expr, alias } => alias.clone().unwrap_or_else(|| match expr {
+                            Expr::Column(c) => c.rsplit('.').next().unwrap_or(c).to_string(),
+                            _ => "?column?".to_string(),
+                        }),
+                        SelectItem::Wildcard => unreachable!(),
+                    })
+                    .collect();
+                let types: Vec<String> = items
+                    .iter()
+                    .map(|(item, idx)| match (item, idx) {
+                        (SelectItem::Expr { expr: Expr::Function { name, .. }, .. }, _) if name == "count" => "int4".to_string(),
+                        (SelectItem::Expr { .. }, Some(i)) => table
+                            .columns
+                            .get(*i)
+                            .map(|(_, t, _)| pg_type(t))
+                            .unwrap_or_else(|| "text".to_string()),
+                        (SelectItem::Expr { .. }, None) => "text".to_string(),
+                        (SelectItem::Wildcard, _) => unreachable!(),
+                    })
+                    .collect();
+                // Row-at-a-time eval against the merged rows.
+                let mut out = Vec::with_capacity(rows.len());
+                for vals in rows.iter() {
+                    let mut row = Vec::with_capacity(items.len());
+                    for (item, _) in &items {
+                        if let SelectItem::Expr { expr, .. } = item {
+                            row.push(eval(expr, table_cols.as_deref(), Some(vals))?);
+                        }
+                    }
+                    out.push(row);
+                }
+                let n = out.len();
+                Ok(QueryResult {
+                    columns: names.into_iter().zip(types).collect(),
+                    rows: out.into_iter().map(|r| r.into_iter().map(format_value).collect()).collect(),
+                    tag: format!("SELECT {n}"),
+                })
+            }
+            // Derived table: materialized into `joined` above; project from it.
+            Some(FromItem::Subquery(..)) => {
+                let table: &Table = &src;
+                let mut items: Vec<(SelectItem, Option<usize>)> = Vec::new();
+                for item in &sel.items {
+                    match item {
+                        SelectItem::Wildcard => {
+                            for (i, (cname, _, _)) in table.columns.iter().enumerate() {
+                                items.push((
+                                    SelectItem::Expr {
+                                        expr: Expr::Column(cname.clone()),
+                                        alias: None,
+                                    },
+                                    Some(i),
+                                ));
+                            }
+                        }
+                        SelectItem::Expr { expr, alias } => {
+                            let idx = match expr {
+                                Expr::Column(c) => table.column_index(c),
+                                _ => None,
+                            };
+                            items.push((
+                                SelectItem::Expr { expr: expr.clone(), alias: alias.clone() },
+                                idx,
+                            ));
+                        }
+                    }
+                }
+                let names: Vec<String> = items
+                    .iter()
+                    .map(|(item, _)| match item {
+                        SelectItem::Expr { expr, alias } => alias.clone().unwrap_or_else(|| match expr {
+                            Expr::Column(c) => c.rsplit('.').next().unwrap_or(c).to_string(),
+                            _ => "?column?".to_string(),
+                        }),
+                        SelectItem::Wildcard => unreachable!(),
+                    })
+                    .collect();
+                let types: Vec<String> = items
+                    .iter()
+                    .map(|(item, idx)| match (item, idx) {
+                        (SelectItem::Expr { expr: Expr::Function { name, .. }, .. }, _) if name == "count" => "int4".to_string(),
+                        (SelectItem::Expr { .. }, Some(i)) => table
+                            .columns
+                            .get(*i)
+                            .map(|(_, t, _)| pg_type(t))
+                            .unwrap_or_else(|| "text".to_string()),
+                        (SelectItem::Expr { .. }, None) => "text".to_string(),
+                        (SelectItem::Wildcard, _) => unreachable!(),
+                    })
+                    .collect();
+                let mut out = Vec::with_capacity(rows.len());
+                for vals in rows.iter() {
+                    let mut row = Vec::with_capacity(items.len());
+                    for (item, _) in &items {
+                        if let SelectItem::Expr { expr, .. } = item {
+                            row.push(eval(expr, table_cols.as_deref(), Some(vals))?);
+                        }
+                    }
+                    out.push(row);
+                }
+                let n = out.len();
+                Ok(QueryResult {
+                    columns: names.into_iter().zip(types).collect(),
+                    rows: out.into_iter().map(|r| r.into_iter().map(format_value).collect()).collect(),
+                    tag: format!("SELECT {n}"),
+                })
+            }
+            Some(FromItem::Table(tname, _)) => {
                 let src2: Source = match cte_lookup(tname) {
                     Some(t) => Source::Owned(t),
                     None => match st.get_table(tname) {
@@ -1456,8 +1870,191 @@ impl Value {
 
 /// Index keys: NULLs are excluded from B-tree indexes (Postgres default:
 /// NULLs are not equal to anything, kept out of unique enforcement).
-fn normalize_key(v: Value) -> Option<Value> {
-    match v {
+/// Execute a FROM join tree: nested-loop inner/left join producing one merged
+/// table (columns = left ++ right, rows matched on the ON condition).
+fn exec_join(fi: &FromItem, db: &Db) -> Result<Table, String> {
+    let FromItem::Join { left, right, kind, on } = fi else {
+        return Err("exec_join: not a join".into());
+    };
+    let lt = match &**left {
+        FromItem::Table(name, _) => {
+            let st = crate::storage::lock(db);
+            match st.get_table(name) {
+                Some(t) => t.clone(),
+                None => return Err(format!("relation \"{name}\" does not exist")),
+            }
+        }
+        FromItem::Join { .. } => exec_join(left, db)?,
+        // Subquery inside a join: materialize via a one-off select on a
+        // throwaway session (sub-selects run in autocommit here).
+        FromItem::Subquery(sub, _) => {
+            let mut ex = Executor::new();
+            let r = ex.run_select_body_fn(sub, db)?;
+            let cols = r.columns.iter().map(|(n, t)| (n.clone(), type_from_name(t), None)).collect();
+            let rows = r.rows.iter().map(|vals| Row {
+                xmin: 0, xmax: 0,
+                values: vals.iter().map(|c| match c { Some(s) => Value::Text(s.clone()), None => Value::Null }).collect(),
+            }).collect();
+            Table { name: String::new(), columns: cols, rows, next_oid: 1, indexes: std::collections::BTreeMap::new() }
+        }
+    };
+    let rt = match &**right {
+        FromItem::Table(name, _) => {
+            let st = crate::storage::lock(db);
+            match st.get_table(name) {
+                Some(t) => t.clone(),
+                None => return Err(format!("relation \"{name}\" does not exist")),
+            }
+        }
+        FromItem::Join { .. } => exec_join(right, db)?,
+        FromItem::Subquery(sub, _) => {
+            let mut ex = Executor::new();
+            let r = ex.run_select_body_fn(sub, db)?;
+            let cols = r.columns.iter().map(|(n, t)| (n.clone(), type_from_name(t), None)).collect();
+            let rows = r.rows.iter().map(|vals| Row {
+                xmin: 0, xmax: 0,
+                values: vals.iter().map(|c| match c { Some(s) => Value::Text(s.clone()), None => Value::Null }).collect(),
+            }).collect();
+            Table { name: String::new(), columns: cols, rows, next_oid: 1, indexes: std::collections::BTreeMap::new() }
+        }
+    };
+    // Qualify columns with table alias/name so join ON clauses can
+    // disambiguate same-named columns across the two sides.
+    fn qualify(cols: &[(String, DataType, Option<Expr>)], fi: &FromItem) -> Vec<(String, DataType, Option<Expr>)> {
+        let prefix = match fi {
+            FromItem::Table(_, Some(a)) => a.clone(),
+            FromItem::Table(n, None) => n.clone(),
+            _ => String::new(),
+        };
+        cols.iter()
+            .map(|(n, t, d)| (format!("{prefix}.{n}"), t.clone(), d.clone()))
+            .collect()
+    }
+    let mut columns = qualify(&lt.columns, left);
+    columns.extend(qualify(&rt.columns, right));
+    let mut rows: Vec<Row> = Vec::new();
+    for lr in &lt.rows {
+        let mut hit = false;
+        for (ri, rr) in rt.rows.iter().enumerate() {
+            // Merged row: left values ++ right values; ON evaluated against it.
+            let mut merged = lr.values.clone();
+            merged.extend(rr.values.iter().cloned());
+            let row = Row { xmin: lr.xmin, xmax: 0, values: merged };
+            if !matches!(eval(on, Some(&columns), Some(&row.values)), Ok(Value::Bool(true))) {
+                continue;
+            }
+            rows.push(row);
+            hit = true;
+        }
+        if !hit && *kind == JoinKind::Left {
+            // NULL-extend right side (outer join).
+            let mut merged = lr.values.clone();
+            merged.extend(std::iter::repeat(Value::Null).take(rt.columns.len()));
+            rows.push(Row { xmin: lr.xmin, xmax: 0, values: merged });
+        }
+    }
+    Ok(Table { name: String::new(), columns, rows, next_oid: 1, indexes: std::collections::BTreeMap::new() })
+}
+
+/// Evaluate an expression where aggregate function nodes (count/sum/avg/min/max)
+/// collapse over a group's rows; everything else evaluates against the group-key
+/// row (so HAVING/SELECT can reference bare grouping columns).
+fn eval_aggregate(
+    expr: &Expr,
+    items: &[SelectItem],
+    cols: &[(String, DataType, Option<Expr>)],
+    key: &[Value],
+    grp: &[Vec<Value>],
+) -> Result<Value, String> {
+    let _ = items;
+    match expr {
+        Expr::Function { name, arg } if matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max") => {
+            // count(*): rows in the group, no per-row eval (Star is not a value).
+            if name == "count" && matches!(**arg, Expr::Star) {
+                return Ok(Value::Int(grp.len() as i64));
+            }
+            // Aggregate over the group: eval the argument per row.
+            let mut acc: Vec<Value> = Vec::with_capacity(grp.len());
+            for row in grp {
+                acc.push(eval(arg, Some(cols), Some(row))?);
+            }
+            let non_null: Vec<&Value> = acc.iter().filter(|v| **v != Value::Null).collect();
+            match name.as_str() {
+                "count" => Ok(Value::Int(non_null.len() as i64)),
+                "sum" => {
+                    if non_null.is_empty() {
+                        return Ok(Value::Null);
+                    }
+                    let mut sum = 0f64;
+                    for v in &non_null {
+                        sum += as_f64(v)?;
+                    }
+                    if non_null.iter().all(|v| matches!(v, Value::Int(_))) {
+                        Ok(Value::Int(sum as i64))
+                    } else {
+                        Ok(Value::Float(sum))
+                    }
+                }
+                "avg" => {
+                    if non_null.is_empty() {
+                        return Ok(Value::Null);
+                    }
+                    let mut sum = 0f64;
+                    for v in &non_null {
+                        sum += as_f64(v)?;
+                    }
+                    Ok(Value::Float(sum / non_null.len() as f64))
+                }
+                "min" => non_null
+                    .iter()
+                    .min_by(|a, b| cmp_values((**a).clone(), (**b).clone()))
+                    .map(|v| (*v).clone())
+                    .ok_or_else(|| "min of empty group".to_string()),
+                "max" => non_null
+                    .iter()
+                    .max_by(|a, b| cmp_values((**a).clone(), (**b).clone()))
+                    .map(|v| (*v).clone())
+                    .ok_or_else(|| "max of empty group".to_string()),
+                _ => unreachable!(),
+            }
+        }
+        Expr::Binary { left, op, right } => Ok(Value::Bool(match op {
+            BinOp::And => matches!(
+                (eval_aggregate(left, items, cols, key, grp)?, eval_aggregate(right, items, cols, key, grp)?),
+                (Value::Bool(true), Value::Bool(true))
+            ),
+            BinOp::Or => !matches!(
+                (eval_aggregate(left, items, cols, key, grp)?, eval_aggregate(right, items, cols, key, grp)?),
+                (Value::Bool(false), Value::Bool(false))
+            ),
+            _ => {
+                let l = eval_aggregate(left, items, cols, key, grp)?;
+                let r = eval_aggregate(right, items, cols, key, grp)?;
+                match cmp_op_result(l, r, op.clone())? {
+                    Value::Bool(b) => b,
+                    _ => return Err("comparison did not yield boolean".into()),
+                }
+            }
+        })),
+        other => eval(other, Some(cols), key.first().map(|_| grp.first()).flatten()),
+    }
+}
+
+/// Comparison helper shared with eval_aggregate (mirrors eval's BinOp path).
+fn cmp_op_result(l: Value, r: Value, op: BinOp) -> Result<Value, String> {
+    let ord = cmp_values(l, r);
+    Ok(Value::Bool(match op {
+        BinOp::Eq => ord == std::cmp::Ordering::Equal,
+        BinOp::Ne => ord != std::cmp::Ordering::Equal,
+        BinOp::Lt => ord == std::cmp::Ordering::Less,
+        BinOp::Le => ord != std::cmp::Ordering::Greater,
+        BinOp::Gt => ord == std::cmp::Ordering::Greater,
+        BinOp::Ge => ord != std::cmp::Ordering::Less,
+        _ => return Err("not a comparison".into()),
+    }))
+}
+
+fn normalize_key(v: Value) -> Option<Value> {    match v {
         Value::Null => None,
         other => Some(other),
     }
@@ -1564,11 +2161,17 @@ fn eval(
         Expr::Star => Err("misplaced *".into()),
         Expr::Column(name) => {
             let cols = cols.ok_or_else(|| format!("column \"{name}\" does not exist"))?;
-            let short = name.rsplit('.').next().unwrap_or(name);
-            let idx = cols
-                .iter()
-                .position(|(n, _, _)| n == short)
-                .ok_or_else(|| format!("column \"{name}\" does not exist"))?;
+            // Exact match first (qualified "table.col" registered by joins),
+            // then short-name fallback (unqualified column refs).
+            let idx = match cols.iter().position(|(n, _, _)| n == name) {
+                Some(i) => i,
+                None => {
+                    let short = name.rsplit('.').next().unwrap_or(name);
+                    cols.iter()
+                        .position(|(n, _, _)| n.rsplit('.').next().unwrap_or(n) == short)
+                        .ok_or_else(|| format!("column \"{name}\" does not exist"))?
+                }
+            };
             let row = row.ok_or_else(|| format!("column \"{name}\" does not exist"))?;
             Ok(row.get(idx).cloned().unwrap_or(Value::Null))
         }

@@ -1,7 +1,6 @@
 //! Recursive-descent parser for the supported SQL subset.
 
-use crate::ast::*;
-use crate::lexer::{tokenize, Token};
+use crate::ast::*;use crate::lexer::{tokenize, Token};
 
 pub fn parse(sql: &str) -> Result<Vec<Statement>, String> {
     let toks = tokenize(sql)?;
@@ -112,7 +111,11 @@ impl Parser {
                 // CREATE [UNIQUE] INDEX / CREATE TRIGGER / CREATE FUNCTION etc
                 let save = self.pos;
                 self.next();
-                self.eat_keyword("unique");
+                if self.eat_keyword("unique") {
+                    // UNIQUE INDEX: dispatcher consumed UNIQUE; parse INDEX +
+                    // the rest with unique=true.
+                    return self.parse_create_index_after_unique(true);
+                }
                 if self.eat_keyword("index") {
                     return self.parse_create_index();
                 }
@@ -135,9 +138,22 @@ impl Parser {
             Token::Ident(kw) if kw == "drop" => {
                 let save = self.pos;
                 self.next();
-                self.eat_keyword("unique");
-                if self.eat_keyword("index")
-                    || self.eat_keyword("trigger")
+                if self.eat_keyword("index") {
+                    // DROP INDEX [IF EXISTS] name [, name...]
+                    let if_exists = if self.eat_keyword("if") {
+                        self.expect_keyword("exists")?;
+                        true
+                    } else {
+                        false
+                    };
+                    let mut names = vec![self.parse_ident()?];
+                    while self.eat_symbol(',') {
+                        names.push(self.parse_ident()?);
+                    }
+                    self.eat_symbol(';');
+                    return Ok(Statement::DropIndex { names, if_exists });
+                }
+                if self.eat_keyword("trigger")
                     || self.eat_keyword("function")
                     || self.eat_keyword("view")
                     || self.eat_keyword("policy")
@@ -414,11 +430,23 @@ impl Parser {
     /// CREATE [UNIQUE] INDEX name ON table (cols) [WHERE ...] — parsed and
     /// acknowledged; index enforcement comes with the B-tree milestone.
     fn parse_create_index(&mut self) -> Result<Statement, String> {
-        if self.eat_keyword("if") {
+        self.parse_create_index_inner(false)
+    }
+
+    /// CREATE UNIQUE INDEX: dispatcher consumed UNIQUE before dispatching.
+    fn parse_create_index_after_unique(&mut self, unique: bool) -> Result<Statement, String> {
+        self.expect_keyword("index")?;
+        self.parse_create_index_inner(unique)
+    }
+
+    fn parse_create_index_inner(&mut self, unique: bool) -> Result<Statement, String> {
+        let if_not_exists = if self.eat_keyword("if") {
             self.expect_keyword("not")?;
             self.expect_keyword("exists")?;
-        }
-        let unique = self.eat_keyword("unique");
+            true
+        } else {
+            false
+        };
         let name = self.parse_ident()?;
         self.expect_keyword("on")?;
         // possibly schema-qualified table name
@@ -445,7 +473,7 @@ impl Parser {
         if self.eat_keyword("where") {
             self.parse_expr(0)?;
         }
-        Ok(Statement::CreateIndex { name, table, column, unique })
+        Ok(Statement::CreateIndex { name, table, column, unique, if_not_exists })
     }
 
     fn parse_alter_table(&mut self) -> Result<Statement, String> {
@@ -728,7 +756,7 @@ impl Parser {
             break;
         }
         let from = if self.eat_keyword("from") {
-            Some(self.parse_ident()?)
+            Some(self.parse_from_item()?)
         } else {
             None
         };
@@ -736,11 +764,32 @@ impl Parser {
         if self.eat_keyword("where") {
             where_clause = Some(self.parse_expr(0)?);
         }
+        let mut group_by = Vec::new();
+        if self.eat_keyword("group") {
+            self.expect_keyword("by")?;
+            loop {
+                group_by.push(self.parse_expr(0)?);
+                if self.eat_symbol(',') {
+                    continue;
+                }
+                break;
+            }
+        }
+        let mut having = None;
+        if self.eat_keyword("having") {
+            having = Some(self.parse_expr(0)?);
+        }
         let mut order_by = Vec::new();
         if self.eat_keyword("order") {
             self.expect_keyword("by")?;
             loop {
-                let col = self.parse_ident()?;
+                // ORDER BY expr (qualified columns, positional refs) — parse
+                // the expression, keep only the column path for v1 sorting.
+                let e = self.parse_expr(0)?;
+                let col = match &e {
+                    Expr::Column(c) => c.clone(),
+                    other => return Err(format!("ORDER BY: unsupported expression {other:?}")),
+                };
                 let asc = if self.eat_keyword("desc") {
                     false
                 } else {
@@ -770,7 +819,95 @@ impl Parser {
             };
         }
         self.eat_symbol(';');
-        Ok(Statement::Select(Select { items, from, ctes: Vec::new(), where_clause, order_by, limit, offset }))
+        let sel = Select { items, from, ctes: Vec::new(), where_clause, group_by, having, order_by, limit, offset };
+        // UNION [ALL] / UNION DISTINCT chains: collect all right sides
+        // left-assoc (ORDER BY/LIMIT between UNION arms is not supported).
+        // parse_statement greedily consumes a whole chain into CompoundSelect,
+        // so flatten nested compounds into one flat chain.
+        let mut rest: Vec<(bool, Box<Select>)> = Vec::new();
+        while self.eat_keyword("union") {
+            let all = self.eat_keyword("all");
+            if !all {
+                self.eat_keyword("distinct");
+            }
+            match self.parse_statement()? {
+                Statement::Select(s) => rest.push((all, Box::new(s))),
+                Statement::CompoundSelect(inner) => {
+                    // The nested parse consumed the rest of the chain; splice
+                    // this arm's flag in front of its remaining arms.
+                    rest.push((all, inner.first));
+                    rest.extend(inner.rest);
+                }
+                _ => return Err("expected SELECT after UNION".into()),
+            }
+        }
+        if rest.is_empty() {
+            Ok(Statement::Select(sel))
+        } else {
+            Ok(Statement::CompoundSelect(CompoundSelect { first: Box::new(sel), rest }))
+        }
+    }
+
+    /// FROM item: table [alias], (subquery) [alias], or a join chain.
+    fn parse_from_item(&mut self) -> Result<FromItem, String> {
+        let mut left = if self.eat_symbol('(') {
+            // derived table: (SELECT ...) [alias] — body may be a UNION
+            // compound; executor materializes both shapes.
+            let body = match self.parse_statement()? {
+                Statement::Select(s) => SelectBody::Plain(Box::new(s)),
+                Statement::CompoundSelect(cs) => SelectBody::Compound(Box::new(cs)),
+                _ => return Err("only SELECT allowed in FROM (subquery)".into()),
+            };
+            self.expect_symbol(')')?;
+            // derived-table alias: FROM (SELECT ...) s
+            let alias = if matches!(self.peek(), Token::Ident(s) if !is_reserved(&s)) {
+                Some(self.parse_ident()?)
+            } else {
+                None
+            };
+            FromItem::Subquery(body, alias)
+        } else {
+            let name = self.parse_ident()?;
+            let alias = if matches!(self.peek(), Token::Ident(s) if !is_reserved(&s)) {
+                Some(self.parse_ident()?)
+            } else {
+                None
+            };
+            FromItem::Table(name, alias)
+        };
+        loop {
+            let kind = if self.eat_keyword("inner") {
+                if !self.eat_keyword("join") {
+                    return Err("expected JOIN after INNER".into());
+                }
+                JoinKind::Inner
+            } else if self.eat_keyword("left") {
+                self.eat_keyword("outer");
+                if !self.eat_keyword("join") {
+                    return Err("expected JOIN after LEFT".into());
+                }
+                JoinKind::Left
+            } else if self.eat_keyword("join") {
+                JoinKind::Inner
+            } else {
+                break;
+            };
+            let name = self.parse_ident()?;
+            let alias = if matches!(self.peek(), Token::Ident(s) if !is_reserved(&s)) {
+                Some(self.parse_ident()?)
+            } else {
+                None
+            };
+            self.expect_keyword("on")?;
+            let on = self.parse_expr(0)?;
+            left = FromItem::Join {
+                left: Box::new(left),
+                right: Box::new(FromItem::Table(name, alias)),
+                kind,
+                on,
+            };
+        }
+        Ok(left)
     }
 
     fn parse_delete(&mut self) -> Result<Statement, String> {
@@ -896,18 +1033,32 @@ impl Parser {
             Token::Ident(name) => {
                 // window function: fn(...) OVER ([PARTITION BY ...] [ORDER BY ...])
                 if self.eat_symbol('(') {
-                    let args = if self.eat_symbol(')') {
-                        Vec::new()
+                    let arg: Box<Expr> = if self.eat_symbol(')') {
+                        // zero-arg call: now(), gen_random_uuid() — Star marks
+                        // "no argument" (count() is not valid; count(*) is
+                        // parsed by the * branch below).
+                        Box::new(Expr::Star)
                     } else if self.eat_symbol('*') {
                         self.expect_symbol(')')?;
-                        vec![]
+                        Box::new(Expr::Star)
                     } else {
-                        let mut a = vec![self.parse_expr(0)?];
-                        while self.eat_symbol(',') {
-                            a.push(self.parse_expr(0)?);
+                        let a = self.parse_expr(0)?;
+                        // Multi-arg functions are rare in v1 (no COALESCE etc.);
+                        // extra args folded into nested FunctionN below.
+                        if self.eat_symbol(',') {
+                            let mut a2 = vec![a];
+                            loop {
+                                a2.push(self.parse_expr(0)?);
+                                if self.eat_symbol(',') {
+                                    continue;
+                                }
+                                break;
+                            }
+                            self.expect_symbol(')')?;
+                            return Ok(Expr::FunctionN { name, args: a2 });
                         }
                         self.expect_symbol(')')?;
-                        a
+                        Box::new(a)
                     };
                     if self.eat_keyword("over") {
                         self.expect_symbol('(')?;
@@ -936,17 +1087,19 @@ impl Parser {
                             }
                         }
                         self.expect_symbol(')')?;
-                        return Ok(Expr::WindowFn { name, args, partition_by, order_by });
+                        return Ok(Expr::WindowFn { name, args: vec![(*arg).clone()], partition_by, order_by });
                     }
-                    // zero-arg call: now(), gen_random_uuid()
-                    return Ok(Expr::Function { name, arg: Box::new(Expr::Star) });
+                    // single-arg / zero-arg call: now(), count(*), sum(x).
+                    // Produce the value (NOT `return`) so the binary-op loop
+                    // below still runs — `sum(x) > 10` must parse.
+                    Expr::Function { name, arg }
                 } else if self.peek() == Token::Symbol('.') {
                     self.next();
                     let field = self.parse_ident()?;
-                    // qualified column: table.column -> just use the column name
-                    // (single-table queries only for now)
-                    let _ = name;
-                    Expr::Column(field)
+                    // qualified column: keep "table.column" — the executor's
+                    // eval matches qualified first, then falls back to the
+                    // short name (needed to disambiguate join columns).
+                    Expr::Column(format!("{name}.{field}"))
                 } else {
                     Expr::Column(name)
                 }

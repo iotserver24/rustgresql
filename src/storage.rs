@@ -75,7 +75,11 @@ fn normalize(v: Value) -> Option<Value> {
 
 impl Table {
     pub fn column_index(&self, name: &str) -> Option<usize> {
-        // unqualified or qualified column name; match on last segment
+        // Exact match first (qualified "table.col" from joins), then the
+        // unqualified short name.
+        if let Some(i) = self.columns.iter().position(|(c, _, _)| c == name) {
+            return Some(i);
+        }
         let short = name.rsplit('.').next().unwrap_or(name);
         self.columns.iter().position(|(c, _, _)| c == short)
     }

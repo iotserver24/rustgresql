@@ -188,13 +188,53 @@ pub enum SelectItem {
 #[derive(Debug, Clone)]
 pub struct Select {
     pub items: Vec<SelectItem>,
-    pub from: Option<String>,
+    /// FROM item: plain table, or a join tree.
+    pub from: Option<FromItem>,
     /// CTEs: WITH name AS (select), ... visible to this statement
     pub ctes: Vec<(String, Vec<String>, Box<Select>)>,
     pub where_clause: Option<Expr>,
+    pub group_by: Vec<Expr>,
+    pub having: Option<Expr>,
     pub order_by: Vec<(String, bool)>, // (column, ascending)
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+}
+
+/// select_body UNION [ALL] select_body [UNION [ALL] ...] — left-assoc chain;
+/// UNION dedups its operands, UNION ALL appends.
+#[derive(Debug, Clone)]
+pub struct CompoundSelect {
+    pub first: Box<Select>,
+    /// (all, select) pairs applied left to right.
+    pub rest: Vec<(bool, Box<Select>)>,
+}
+
+#[derive(Debug, Clone)]
+pub enum FromItem {
+    Table(String, Option<String>), // (name, alias)
+    /// FROM (subquery) [alias] — the body may be a plain select or a
+    /// UNION compound.
+    Subquery(SelectBody, Option<String>),
+    /// inner/left join; `on` is the join condition
+    Join {
+        left: Box<FromItem>,
+        right: Box<FromItem>,
+        kind: JoinKind,
+        on: Expr,
+    },
+}
+
+/// Body of a FROM subquery: one select or a UNION chain.
+#[derive(Debug, Clone)]
+pub enum SelectBody {
+    Plain(Box<Select>),
+    Compound(Box<CompoundSelect>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum JoinKind {
+    Inner,
+    Left,
 }
 
 #[derive(Debug, Clone)]
@@ -221,10 +261,12 @@ pub struct CreateTable {
 #[derive(Debug, Clone)]
 pub enum Statement {
     Select(Select),
+    CompoundSelect(CompoundSelect),
     Insert(Insert),
     InsertSelect(InsertSelect),
     CreateTable(CreateTable),
     DropTable { name: String, if_exists: bool },
+    DropIndex { names: Vec<String>, if_exists: bool },
     Delete { table: String, where_clause: Option<Expr> },
     Update {
         table: String,
@@ -236,7 +278,7 @@ pub enum Statement {
     },
     AlterTable(AlterTable),
     /// CREATE [UNIQUE] INDEX name ON table (column)
-    CreateIndex { name: String, table: String, column: String, unique: bool },
+    CreateIndex { name: String, table: String, column: String, unique: bool, if_not_exists: bool },
     /// SQL-level PREPARE — parsed AST + param types cached under a name
     SqlPrepare {
         name: String,

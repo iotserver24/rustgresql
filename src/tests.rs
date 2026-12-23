@@ -263,3 +263,93 @@ fn case_execution_updates() {
     // 10 -> 250 (p <= 15), 200 -> 800 (p <= 300), 400 untouched
     assert_eq!(r[0], "SELECT 3 | [[Some(\"250\")], [Some(\"400\")], [Some(\"800\")]]");
 }
+
+#[test]
+fn group_by_having_aggregates() {
+    let mut td = TestDb::new();
+    td.exec(
+        "CREATE TABLE sales (region text, amount int); \
+         INSERT INTO sales VALUES ('east', 10), ('east', 20), ('west', 5), ('west', 15), ('north', 1);",
+    );
+    let tags = td.exec("SELECT region, count(*), sum(amount) FROM sales GROUP BY region ORDER BY region;");
+    assert_eq!(
+        tags[0],
+        "SELECT 3 | [[Some(\"east\"), Some(\"2\"), Some(\"30\")], [Some(\"north\"), Some(\"1\"), Some(\"1\")], [Some(\"west\"), Some(\"2\"), Some(\"20\")]]"
+    );
+    let tags = td.exec("SELECT region, avg(amount) FROM sales GROUP BY region HAVING sum(amount) > 10 ORDER BY region;");
+    // avg() returns a float like Postgres (15.0, not 15)
+    assert_eq!(
+        tags[0],
+        "SELECT 2 | [[Some(\"east\"), Some(\"15.0\")], [Some(\"west\"), Some(\"10.0\")]]"
+    );
+    // global aggregate without GROUP BY
+    let tags = td.exec("SELECT count(*), min(amount), max(amount) FROM sales WHERE amount > 4;");
+    assert_eq!(tags[0], "SELECT 3 | [[Some(\"4\"), Some(\"5\"), Some(\"20\")]]");
+}
+
+#[test]
+fn joins_inner_and_left() {
+    let mut td = TestDb::new();
+    td.exec(
+        "CREATE TABLE dept (id int, name text); \
+         CREATE TABLE emp (name text, dept_id int, salary int); \
+         INSERT INTO dept VALUES (1, 'eng'), (2, 'sales'), (3, 'hr'); \
+         INSERT INTO emp VALUES ('a', 1, 100), ('b', 2, 200), ('c', 9, 300);",
+    );
+    // inner join
+    let tags = td.exec("SELECT emp.name, dept.name FROM emp JOIN dept ON emp.dept_id = dept.id ORDER BY emp.name;");
+    assert_eq!(
+        tags[0],
+        "SELECT 2 | [[Some(\"a\"), Some(\"eng\")], [Some(\"b\"), Some(\"sales\")]]"
+    );
+    // left join: 'c' kept with NULL dept
+    let tags = td.exec("SELECT emp.name, dept.name FROM emp LEFT JOIN dept ON emp.dept_id = dept.id ORDER BY emp.name;");
+    assert_eq!(
+        tags[0],
+        "SELECT 3 | [[Some(\"a\"), Some(\"eng\")], [Some(\"b\"), Some(\"sales\")], [Some(\"c\"), None]]"
+    );
+    // join + group by across tables
+    let tags = td.exec("SELECT dept.name, count(*), sum(emp.salary) FROM emp JOIN dept ON emp.dept_id = dept.id GROUP BY dept.name ORDER BY dept.name;");
+    assert_eq!(
+        tags[0],
+        "SELECT 2 | [[Some(\"eng\"), Some(\"1\"), Some(\"100\")], [Some(\"sales\"), Some(\"1\"), Some(\"200\")]]"
+    );
+}
+
+#[test]
+fn unique_index_enforced_on_insert() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE u (id int);");
+    td.exec("CREATE UNIQUE INDEX u_id_idx ON u (id);");
+    td.exec("INSERT INTO u VALUES (1);");
+    // duplicate insert must fail with the PG-style error
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        td.exec("INSERT INTO u VALUES (1);")
+    }));
+    assert!(result.is_err(), "duplicate insert should violate unique constraint");
+    // non-duplicate still works, index maintained
+    td.exec("INSERT INTO u VALUES (2);");
+    let tags = td.exec("SELECT id FROM u WHERE id = 2;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"2\")]]");
+}
+
+
+#[test]
+fn union_and_derived_tables() {
+    let mut td = TestDb::new();
+    // UNION ALL appends; UNION dedups
+    let tags = td.exec("SELECT 1 AS x UNION ALL SELECT 1 UNION ALL SELECT 2;");
+    assert_eq!(tags[0], "SELECT 3 | [[Some(\"1\")], [Some(\"1\")], [Some(\"2\")]]");
+    let tags = td.exec("SELECT 1 AS x UNION SELECT 1 UNION SELECT 2;");
+    assert_eq!(tags[0], "SELECT 2 | [[Some(\"1\")], [Some(\"2\")]]");
+    // derived table + group by
+    td.exec("CREATE TABLE t (region text, amount int);");
+    td.exec("INSERT INTO t VALUES ('e', 10), ('e', 20), ('w', 5);");
+    let tags = td.exec("SELECT region, sum(amount) FROM (SELECT region, amount FROM t WHERE amount > 4) s GROUP BY region ORDER BY region;");
+    assert_eq!(tags[0], "SELECT 2 | [[Some(\"e\"), Some(\"30\")], [Some(\"w\"), Some(\"5\")]]");
+    // derived table with UNION ALL inside (the Anisurge/Drizzle pattern)
+    let tags = td.exec("SELECT region, count(*) FROM (SELECT 'e' AS region, 10 AS amount UNION ALL SELECT 'e', 20 UNION ALL SELECT 'w', 5) s GROUP BY region ORDER BY region;");
+    assert_eq!(tags[0], "SELECT 2 | [[Some(\"e\"), Some(\"2\")], [Some(\"w\"), Some(\"1\")]]");
+}
+
+
