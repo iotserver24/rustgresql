@@ -533,6 +533,124 @@ impl Parser {
                 let name = self.parse_ident()?;
                 Ok(Statement::CloseCursor { name })
             }
+            // COPY table [(cols)] FROM/TO [STDIN|STDOUT|'file'] [[WITH] (options)]
+            Token::Ident(kw) if kw == "copy" => {
+                self.next();
+                let table = self.parse_table_name()?;
+                let columns = if self.eat_symbol('(') {
+                    let mut cols = vec![self.parse_ident()?];
+                    while self.eat_symbol(',') {
+                        cols.push(self.parse_ident()?);
+                    }
+                    self.expect_symbol(')')?;
+                    Some(cols)
+                } else {
+                    None
+                };
+                let from = if self.eat_keyword("from") {
+                    true
+                } else if self.eat_keyword("to") {
+                    false
+                } else {
+                    return Err("COPY requires FROM or TO".into());
+                };
+                let source = match self.next() {
+                    Token::Ident(k) if k == "stdin" => CopySource::Stdin,
+                    Token::Ident(k) if k == "stdout" => CopySource::Stdout,
+                    Token::Str(f) => CopySource::File(f),
+                    t => return Err(format!("unexpected COPY target {t:?}")),
+                };
+                // Options: [WITH] (FORMAT csv, HEADER, DELIMITER ';', ...)
+                let mut csv = false;
+                let mut header = false;
+                let mut delimiter = '\t';
+                let old_style = self.eat_keyword("with");
+                let _ = old_style;
+                loop {
+                    if self.eat_symbol('(') {
+                        while !matches!(self.peek(), Token::Symbol(')') | Token::Eof) {
+                            let opt = match self.peek() {
+                                Token::Ident(o) => {
+                                    self.next();
+                                    o
+                                }
+                                _ => {
+                                    self.next();
+                                    continue;
+                                }
+                            };
+                            while self.eat_symbol('=') || self.eat_keyword("as") {}
+                            // FORMAT csv / DELIMITER ';' / HEADER true. A
+                            // bare option (HEADER) has no value.
+                            let val = match self.peek() {
+                                Token::Ident(v) => {
+                                    self.next();
+                                    Some(v)
+                                }
+                                Token::Str(v) => {
+                                    self.next();
+                                    Some(v)
+                                }
+                                Token::Int(n) => {
+                                    self.next();
+                                    Some(n.to_string())
+                                }
+                                _ => None,
+                            };
+                            match opt.as_str() {
+                                "format" => {
+                                    if val.as_deref() == Some("csv") {
+                                        csv = true;
+                                    }
+                                }
+                                "csv" => csv = true,
+                                "header" => {
+                                    header = !matches!(val.as_deref(), Some("false") | Some("0"))
+                                }
+                                "delimiter" => {
+                                    if let Some(v) = val {
+                                        delimiter = v.chars().next().unwrap_or('\t');
+                                    }
+                                }
+                                _ => {}
+                            }
+                            self.eat_symbol(',');
+                        }
+                        self.expect_symbol(')')?;
+                        break;
+                    }
+                    // classic form: WITH CSV HEADER DELIMITER ';'
+                    if self.eat_keyword("csv") {
+                        csv = true;
+                    } else if self.eat_keyword("header") {
+                        header = true;
+                    } else if self.eat_keyword("binary") {
+                    } else if self.eat_keyword("delimiter") {
+                        if let Token::Str(d) = self.peek() {
+                            self.next();
+                            delimiter = d.chars().next().unwrap_or('\t');
+                        }
+                    } else if self.eat_keyword("null") {
+                        let _ = self.next();
+                    } else if self.eat_keyword("quote") || self.eat_keyword("escape") {
+                        let _ = self.next();
+                    } else {
+                        break;
+                    }
+                }
+                self.eat_symbol(';');
+                // CSV mode defaults to a comma delimiter, text mode to tab.
+                let delimiter = if csv && delimiter == '\t' { ',' } else { delimiter };
+                Ok(Statement::Copy {
+                    table,
+                    columns,
+                    from,
+                    source,
+                    csv,
+                    header,
+                    delimiter,
+                })
+            }
             // VACUUM / ANALYZE: maintenance with no observable result here.
             // Dead-tuple pruning happens during scans, so VACUUM has nothing
             // extra to do; rejecting it would break every maintenance script.

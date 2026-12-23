@@ -610,6 +610,17 @@ pub enum FromItem {
     },
 }
 
+/// Where COPY reads from / writes to.
+#[derive(Debug, Clone)]
+pub enum CopySource {
+    /// COPY ... FROM STDIN (the psql inline data block).
+    Stdin,
+    /// COPY ... FROM/TO 'filename'
+    File(String),
+    /// COPY ... TO STDOUT
+    Stdout,
+}
+
 /// Body of a FROM subquery: one select or a UNION chain.
 #[derive(Debug, Clone)]
 pub enum SelectBody {
@@ -712,6 +723,16 @@ pub enum Statement {
         cycle: bool,
     },
     DropSequence { names: Vec<String>, if_exists: bool },
+    /// COPY table [(cols)] FROM/TO ... — used by import/export tooling.
+    Copy {
+        table: String,
+        columns: Option<Vec<String>>,
+        from: bool,
+        source: CopySource,
+        csv: bool,
+        header: bool,
+        delimiter: char,
+    },
     /// TRUNCATE [TABLE] name [, ...] [RESTART IDENTITY] [CASCADE]
     Truncate { tables: Vec<String>, restart_identity: bool, cascade: bool },
     /// CREATE TYPE name AS ENUM ('a','b',...) | CREATE DOMAIN name AS type

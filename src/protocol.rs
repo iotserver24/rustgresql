@@ -123,7 +123,7 @@ pub async fn handle_connection(
             b'Q' => {
                 // Simple query: NUL-terminated SQL string.
                 let (sql, _rest) = cstring(&body)?;
-                if let Err(e) = run_simple_query(&sql, &mut executor, &db, &mut stmt_cache, wal.as_ref(), &mut writer).await {
+                if let Err(e) = run_simple_query(&sql, &mut executor, &db, &mut stmt_cache, wal.as_ref(), &mut writer, &mut reader).await {
                     send_error(&mut writer, "XX000", &e).await?;
                     let status = if executor.in_txn() { 'E' } else { 'I' };
                     write_msg(&mut writer, b'Z', &[status as u8]).await?;
@@ -399,6 +399,7 @@ async fn run_simple_query(
     cache: &mut HashMap<u64, Vec<Statement>>,
     wal: Option<&std::sync::Arc<std::sync::Mutex<crate::wal::Wal>>>,
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    reader: &mut tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
 ) -> Result<(), String> {
     // Statement cache: identical SQL text reuses the parsed AST. Parsing is
     // the dominant per-query cost for small statements; the AST is
@@ -423,7 +424,57 @@ async fn run_simple_query(
         write_msg(writer, b'Z', &[status as u8]).await?;
         return Ok(());
     }
+    // COPY ... FROM STDIN: psql sends the statement, then the data rows as a
+    // separate simple-query message terminated by \. Before running the
+    // COPY we must ask for that data (CopyInResponse) and consume it.
     for stmt in &stmts {
+        if let Statement::Copy { from: true, source: crate::ast::CopySource::Stdin, table, columns, csv, header, delimiter } = stmt {
+            let table = table.clone();
+            let columns = columns.clone();
+            let csv = *csv;
+            let header = *header;
+            let delimiter = *delimiter;
+            // CopyInResponse: format 0 (text), one column per target.
+            let ncols = crate::storage::lock(db)
+                .get_table(&table)
+                .map(|t| match &columns {
+                    Some(c) => c.len(),
+                    None => t.columns.len(),
+                })
+                .unwrap_or(0);
+            let mut body = Vec::new();
+            body.push(0u8); // overall format: text
+            body.extend_from_slice(&(ncols as i16).to_be_bytes());
+            for _ in 0..ncols {
+                body.extend_from_slice(&0i16.to_be_bytes());
+            }
+            write_msg(writer, b'G', &body).await?;
+
+            // The data arrives as the next messages from libpq: 'd' chunks
+            // followed by 'c' (CopyDone) or 'f' (CopyFail).
+            let mut data = String::new();
+            loop {
+                let mut hdr = [0u8; 5];
+                reader.read_exact(&mut hdr).await.map_err(|e| e.to_string())?;
+                let mlen = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                let mut payload = vec![0u8; mlen.saturating_sub(4)];
+                if !payload.is_empty() {
+                    reader.read_exact(&mut payload).await.map_err(|e| e.to_string())?;
+                }
+                match hdr[0] {
+                    b'd' => data.push_str(&String::from_utf8_lossy(&payload)),
+                    b'c' => break,
+                    b'f' => return Err("COPY from stdin failed: aborted by client".into()),
+                    _ => break,
+                }
+            }
+            // Hand the collected data to the executor; the statement then
+            // executes below like any other. CopyDone goes back to the client
+            // so libpq stops waiting for it.
+            executor.set_copy_data(data);
+            write_msg(writer, b'c', &[]).await?;
+            let _ = (csv, header, delimiter);
+        }
         // WAL: log the original SQL before executing a mutating statement
         // (statement logging — replay re-parses through the normal engine).
         if is_mutating(stmt) {

@@ -50,6 +50,9 @@ struct Session {
     txn_aborted: bool,
     /// Savepoints in creation order: (name, row snapshot at the mark).
     savepoints: Vec<(String, crate::storage::SavepointState)>,
+    /// Inline data for a COPY ... FROM STDIN that arrived in the same
+    /// protocol message as the statement.
+    copy_buffer: String,
     /// Open cursors: name -> (all rows, current position).
     cursors: HashMap<String, (Vec<Vec<Option<String>>>, Vec<(String, String)>, usize)>,
 }
@@ -88,6 +91,7 @@ impl Session {
             trigger_depth: 0,
             txn_aborted: false,
             savepoints: Vec::new(),
+            copy_buffer: String::new(),
             cursors: HashMap::new(),
         }
     }
@@ -352,6 +356,9 @@ impl Executor {
                     .remove(name)
                     .ok_or_else(|| format!("cursor \"{name}\" does not exist"))?;
                 Ok(QueryResult::empty("CLOSE CURSOR"))
+            }
+            Statement::Copy { table, columns, from, source, csv, header, delimiter } => {
+                self.copy(table, columns.as_ref(), *from, source, *csv, *header, *delimiter, db)
             }
             Statement::CreateType { name, variants, domain_of } => {
                 let mut st = crate::storage::lock(db);
@@ -2113,6 +2120,147 @@ impl Executor {
 
     /// Resolve uncorrelated IN (SELECT ...) into IN (value list) by running
     /// the subquery once against the current database.
+    /// COPY FROM STDIN/file and COPY TO STDOUT/file.
+    ///
+    /// The inline-data case (COPY ... FROM STDIN) is what psql sends during
+    /// pg_dump restores: the rows follow the statement in the same message
+    /// stream, so the protocol layer hands them to `copy_data`.
+    #[allow(clippy::too_many_arguments)]
+    fn copy(
+        &mut self,
+        table: &str,
+        columns: Option<&Vec<String>>,
+        from: bool,
+        source: &crate::ast::CopySource,
+        csv: bool,
+        header: bool,
+        delimiter: char,
+        db: &Db,
+    ) -> Result<QueryResult, String> {
+        use crate::ast::CopySource;
+        let data = match source {
+            CopySource::Stdin => std::mem::take(&mut self.session.copy_buffer),
+            CopySource::File(path) => std::fs::read_to_string(path)
+                .map_err(|e| format!("could not open file \"{path}\": {e}"))?,
+            CopySource::Stdout => String::new(),
+        };
+        if from {
+            let mut st = crate::storage::lock(db);
+            let txn = self.session.txn.unwrap_or(0);
+            let nn_cols: std::collections::HashSet<String> =
+                st.not_null.get(table).cloned().unwrap_or_default();
+            let t = st
+                .get_table_mut(table)
+                .ok_or_else(|| format!("relation \"{table}\" does not exist"))?;
+            let ncols = t.columns.len();
+            let target_idx: Vec<usize> = match columns {
+                Some(cols) => cols
+                    .iter()
+                    .map(|c| {
+                        t.column_index(c)
+                            .ok_or_else(|| format!("column \"{c}\" of relation \"{table}\" does not exist"))
+                    })
+                    .collect::<Result<_, _>>()?,
+                None => (0..ncols).collect(),
+            };
+            let col_types: Vec<DataType> = t.columns.iter().map(|(_, ty, _)| ty.clone()).collect();
+            let mut count = 0usize;
+            let mut skip_header = header;
+            for line in data.lines() {
+                if line.is_empty() || line == "\\." {
+                    continue;
+                }
+                if skip_header {
+                    skip_header = false;
+                    continue;
+                }
+                let fields = parse_copy_line(line, csv, delimiter);
+                if fields.len() != target_idx.len() {
+                    return Err(format!(
+                        "missing data for column (expected {} fields, got {})",
+                        target_idx.len(),
+                        fields.len()
+                    ));
+                }
+                let mut values = vec![Value::Null; ncols];
+                for (i, (_, _, default)) in t.columns.iter().enumerate() {
+                    if !target_idx.contains(&i) {
+                        if let Some(d) = default {
+                            values[i] = coerce(eval_default(d)?, &t.columns[i].1)?;
+                        }
+                    }
+                }
+                for (idx, field) in target_idx.iter().zip(fields.iter()) {
+                    let v = if csv && field == "\\N" {
+                        Value::Null
+                    } else if !csv && field == "\\N" {
+                        Value::Null
+                    } else {
+                        coerce(Value::Text(field.clone()), &col_types[*idx])?
+                    };
+                    values[*idx] = v;
+                }
+                for (i, (cname, _, _)) in t.columns.iter().enumerate() {
+                    if matches!(values[i], Value::Null) && nn_cols.contains(cname) {
+                        return Err(format!(
+                            "null value in column \"{cname}\" violates not-null constraint"
+                        ));
+                    }
+                }
+                t.rows.push(Row { xmin: txn, xmax: 0, values });
+                Self::index_insert(t, t.rows.len() - 1)?;
+                count += 1;
+            }
+            return Ok(QueryResult::empty(&format!("COPY {count}")));
+        }
+        // COPY TO: render rows.
+        let st = crate::storage::lock(db);
+        let t = st
+            .get_table(table)
+            .ok_or_else(|| format!("relation \"{table}\" does not exist"))?;
+        let target_idx: Vec<usize> = match columns {
+            Some(cols) => cols
+                .iter()
+                .map(|c| {
+                    t.column_index(c)
+                        .ok_or_else(|| format!("column \"{c}\" of relation \"{table}\" does not exist"))
+                })
+                .collect::<Result<_, _>>()?,
+            None => (0..t.columns.len()).collect(),
+        };
+        let mut out = String::new();
+        if header {
+            let names: Vec<String> = target_idx
+                .iter()
+                .map(|&i| t.columns[i].0.clone())
+                .collect();
+            out.push_str(&names.join(&delimiter.to_string()));
+            out.push('\n');
+        }
+        for r in t.rows.iter().filter(|r| r.xmax == 0) {
+            let fields: Vec<String> = target_idx
+                .iter()
+                .map(|&i| match format_value(r.values[i].clone()) {
+                    None => "\\N".to_string(),
+                    Some(v) => {
+                        if csv && v.contains([delimiter, '"', '\n']) {
+                            format!("\"{}\"", v.replace('"', "\"\""))
+                        } else {
+                            v
+                        }
+                    }
+                })
+                .collect();
+            out.push_str(&fields.join(&delimiter.to_string()));
+            out.push('\n');
+        }
+        Ok(QueryResult {
+            columns: vec![("copy".into(), "text".into())],
+            rows: vec![vec![Some(out.clone())]],
+            tag: format!("COPY {}", out.lines().count().saturating_sub(1)),
+        })
+    }
+
     /// Human-readable description of how a SELECT will be executed.
     fn plan_text(&self, sel: &Select, db: &Db) -> String {
         let mut lines: Vec<String> = Vec::new();
@@ -2156,6 +2304,11 @@ impl Executor {
             lines.push("  Limit".into());
         }
         lines.join("\n")
+    }
+
+    /// Hand inline COPY data to the next COPY ... FROM STDIN statement.
+    pub fn set_copy_data(&mut self, data: String) {
+        self.session.copy_buffer = data;
     }
 
     /// Advance / read a sequence, returning the value.
@@ -7230,6 +7383,53 @@ pub fn format_value(v: Value) -> Option<String> {
         // elements, and {} for an empty array.
         Value::Array(items) => Some(format_array_text(&items)),
     }
+}
+
+/// Split one COPY line into fields. Text mode honours backslash escapes;
+/// CSV mode honours double quotes with doubled-quote escaping.
+fn parse_copy_line(line: &str, csv: bool, delim: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    if csv {
+        let mut in_quotes = false;
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' if in_quotes => {
+                    if chars.peek() == Some(&'"') {
+                        cur.push('"');
+                        chars.next();
+                    } else {
+                        in_quotes = false;
+                    }
+                }
+                '"' => in_quotes = true,
+                d if d == delim && !in_quotes => out.push(std::mem::take(&mut cur)),
+                _ => cur.push(c),
+            }
+        }
+        out.push(cur);
+    } else {
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    if let Some(n) = chars.next() {
+                        cur.push(match n {
+                            't' => '\t',
+                            'n' => '\n',
+                            'r' => '\r',
+                            other => other,
+                        });
+                    }
+                }
+                d if d == delim => out.push(std::mem::take(&mut cur)),
+                _ => cur.push(c),
+            }
+        }
+        out.push(cur);
+    }
+    out
 }
 
 /// Parse PostgreSQL array text ('{1,2,3}', '{"a b","c"}', '{}') into values
