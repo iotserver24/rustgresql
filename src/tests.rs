@@ -320,10 +320,11 @@ fn group_by_having_aggregates() {
         "SELECT 3 | [[Some(\"east\"), Some(\"2\"), Some(\"30\")], [Some(\"north\"), Some(\"1\"), Some(\"1\")], [Some(\"west\"), Some(\"2\"), Some(\"20\")]]"
     );
     let tags = td.exec("SELECT region, avg(amount) FROM sales GROUP BY region HAVING sum(amount) > 10 ORDER BY region;");
-    // avg() returns a float like Postgres (15.0, not 15)
+    // PostgreSQL returns numeric for avg(), which prints 16 decimal places
+    // for integer input (verified against PostgreSQL 18).
     assert_eq!(
         tags[0],
-        "SELECT 2 | [[Some(\"east\"), Some(\"15.0\")], [Some(\"west\"), Some(\"10.0\")]]"
+        "SELECT 2 | [[Some(\"east\"), Some(\"15.0000000000000000\")], [Some(\"west\"), Some(\"10.0000000000000000\")]]"
     );
     // global aggregate without GROUP BY
     let tags = td.exec("SELECT count(*), min(amount), max(amount) FROM sales WHERE amount > 4;");

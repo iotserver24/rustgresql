@@ -1391,11 +1391,10 @@ impl Parser {
         let mut left = match self.next() {
             Token::Int(n) => Expr::Literal(Value::Int(n)),
             Token::Number(s) => {
-                // A decimal literal with more significant digits than f64 can
-                // hold becomes an exact NUMERIC, as in PostgreSQL; otherwise it
-                // stays a float so `1.5 + 1.5` prints 3.0.
-                let sig = s.chars().filter(|c| c.is_ascii_digit()).count();
-                if sig > 15 {
+                // In PostgreSQL a literal containing a decimal point (or an
+                // exponent) is NUMERIC, not float: `3.0` prints as "3.0" and
+                // arithmetic stays exact.
+                if s.contains('.') || s.contains('e') || s.contains('E') {
                     Expr::Literal(Value::Numeric(
                         crate::ast::Decimal::parse(&s)
                             .map_err(|e| format!("bad number: {e}"))?,
@@ -1468,6 +1467,18 @@ impl Parser {
                     } else if self.eat_symbol('*') {
                         self.expect_symbol(')')?;
                         Box::new(Expr::Star)
+                    } else if name == "position" {
+                        // position(substring IN string) -> strpos(string, substring).
+                        // The needle is parsed without operators so the `in`
+                        // keyword is not read as the IN predicate.
+                        let needle = self.parse_substring_arg()?;
+                        self.expect_keyword("in")?;
+                        let hay = self.parse_expr(0)?;
+                        self.expect_symbol(')')?;
+                        return Ok(Expr::FunctionN {
+                            name: "position".into(),
+                            args: vec![needle, hay],
+                        });
                     } else if name == "substring" || name == "substr" {
                         // Two accepted shapes, disambiguated after the first
                         // operand: SQL-standard `substring(x FROM a [FOR b])`
@@ -1624,8 +1635,42 @@ impl Parser {
                         }
                         continue;
                     }
-                    // NOT here belongs to the caller (NOT NULL constraint) — end this expression.
-                    break;
+                    // NOT LIKE / NOT ILIKE: fall through to the operator arms
+                    // below, which recognise the pair.
+                    if matches!(
+                        self.toks.get(self.pos + 1),
+                        Some(Token::Ident(k)) if k == "like" || k == "ilike"
+                    ) {
+                        BinOp::Like {
+                            negated: true,
+                            ci: matches!(
+                                self.toks.get(self.pos + 1),
+                                Some(Token::Ident(k)) if k == "ilike"
+                            ),
+                        }
+                    } else {
+                        // NOT here belongs to the caller (NOT NULL constraint)
+                        // — end this expression.
+                        break;
+                    }
+                }
+                // LIKE / ILIKE (and their NOT forms). These bind at
+                // comparison precedence, like the other predicates.
+                // The operator token is consumed by the generic `self.next()`
+                // further down, so these arms must NOT advance.
+                Token::Ident(kw) if kw == "like" => BinOp::Like { negated: false, ci: false },
+                Token::Ident(kw) if kw == "ilike" => BinOp::Like { negated: false, ci: true },
+                Token::Ident(kw) if kw == "not"
+                    && matches!(
+                        self.toks.get(self.pos + 1),
+                        Some(Token::Ident(k)) if k == "like" || k == "ilike"
+                    ) =>
+                {
+                    let ci = matches!(
+                        self.toks.get(self.pos + 1),
+                        Some(Token::Ident(k)) if k == "ilike"
+                    );
+                    BinOp::Like { negated: true, ci }
                 }
                 Token::Symbol('=') => BinOp::Eq,
                 Token::Symbol('<') => BinOp::Lt,
@@ -1643,7 +1688,15 @@ impl Parser {
             if prec < min_prec {
                 break;
             }
-            self.next();
+            // NOT LIKE / NOT ILIKE occupy two tokens.
+            if matches!(op, BinOp::Like { negated: true, .. })
+                && matches!(self.peek(), Token::Ident(k) if k == "not")
+            {
+                self.next(); // not
+                self.next(); // like / ilike
+            } else {
+                self.next();
+            }
             // <> and <= and >= come through as two symbols
             let op = match (op, self.peek()) {
                 (BinOp::Lt, Token::Symbol('=')) => {
@@ -2210,6 +2263,7 @@ fn precedence(op: BinOp) -> u8 {    match op {
         BinOp::Or => 1,
         BinOp::And => 2,
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 3,
+        BinOp::Like { .. } => 3,
         BinOp::Add | BinOp::Sub => 4,
         BinOp::Mul | BinOp::Div | BinOp::Mod => 5,
         BinOp::Pow => 6,

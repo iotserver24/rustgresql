@@ -158,3 +158,29 @@ INSERT INTO num2 VALUES (1.0);
 SELECT a = 1.00 FROM num2;
 SELECT 1::numeric / 0;
 SELECT * FROM num2 ORDER BY a;
+
+---
+
+-- LIKE / ILIKE patterns and escaping
+CREATE TABLE lk (v text);
+INSERT INTO lk VALUES ('apple'), ('banana'), ('avocado'), (NULL);
+SELECT v FROM lk WHERE v LIKE 'a%' ORDER BY v;
+SELECT v FROM lk WHERE v LIKE '_pple' ORDER BY v;
+SELECT v FROM lk WHERE v ILIKE 'A%' ORDER BY v;
+SELECT v FROM lk WHERE v NOT LIKE 'a%' AND v IS NOT NULL ORDER BY v;
+SELECT count(*) FROM lk WHERE v LIKE '%an%';
+
+---
+
+-- Scalar functions: rounding, padding, searching, avg typing
+SELECT round(2.567, 2);
+SELECT round(2.5), round(-2.5);
+SELECT ceil(2.1), floor(2.9);
+SELECT power(2, 10);
+SELECT lpad('7', 3, '0'), rpad('ab', 5, '.');
+SELECT position('b' in 'abc');
+SELECT length('abcdef'), reverse('abc');
+SELECT 3.0, 1.5 + 1.5, 100.00, 3.0 * 2;
+CREATE TABLE ag (g text, v int);
+INSERT INTO ag VALUES ('east', 10), ('east', 20), ('west', 5), ('west', 15);
+SELECT g, avg(v), sum(v), count(*) FROM ag GROUP BY g ORDER BY g;

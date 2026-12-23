@@ -278,6 +278,41 @@ impl Decimal {
         Some(Decimal { digits: a % b, scale })
     }
 
+    /// Round to `n` decimal places, half away from zero.
+    pub fn round_scale(self, n: i64) -> Decimal {
+        if n >= self.scale as i64 {
+            return self;
+        }
+        let drop = self.scale as i64 - n;
+        let mut q = self.digits;
+        for _ in 0..drop {
+            let rem = q % 10;
+            q /= 10;
+            if rem.abs() >= 5 {
+                q += if q < 0 { -1 } else { 1 };
+            }
+        }
+        Decimal { digits: q, scale: n.max(0) as u32 }
+    }
+
+    pub fn ceil(self) -> Decimal {
+        let rounded = self.round_scale(0);
+        if self.digits.rem_euclid(10i128.pow(self.scale)) > 0 {
+            Decimal { digits: rounded.digits + 1, scale: 0 }
+        } else {
+            rounded
+        }
+    }
+
+    pub fn floor(self) -> Decimal {
+        let rounded = self.round_scale(0);
+        if self.digits.rem_euclid(10i128.pow(self.scale)) > 0 {
+            Decimal { digits: rounded.digits - 1, scale: 0 }
+        } else {
+            rounded
+        }
+    }
+
     pub fn neg(self) -> Decimal {
         Decimal { digits: -self.digits, scale: self.scale }
     }
@@ -425,6 +460,8 @@ pub enum BinOp {
     /// PostgreSQL exponentiation: 2 ^ 10
     Pow,
     Concat,
+    /// SQL pattern match: `col LIKE 'a%'`. negated covers NOT LIKE.
+    Like { negated: bool, ci: bool },
 }
 
 #[derive(Debug, Clone)]

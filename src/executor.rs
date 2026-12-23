@@ -3357,11 +3357,23 @@ fn eval_aggregate(
                     if non_null.is_empty() {
                         return Ok(Value::Null);
                     }
-                    let mut sum = 0f64;
+                    // PostgreSQL returns numeric for avg() (and numeric with
+                    // 16 places for integer input), so it never looks like a
+                    // float and never drifts.
+                    let mut acc = Decimal { digits: 0, scale: 0 };
                     for v in &non_null {
-                        sum += as_f64(v)?;
+                        let d = match v {
+                            Value::Numeric(d) => *d,
+                            Value::Int(i) => Decimal { digits: *i as i128, scale: 0 },
+                            Value::Float(f) => {
+                                Decimal::parse(&format!("{f}")).map_err(|e| e)?
+                            }
+                            o => return Err(format!("avg requires numbers, got {o:?}")),
+                        };
+                        acc = acc.add(d).ok_or("numeric value out of range")?;
                     }
-                    Ok(Value::Float(sum / non_null.len() as f64))
+                    let n = Decimal { digits: non_null.len() as i128, scale: 0 };
+                    Ok(Value::Numeric(acc.div(n).ok_or("numeric value out of range")?))
                 }
                 "min" => non_null
                     .iter()
@@ -3839,6 +3851,40 @@ fn eval(
                 }),
                 // Single-argument forms of the trim family: Postgres accepts
                 // trim(s) as well as trim(s, chars).
+                // Numeric helpers whose single-argument form is common.
+                "ceil" | "ceiling" => Ok(match v {
+                    Value::Int(i) => Value::Int(i),
+                    Value::Float(f) => Value::Float(f.ceil()),
+                    Value::Numeric(d) => Value::Numeric(d.ceil()),
+                    Value::Null => Value::Null,
+                    o => return Err(format!("function {name} requires a number, got {o:?}")),
+                }),
+                "floor" => Ok(match v {
+                    Value::Int(i) => Value::Int(i),
+                    Value::Float(f) => Value::Float(f.floor()),
+                    Value::Numeric(d) => Value::Numeric(d.floor()),
+                    Value::Null => Value::Null,
+                    o => return Err(format!("function floor requires a number, got {o:?}")),
+                }),
+                // round(x) — half away from zero, like PostgreSQL.
+                "round" => Ok(match v {
+                    Value::Int(i) => Value::Int(i),
+                    Value::Float(f) => Value::Float(round_half_away(f, 0)),
+                    Value::Numeric(d) => Value::Numeric(d.round_scale(0)),
+                    Value::Null => Value::Null,
+                    o => return Err(format!("function round requires a number, got {o:?}")),
+                }),
+                // length/char_length on text.
+                "length" | "char_length" | "character_length" => Ok(match v {
+                    Value::Text(s) => Value::Int(s.chars().count() as i64),
+                    Value::Null => Value::Null,
+                    o => return Err(format!("function {name} requires text, got {o:?}")),
+                }),
+                "reverse" => Ok(match v {
+                    Value::Text(s) => Value::Text(s.chars().rev().collect()),
+                    Value::Null => Value::Null,
+                    o => return Err(format!("function reverse requires text, got {o:?}")),
+                }),
                 // md5 is in core PostgreSQL (not an extension).
                 "md5" => Ok(match v {
                     Value::Text(s) => Value::Text(md5_hex(s.as_bytes())),
@@ -3892,6 +3938,79 @@ fn eval(
                     .filter(|v| v != &Value::Null)
                     .max_by(|a, b| cmp_values(a.clone(), b.clone()))
                     .unwrap_or(Value::Null)),
+                // round(x, n) — n decimal places, half away from zero.
+                "round" => {
+                    if vals.len() != 2 {
+                        return Err("round(x, n) expects two arguments".into());
+                    }
+                    let n = match &vals[1] {
+                        Value::Int(i) => *i,
+                        o => return Err(format!("round scale must be an integer, got {o:?}")),
+                    };
+                    match &vals[0] {
+                        Value::Numeric(d) => Ok(Value::Numeric(d.round_scale(n))),
+                        Value::Float(f) => Ok(Value::Float(round_half_away(*f, n))),
+                        Value::Int(i) => Ok(Value::Int(*i)),
+                        Value::Null => Ok(Value::Null),
+                        o => Err(format!("round requires a number, got {o:?}")),
+                    }
+                }
+                "power" | "pow" => {
+                    if vals.len() != 2 {
+                        return Err("power(x, y) expects two arguments".into());
+                    }
+                    match (&vals[0], &vals[1]) {
+                        (Value::Numeric(a), Value::Int(b)) => {
+                            let mut acc = Decimal { digits: 1, scale: 0 };
+                            for _ in 0..(*b).abs() {
+                                acc = acc.mul(*a).ok_or("numeric value out of range")?;
+                            }
+                            if *b < 0 {
+                                Ok(Value::Numeric(
+                                    Decimal { digits: 1, scale: 0 }
+                                        .div(acc)
+                                        .ok_or("numeric value out of range")?,
+                                ))
+                            } else {
+                                Ok(Value::Numeric(acc))
+                            }
+                        }
+                        (a, b) => Ok(Value::Float(as_f64(a)?.powf(as_f64(b)?))),
+                    }
+                }
+                "lpad" | "rpad" => {
+                    let s = match vals.first() {
+                        Some(Value::Text(s)) => s.clone(),
+                        Some(Value::Null) | None => return Ok(Value::Null),
+                        o => return Err(format!("{name} requires text, got {o:?}")),
+                    };
+                    let len = match vals.get(1) {
+                        Some(Value::Int(i)) => *i,
+                        o => return Err(format!("{name} length must be an integer, got {o:?}")),
+                    };
+                    let fill = match vals.get(2) {
+                        Some(Value::Text(f)) => f.clone(),
+                        _ => " ".to_string(),
+                    };
+                    Ok(Value::Text(pad_string(&s, len, &fill, name == "lpad")))
+                }
+                // position(sub in str) — 1-based, 0 when absent.
+                "position" | "strpos" => {
+                    let needle = match vals.first() {
+                        Some(Value::Text(s)) => s.clone(),
+                        Some(Value::Null) | None => return Ok(Value::Null),
+                        o => return Err(format!("position requires text, got {o:?}")),
+                    };
+                    let hay = match vals.get(1) {
+                        Some(Value::Text(s)) => s.clone(),
+                        Some(Value::Null) => return Ok(Value::Null),
+                        o => return Err(format!("position requires text, got {o:?}")),
+                    };
+                    Ok(Value::Int(match hay.find(&needle) {
+                        Some(byte_idx) => hay[..byte_idx].chars().count() as i64 + 1,
+                        None => 0,
+                    }))
+                }
                 "coalesce" => Ok(vals
                     .into_iter()
                     .find(|v| v != &Value::Null)
@@ -4067,6 +4186,9 @@ fn eval(
             let l = eval(left, cols, row)?;
             let r = eval(right, cols, row)?;
             match op {
+                BinOp::Like { negated, ci } => {
+                    return like_op(l, r, *negated, *ci);
+                }
                 BinOp::Concat => {
                     if l == Value::Null || r == Value::Null {
                         return Ok(Value::Null);
@@ -4113,6 +4235,114 @@ fn bool_op(l: Value, r: Value, f: impl Fn(bool, bool) -> bool) -> Result<Value, 
         (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
         (l, r) => Err(format!("cannot compare {l:?} with {r:?}")),
     }
+}
+
+/// Round half away from zero (PostgreSQL's numeric rounding), to `n`
+/// decimal places.
+fn round_half_away(f: f64, n: i64) -> f64 {
+    let scale = 10f64.powi(n as i32);
+    let scaled = f * scale;
+    let rounded = if scaled >= 0.0 {
+        (scaled + 0.5).floor()
+    } else {
+        (scaled - 0.5).ceil()
+    };
+    rounded / scale
+}
+
+/// Pad `s` to `len` characters with `fill`, on the left (lpad) or right.
+fn pad_string(s: &str, len: i64, fill: &str, left: bool) -> String {
+    let cur = s.chars().count() as i64;
+    if len <= 0 {
+        return String::new();
+    }
+    if cur >= len {
+        // PostgreSQL truncates to len.
+        return s.chars().take(len as usize).collect();
+    }
+    let need = (len - cur) as usize;
+    if fill.is_empty() {
+        return s.to_string();
+    }
+    let pad: String = fill.chars().cycle().take(need).collect();
+    if left {
+        format!("{pad}{s}")
+    } else {
+        format!("{s}{pad}")
+    }
+}
+
+/// SQL LIKE matching. `%` matches any run of characters, `_` matches one,
+/// and a backslash escapes the next character (PostgreSQL's default). ILIKE
+/// is the case-insensitive form.
+fn like_op(l: Value, r: Value, negated: bool, ci: bool) -> Result<Value, String> {
+    if l == Value::Null || r == Value::Null {
+        return Ok(Value::Null);
+    }
+    let text = match &l {
+        Value::Text(s) => s.clone(),
+        other => crate::executor::format_value(other.clone()).unwrap_or_default(),
+    };
+    let pattern = match &r {
+        Value::Text(s) => s.clone(),
+        other => crate::executor::format_value(other.clone()).unwrap_or_default(),
+    };
+    let (text, pattern) = if ci {
+        (text.to_lowercase(), pattern.to_lowercase())
+    } else {
+        (text, pattern)
+    };
+    let matched = like_match(&pattern.chars().collect::<Vec<_>>(), &text.chars().collect::<Vec<_>>());
+    Ok(Value::Bool(if negated { !matched } else { matched }))
+}
+
+/// Backtracking LIKE matcher over char slices.
+fn like_match(pat: &[char], text: &[char]) -> bool {
+    // Iterative to avoid deep recursion on long strings.
+    let (mut p, mut t) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (usize::MAX, 0usize);
+    while t < text.len() {
+        if p < pat.len() {
+            match pat[p] {
+                '%' => {
+                    star_p = p;
+                    star_t = t;
+                    p += 1;
+                    continue;
+                }
+                '_' => {
+                    p += 1;
+                    t += 1;
+                    continue;
+                }
+                '\\' if p + 1 < pat.len() => {
+                    if pat[p + 1] == text[t] {
+                        p += 2;
+                        t += 1;
+                        continue;
+                    }
+                }
+                c if c == text[t] => {
+                    p += 1;
+                    t += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        // Backtrack to the last '%' and consume one more character.
+        if star_p == usize::MAX {
+            return false;
+        }
+        p = star_p + 1;
+        star_t += 1;
+        t = star_t;
+    }
+    // Trailing '%'s in the pattern match the empty remainder.
+    while p < pat.len() && pat[p] == '%' {
+        p += 1;
+    }
+    p == pat.len()
 }
 
 fn arith(l: Value, r: Value, op: BinOp) -> Result<Value, String> {
@@ -4465,14 +4695,16 @@ pub fn format_value(v: Value) -> Option<String> {
     }
 }
 
-/// Format floats the way Postgres does (shortest repr, no trailing .0).
+/// Format floats the way Postgres does: shortest round-trip repr, no
+/// trailing ".0" (2.0 prints as "2"), and the special spellings.
 fn format_float(f: f64) -> String {
-    if f == f.trunc() && f.abs() < 1e15 {
-        format!("{f:.1}")
-    } else {
-        let s = format!("{f}");
-        s
+    if f.is_nan() {
+        return "NaN".to_string();
     }
+    if f.is_infinite() {
+        return if f > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
+    }
+    format!("{f}")
 }
 
 fn infer_type(v: &Value) -> String {

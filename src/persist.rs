@@ -257,6 +257,12 @@ fn expr_to_sql(e: &Expr) -> String {
                 crate::ast::BinOp::Div => "/",
                 crate::ast::BinOp::Mod => "%",
                 crate::ast::BinOp::Pow => "^",
+                crate::ast::BinOp::Like { negated, ci } => match (negated, ci) {
+                    (false, false) => "LIKE",
+                    (false, true) => "ILIKE",
+                    (true, false) => "NOT LIKE",
+                    (true, true) => "NOT ILIKE",
+                },
                 crate::ast::BinOp::And => " AND ",
                 crate::ast::BinOp::Or => " OR ",
                 crate::ast::BinOp::Concat => "||",
