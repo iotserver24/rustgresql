@@ -1455,19 +1455,18 @@ impl Parser {
                 // record them so the executor reports "not supported" rather
                 // than silently dropping part of a multi-action statement.
                 self.pos = save;
-                let head = self
-                    .peek()
-                    .clone();
-                self.next();
-                self.skip_to_action_boundary();
+                let head = self.peek().clone();
                 let name = match head {
                     Token::Ident(k) => k,
                     t => format!("{t:?}"),
                 };
-                // ATTACH/DETACH PARTITION and ENABLE/DISABLE TRIGGER are
-                // accepted: they change partitioning metadata that this
-                // engine now models, or trigger state it does not gate on.
-                if name == "attach" && self.eat_keyword("partition") {
+                // Recognised actions must be parsed before the generic
+                // skip-to-boundary consumes their tokens.
+                if name == "attach"
+                    && matches!(self.peek_nth(1), Token::Ident(k) if k == "partition")
+                {
+                    self.next(); // attach
+                    self.next(); // partition
                     let child = self.parse_table_name()?;
                     self.expect_keyword("for")?;
                     self.expect_keyword("values")?;
@@ -1486,19 +1485,38 @@ impl Parser {
                         self.expect_symbol('(')?;
                         let st_i = self.pos;
                         self.skip_parens()?;
-                        PartitionBound::List(split_bound_list(&self.tokens_to_text(st_i, self.pos - 1)))
+                        PartitionBound::List(split_bound_list(&self.tokens_to_text(
+                            st_i,
+                            self.pos - 1,
+                        )))
                     } else if self.eat_keyword("default") {
                         PartitionBound::Default
                     } else {
                         return Err("expected FOR VALUES after ATTACH PARTITION".into());
                     };
                     actions.push(AlterAction::AttachPartition { child, bound });
-                } else if name == "detach" && self.eat_keyword("partition") {
+                    if self.eat_symbol(',') {
+                        continue;
+                    }
+                    break;
+                }
+                if name == "detach"
+                    && matches!(self.peek_nth(1), Token::Ident(k) if k == "partition")
+                {
+                    self.next(); // detach
+                    self.next(); // partition
                     let child = self.parse_table_name()?;
                     actions.push(AlterAction::DetachPartition { child });
-                } else if name == "enable" || name == "disable" {
-                    // no trigger gating, so the statement is a no-op
-                } else {
+                    if self.eat_symbol(',') {
+                        continue;
+                    }
+                    break;
+                }
+                self.next();
+                self.skip_to_action_boundary();
+                // ENABLE/DISABLE TRIGGER has nothing to gate in this engine,
+                // so it is accepted as a no-op rather than reported unsupported.
+                if name != "enable" && name != "disable" {
                     actions.push(AlterAction::Unsupported { sql: name.to_uppercase() });
                 }
             }
@@ -1831,9 +1849,40 @@ impl Parser {
             self.expect_keyword("as")?;
             self.eat_keyword("materialized") || self.eat_keyword("not") && self.eat_keyword("materialized");
             self.expect_symbol('(')?;
-            let body = match self.parse_statement()? {
-                Statement::Select(s) => s,
-                _ => return Err("only SELECT allowed in CTE body (v1)".into()),
+            // A CTE body may be a SELECT, a VALUES list, or an INSERT/UPDATE/
+            // DELETE with RETURNING. VALUES is rewritten into a SELECT so the
+            // rest of the pipeline stays unchanged.
+            let body = if self.peek() == Token::Ident("values".into()) {
+                self.next();
+                let mut rows: Vec<Vec<Expr>> = Vec::new();
+                loop {
+                    self.expect_symbol('(')?;
+                    let mut row = Vec::new();
+                    loop {
+                        row.push(self.parse_expr(0)?);
+                        if self.eat_symbol(',') {
+                            continue;
+                        }
+                        break;
+                    }
+                    self.expect_symbol(')')?;
+                    rows.push(row);
+                    if self.eat_symbol(',') {
+                        continue;
+                    }
+                    break;
+                }
+                values_rows_to_select(rows)
+            } else {
+                match self.parse_statement()? {
+                    Statement::Select(s) => s,
+                    Statement::CompoundSelect(cs) => *cs.first,
+                    other => {
+                        return Err(format!(
+                            "only SELECT or VALUES allowed in CTE body, got {other:?}"
+                        ))
+                    }
+                }
             };
             self.expect_symbol(')')?;
             ctes.push((name, cols, Box::new(body)));
@@ -2151,6 +2200,28 @@ impl Parser {
             };
             FromItem::Table(name, alias)
         };
+        // Old-style comma join: `FROM a, b` is an INNER JOIN with ON true.
+        while self.eat_symbol(',') {
+            let right = if self.eat_symbol('(') {
+                self.parse_from_paren_item()?
+            } else {
+                let name = self.parse_table_name()?;
+                let alias = if self.eat_keyword("as") {
+                    Some(self.parse_ident()?)
+                } else if matches!(self.peek(), Token::Ident(s) if !is_reserved(&s)) {
+                    Some(self.parse_ident()?)
+                } else {
+                    None
+                };
+                FromItem::Table(name, alias)
+            };
+            left = FromItem::Join {
+                left: Box::new(left),
+                right: Box::new(right),
+                kind: JoinKind::Inner,
+                on: Expr::Literal(Value::Bool(true)),
+            };
+        }
         loop {
             let kind = if self.eat_keyword("inner") {
                 if !self.eat_keyword("join") {
@@ -3365,6 +3436,24 @@ fn split_sql_statements(src: &str) -> Vec<String> {
 
 /// Keywords that end an expression clause and must never be taken as an
 /// implicit alias or otherwise consumed greedily.
+/// Rewrite a VALUES list into an equivalent SELECT over an inline table, so
+/// CTE and derived-table paths (which only understand SELECT) can carry it.
+fn values_rows_to_select(rows: Vec<Vec<Expr>>) -> Select {
+    Select {
+        items: vec![SelectItem::Wildcard],
+        from: Some(FromItem::Values(rows, None, Vec::new())),
+        ctes: Vec::new(),
+        where_clause: None,
+        group_by: Vec::new(),
+        having: None,
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        distinct: false,
+        distinct_on: Vec::new(),
+    }
+}
+
 /// Split a comma-separated bound list into raw text items.
 fn split_bound_list(text: &str) -> Vec<String> {
     text.split(',')

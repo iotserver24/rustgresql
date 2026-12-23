@@ -2901,7 +2901,9 @@ impl Executor {
         // (FROM (SELECT...)) run sub-selects that may lock too — materialize
         // them here as well.
         let joined: Option<Table> = match &sel.from {
-            Some(FromItem::Join { .. }) => Some(exec_join(sel.from.as_ref().unwrap(), db)?),
+            Some(FromItem::Join { .. }) => {
+                Some(exec_join_ctx(sel.from.as_ref().unwrap(), db, &cte_tables)?)
+            }
             Some(FromItem::Subquery(sub, alias)) => {
                 let r = self.run_select_body(sub, db)?;
                 let cols: Vec<(String, DataType, Option<Expr>)> = r
@@ -5003,18 +5005,30 @@ fn subst_outer_select(
 /// Execute a FROM join tree: nested-loop inner/left join producing one merged
 /// table (columns = left ++ right, rows matched on the ON condition).
 fn exec_join(fi: &FromItem, db: &Db) -> Result<Table, String> {
+    exec_join_ctx(fi, db, &[])
+}
+
+/// Join execution with access to visible CTE tables, so a join may reference
+/// a CTE by name (`FROM q1 a, q1 b`).
+fn exec_join_ctx(fi: &FromItem, db: &Db, ctes: &[(String, Table)]) -> Result<Table, String> {
+    let lookup_cte =
+        |name: &str| -> Option<Table> { ctes.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone()) };
     let FromItem::Join { left, right, kind, on } = fi else {
         return Err("exec_join: not a join".into());
     };
     let lt = match &**left {
         FromItem::Table(name, _) => {
-            let st = crate::storage::lock(db);
-            match st.get_table(name).cloned().or_else(|| st.catalog(name)) {
-                Some(t) => t,
-                None => return Err(format!("relation \"{name}\" does not exist")),
+            if let Some(t) = lookup_cte(name) {
+                t
+            } else {
+                let st = crate::storage::lock(db);
+                match st.get_table(name).cloned().or_else(|| st.catalog(name)) {
+                    Some(t) => t,
+                    None => return Err(format!("relation \"{name}\" does not exist")),
+                }
             }
         }
-        FromItem::Join { .. } => exec_join(left, db)?,
+        FromItem::Join { .. } => exec_join_ctx(left, db, ctes)?,
         // Subquery inside a join: materialize via a one-off select on a
         // throwaway session (sub-selects run in autocommit here).
         FromItem::Subquery(sub, _) => {
@@ -5075,13 +5089,17 @@ fn exec_join(fi: &FromItem, db: &Db) -> Result<Table, String> {
     };
     let rt = match &**right {
         FromItem::Table(name, _) => {
-            let st = crate::storage::lock(db);
-            match st.get_table(name).cloned().or_else(|| st.catalog(name)) {
-                Some(t) => t,
-                None => return Err(format!("relation \"{name}\" does not exist")),
+            if let Some(t) = lookup_cte(name) {
+                t
+            } else {
+                let st = crate::storage::lock(db);
+                match st.get_table(name).cloned().or_else(|| st.catalog(name)) {
+                    Some(t) => t,
+                    None => return Err(format!("relation \"{name}\" does not exist")),
+                }
             }
         }
-        FromItem::Join { .. } => exec_join(right, db)?,
+        FromItem::Join { .. } => exec_join_ctx(right, db, ctes)?,
         FromItem::Subquery(sub, _) => {
             let mut ex = Executor::new();
             let r = ex.run_select_body_fn(sub, db)?;

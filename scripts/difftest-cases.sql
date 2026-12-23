@@ -883,3 +883,21 @@ CREATE TABLE pd_def PARTITION OF pd DEFAULT;
 INSERT INTO pd VALUES (50), (500);
 SELECT v FROM pd ORDER BY v;
 SELECT v FROM pd_def;
+
+---
+
+-- CTEs: column aliases, VALUES bodies, self-join of a CTE
+WITH q1(x, y) AS (SELECT 1, 2) SELECT * FROM q1;
+WITH q1(x, y) AS (SELECT 1, 2) SELECT a.x, b.y FROM q1 a, q1 b;
+WITH v(a, b) AS (VALUES (1, 'x'), (2, 'y')) SELECT a, b FROM v ORDER BY a;
+WITH n AS (VALUES (5)) SELECT count(*) FROM n;
+
+---
+
+-- ALTER TABLE ATTACH/DETACH PARTITION
+CREATE TABLE ap (v int) PARTITION BY RANGE (v);
+CREATE TABLE ap_lo (v int);
+ALTER TABLE ap ATTACH PARTITION ap_lo FOR VALUES FROM (0) TO (10);
+INSERT INTO ap VALUES (5);
+SELECT v FROM ap;
+SELECT v FROM ap_lo;
