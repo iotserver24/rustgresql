@@ -758,3 +758,80 @@ fn numeric_column_stores_exactly() {
     let tags = td.exec("SELECT sum(amount) FROM money;");
     assert_eq!(tags[0], "SELECT 1 | [[Some(\"1234567890123456809.55\")]]");
 }
+
+#[test]
+fn correlated_subqueries_see_the_outer_row() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE cq (id int, v int);");
+    td.exec("INSERT INTO cq VALUES (1, 10), (2, 20), (3, 30);");
+    // The subquery's predicate refers to the outer row, so each row gets its
+    // own answer.
+    let tags = td.exec("SELECT id FROM cq WHERE NOT EXISTS (SELECT 1 FROM cq x WHERE x.v > 25 AND x.id = cq.id) ORDER BY id;");
+    assert_eq!(tags[0], "SELECT 2 | [[Some(\"1\")], [Some(\"2\")]]");
+    let tags = td.exec("SELECT id FROM cq WHERE EXISTS (SELECT 1 FROM cq x WHERE x.v > 25 AND x.id = cq.id);");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"3\")]]");
+    // Correlated scalar subquery.
+    let tags = td.exec("SELECT id, (SELECT count(*) FROM cq y WHERE y.v <= cq.v) FROM cq ORDER BY id;");
+    assert_eq!(
+        tags[0],
+        "SELECT 3 | [[Some(\"1\"), Some(\"1\")], [Some(\"2\"), Some(\"2\")], [Some(\"3\"), Some(\"3\")]]"
+    );
+}
+
+#[test]
+fn distinct_and_distinct_aggregates() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE dg (g text, v int);");
+    td.exec("INSERT INTO dg VALUES ('a', 1), ('a', 2), ('b', 5), ('c', 1);");
+    let tags = td.exec("SELECT DISTINCT v FROM dg ORDER BY v;");
+    assert_eq!(tags[0], "SELECT 3 | [[Some(\"1\")], [Some(\"2\")], [Some(\"5\")]]");
+    let tags = td.exec("SELECT count(DISTINCT v) FROM dg;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"3\")]]");
+    let tags = td.exec("SELECT sum(DISTINCT v), avg(DISTINCT v) FROM dg;");
+    assert_eq!(
+        tags[0],
+        // PostgreSQL's numeric division scale for 8/3 is 16 places.
+        "SELECT 2 | [[Some(\"8\"), Some(\"2.6666666666666667\")]]"
+    );
+}
+
+#[test]
+fn aggregate_over_empty_table_yields_null() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE et (v int);");
+    let tags = td.exec("SELECT count(*), sum(v), avg(v), min(v), max(v) FROM et;");
+    assert_eq!(
+        tags[0],
+        "SELECT 5 | [[Some(\"0\"), None, None, None, None]]"
+    );
+}
+
+#[test]
+fn scalar_functions_match_postgres() {
+    let mut td = TestDb::new();
+    let tags = td.exec("SELECT repeat('ab', 3), replace('aXb', 'X', '-'), split_part('a,b,c', ',', 2);");
+    assert_eq!(
+        tags[0],
+        "SELECT 1 | [[Some(\"ababab\"), Some(\"a-b\"), Some(\"b\")]]"
+    );
+    let tags = td.exec("SELECT mod(10, 3), sqrt(16), trunc(1.9);");
+    // The tag counts result rows, not columns.
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"1\"), Some(\"4\"), Some(\"1\")]]");
+    // Prefix NOT is not a function call.
+    let tags = td.exec("SELECT NOT (1 = 2);");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"t\")]]");
+    let tags = td.exec("SELECT NOT (1 = 1);");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"f\")]]");
+}
+
+#[test]
+fn window_functions_project_the_right_column_count() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE wq (g text, v int);");
+    td.exec("INSERT INTO wq VALUES ('a', 1), ('a', 2), ('b', 3);");
+    let tags = td.exec("SELECT g, v, row_number() OVER (PARTITION BY g ORDER BY v) FROM wq ORDER BY g, v;");
+    assert_eq!(
+        tags[0],
+        "SELECT 3 | [[Some(\"a\"), Some(\"1\"), Some(\"1\")], [Some(\"a\"), Some(\"2\"), Some(\"2\")], [Some(\"b\"), Some(\"3\"), Some(\"1\")]]"
+    );
+}

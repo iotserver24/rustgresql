@@ -1720,6 +1720,10 @@ impl Executor {
                 name: name.clone(),
                 arg: Box::new(self.resolve_subqueries(arg, db)?),
             }),
+            Expr::DistinctAgg { name, arg } => Ok(Expr::DistinctAgg {
+                name: name.clone(),
+                arg: Box::new(self.resolve_subqueries(arg, db)?),
+            }),
             Expr::FunctionN { name, args } => Ok(Expr::FunctionN {
                 name: name.clone(),
                 args: args
@@ -2393,7 +2397,8 @@ impl Executor {
         // everything (count(*)'s earlier fast path already returned).
         let is_aggregate = sel.items.iter().any(|it| matches!(it,
             SelectItem::Expr { expr: Expr::Function { name, .. }, .. }
-            if matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max")));
+            if matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max"))
+            || matches!(it, SelectItem::Expr { expr: Expr::DistinctAgg { .. }, .. }));
         let rows = if !sel.group_by.is_empty() || sel.having.is_some() {
             let table_cols_ref = table_cols.clone().unwrap_or_default();
             // Compute group keys once per row (no re-eval per group).
@@ -2756,24 +2761,30 @@ impl Executor {
                     Eval(Expr),
                     Count,
                 }
-                let plan: Vec<Proj> = items
+                // Window functions are appended from `win_values` in item
+                // order, so the row plan skips them entirely (a window node
+                // has no per-row value to evaluate).
+                let plan: Vec<Option<Proj>> = items
                     .iter()
                     .map(|(item, idx)| match item {
-                        SelectItem::Expr { expr: Expr::Column(_), .. } if idx.is_some() => Proj::Idx(idx.unwrap()),
+                        SelectItem::Expr { expr: Expr::WindowFn { .. }, .. } => None,
+                        SelectItem::Expr { expr: Expr::Column(_), .. } if idx.is_some() => {
+                            Some(Proj::Idx(idx.unwrap()))
+                        }
                         SelectItem::Expr { expr: Expr::Function { name, arg }, .. } if name == "count" => {
                             // count(*) over the fast-path row set or count(col):
                             // both collapse to the marker the aggregate path made.
                             let _ = arg;
-                            Proj::Count
+                            Some(Proj::Count)
                         }
-                        SelectItem::Expr { expr, .. } => Proj::Eval(expr.clone()),
+                        SelectItem::Expr { expr, .. } => Some(Proj::Eval(expr.clone())),
                         SelectItem::Wildcard => unreachable!(),
                     })
                     .collect();
                 let mut out = Vec::with_capacity(rows.len());
                 for (ri, vals) in rows.iter().enumerate() {
-                    let mut row = Vec::with_capacity(plan.len());
-                    for p in &plan {
+                    let mut row = Vec::with_capacity(plan.len() + win_values.len());
+                    for p in plan.iter().flatten() {
                         let v = match p {
                             Proj::Idx(i) => vals[*i].clone(),
                             Proj::Count => vals.first().cloned().unwrap_or(Value::Int(0)),
@@ -2788,8 +2799,22 @@ impl Executor {
                     }
                     out.push(row);
                 }
-                let mut names = names;
-                let mut types = types;
+                let mut out = if sel.distinct { dedup_rows(out) } else { out };
+                // Window items are excluded here: their columns come from
+                // win_names, appended next. Counting them twice produced a
+                // RowDescription with more fields than the DataRow.
+                let mut names: Vec<String> = names
+                    .into_iter()
+                    .zip(items.iter())
+                    .filter(|(_, (item, _))| !matches!(item, SelectItem::Expr { expr: Expr::WindowFn { .. }, .. }))
+                    .map(|(n, _)| n)
+                    .collect();
+                let mut types: Vec<String> = types
+                    .into_iter()
+                    .zip(items.iter())
+                    .filter(|(_, (item, _))| !matches!(item, SelectItem::Expr { expr: Expr::WindowFn { .. }, .. }))
+                    .map(|(t, _)| t)
+                    .collect();
                 names.extend(win_names.iter().map(|(n, _)| n.clone()));
                 types.extend(win_names.iter().map(|(_, t)| t.clone()));
                 let n = out.len();
@@ -3392,6 +3417,25 @@ impl Value {
 // (the value differs per row), so they are rewritten into references to extra
 // result columns computed per row.
 //
+/// SELECT DISTINCT: keep the first row of each distinct value tuple.
+/// Comparison uses the engine's own ordering, so NULLs collapse to a single
+/// row as in PostgreSQL.
+fn dedup_rows(rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+    let mut out: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let dup = out.iter().any(|r| {
+            r.len() == row.len()
+                && r.iter().zip(row.iter()).all(|(a, b)| {
+                    cmp_values(a.clone(), b.clone()) == std::cmp::Ordering::Equal
+                })
+        });
+        if !dup {
+            out.push(row);
+        }
+    }
+    out
+}
+
 // Index keys: NULLs are excluded from B-tree indexes (Postgres default:
 // NULLs are not equal to anything, kept out of unique enforcement).
 
@@ -3422,7 +3466,9 @@ fn expr_needs_correlation(e: &Expr, prefixes: &[String]) -> bool {
         Expr::Binary { left, right, .. } => {
             expr_needs_correlation(left, prefixes) || expr_needs_correlation(right, prefixes)
         }
-        Expr::Function { arg, .. } => expr_needs_correlation(arg, prefixes),
+        Expr::Function { arg, .. } | Expr::DistinctAgg { arg, .. } => {
+            expr_needs_correlation(arg, prefixes)
+        }
         Expr::FunctionN { args, .. } => args.iter().any(|a| expr_needs_correlation(a, prefixes)),
         Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => expr_needs_correlation(expr, prefixes),
         Expr::Case { branches, else_branch } => {
@@ -3470,7 +3516,7 @@ fn for_each_column(e: &Expr, f: &mut impl FnMut(&str)) {
             for_each_column(left, f);
             for_each_column(right, f);
         }
-        Expr::Function { arg, .. } => for_each_column(arg, f),
+        Expr::Function { arg, .. } | Expr::DistinctAgg { arg, .. } => for_each_column(arg, f),
         Expr::FunctionN { args, .. } => args.iter().for_each(|a| for_each_column(a, f)),
         Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => for_each_column(expr, f),
         Expr::Case { branches, else_branch } => {
@@ -3519,6 +3565,7 @@ fn rewrite_corr_select(sel: &Select, prefixes: &[String], nodes: &mut Vec<Expr>)
         order_by: sel.order_by.clone(),
         limit: sel.limit,
         offset: sel.offset,
+        distinct: sel.distinct,
     }
 }
 
@@ -3543,6 +3590,10 @@ fn rewrite_corr_expr(e: &Expr, prefixes: &[String], nodes: &mut Vec<Expr>) -> Ex
             right: Box::new(rewrite_corr_expr(right, prefixes, nodes)),
         },
         Expr::Function { name, arg } => Expr::Function {
+            name: name.clone(),
+            arg: Box::new(rewrite_corr_expr(arg, prefixes, nodes)),
+        },
+        Expr::DistinctAgg { name, arg } => Expr::DistinctAgg {
             name: name.clone(),
             arg: Box::new(rewrite_corr_expr(arg, prefixes, nodes)),
         },
@@ -3625,6 +3676,10 @@ fn subst_outer_literals(
             name: name.clone(),
             arg: Box::new(subst_outer_literals(arg, prefixes, cols, row)),
         },
+        Expr::DistinctAgg { name, arg } => Expr::DistinctAgg {
+            name: name.clone(),
+            arg: Box::new(subst_outer_literals(arg, prefixes, cols, row)),
+        },
         Expr::FunctionN { name, args } => Expr::FunctionN {
             name: name.clone(),
             args: args.iter().map(|a| subst_outer_literals(a, prefixes, cols, row)).collect(),
@@ -3681,6 +3736,7 @@ fn subst_outer_select(
         order_by: sel.order_by.clone(),
         limit: sel.limit,
         offset: sel.offset,
+        distinct: sel.distinct,
     }
 }
 
@@ -3782,6 +3838,91 @@ fn eval_aggregate(
 ) -> Result<Value, String> {
     let _ = items;
     match expr {
+        // count(DISTINCT x) etc: distinct values only, then the ordinary
+        // aggregate over that smaller set.
+        Expr::DistinctAgg { name, arg } => {
+            let mut uniq: Vec<Value> = Vec::with_capacity(grp.len());
+            for row in grp {
+                let v = eval(arg, Some(cols), Some(row))?;
+                if matches!(v, Value::Null) {
+                    continue;
+                }
+                if !uniq
+                    .iter()
+                    .any(|u| cmp_values(u.clone(), v.clone()) == std::cmp::Ordering::Equal)
+                {
+                    uniq.push(v);
+                }
+            }
+            match name.as_str() {
+                "count" => Ok(Value::Int(uniq.len() as i64)),
+                "min" => Ok(uniq
+                    .iter()
+                    .min_by(|a, b| cmp_values((*a).clone(), (*b).clone()))
+                    .cloned()
+                    .unwrap_or(Value::Null)),
+                "max" => Ok(uniq
+                    .iter()
+                    .max_by(|a, b| cmp_values((*a).clone(), (*b).clone()))
+                    .cloned()
+                    .unwrap_or(Value::Null)),
+                "sum" => {
+                    // sum over an empty set is NULL, as in PostgreSQL.
+                    if uniq.is_empty() {
+                        return Ok(Value::Null);
+                    }
+                    let mut int_sum: i64 = 0;
+                    let mut dec_acc = Decimal { digits: 0, scale: 0 };
+                    let mut float_sum = 0.0f64;
+                    let mut all_int = true;
+                    let mut any_numeric = false;
+                    for v in &uniq {
+                        match v {
+                            Value::Int(i) => {
+                                int_sum += i;
+                                dec_acc = dec_acc
+                                    .add(Decimal { digits: *i as i128, scale: 0 })
+                                    .ok_or("numeric value out of range")?;
+                            }
+                            Value::Numeric(d) => {
+                                all_int = false;
+                                any_numeric = true;
+                                dec_acc = dec_acc.add(*d).ok_or("numeric value out of range")?;
+                            }
+                            other => {
+                                all_int = false;
+                                float_sum += as_f64(other)?;
+                            }
+                        }
+                    }
+                    if all_int {
+                        Ok(Value::Int(int_sum))
+                    } else if any_numeric {
+                        Ok(Value::Numeric(dec_acc))
+                    } else {
+                        Ok(Value::Float(float_sum))
+                    }
+                }
+                "avg" => {
+                    if uniq.is_empty() {
+                        return Ok(Value::Null);
+                    }
+                    let mut acc = Decimal { digits: 0, scale: 0 };
+                    for v in &uniq {
+                        let d = match v {
+                            Value::Int(i) => Decimal { digits: *i as i128, scale: 0 },
+                            Value::Numeric(d) => *d,
+                            other => Decimal::parse(&format_float(as_f64(other)?))
+                                .map_err(|e| e.to_string())?,
+                        };
+                        acc = acc.add(d).ok_or("numeric value out of range")?;
+                    }
+                    let n = Decimal { digits: uniq.len() as i128, scale: 0 };
+                    Ok(Value::Numeric(acc.div(n).ok_or("numeric value out of range")?))
+                }
+                other => Err(format!("aggregate {other}(DISTINCT ...) is not supported")),
+            }
+        }
         Expr::Function { name, arg } if matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max") => {
             // count(*): rows in the group, no per-row eval (Star is not a value).
             if name == "count" && matches!(**arg, Expr::Star) {
@@ -3846,16 +3987,17 @@ fn eval_aggregate(
                     let n = Decimal { digits: non_null.len() as i128, scale: 0 };
                     Ok(Value::Numeric(acc.div(n).ok_or("numeric value out of range")?))
                 }
-                "min" => non_null
+                // min/max over an empty group are NULL, not an error.
+                "min" => Ok(non_null
                     .iter()
                     .min_by(|a, b| cmp_values((**a).clone(), (**b).clone()))
                     .map(|v| (*v).clone())
-                    .ok_or_else(|| "min of empty group".to_string()),
-                "max" => non_null
+                    .unwrap_or(Value::Null)),
+                "max" => Ok(non_null
                     .iter()
                     .max_by(|a, b| cmp_values((**a).clone(), (**b).clone()))
                     .map(|v| (*v).clone())
-                    .ok_or_else(|| "max of empty group".to_string()),
+                    .unwrap_or(Value::Null)),
                 _ => unreachable!(),
             }
         }
@@ -4114,6 +4256,7 @@ fn subst_row_refs_select(
         order_by: sel.order_by.clone(),
         limit: sel.limit,
         offset: sel.offset,
+        distinct: sel.distinct,
     }
 }
 
@@ -4259,6 +4402,10 @@ fn eval(
         Expr::Exists { .. } | Expr::ScalarSubquery(_) => {
             Err("subquery was not resolved before evaluation".into())
         }
+        // Aggregates need the whole group; eval on one row cannot compute them.
+        Expr::DistinctAgg { name, .. } => {
+            Err(format!("aggregate {name}(DISTINCT ...) used outside an aggregate context"))
+        }
         Expr::Column(name) => {
             let cols = cols.ok_or_else(|| format!("column \"{name}\" does not exist"))?;
             // Exact match first. Failing that, retry the bare column name (a
@@ -4363,6 +4510,31 @@ fn eval(
                     Value::Null => Value::Null,
                     o => return Err(format!("function {name} requires text, got {o:?}")),
                 }),
+                // sqrt(x): numeric result; negative input is an error, like
+                // PostgreSQL.
+                "sqrt" => Ok(match v {
+                    Value::Null => Value::Null,
+                    o => {
+                        let f = as_f64(&o)?;
+                        if f < 0.0 {
+                            return Err("cannot take square root of a negative number".into());
+                        }
+                        Value::Numeric(
+                            Decimal::parse(&format_float(f.sqrt()))
+                                .unwrap_or(Decimal { digits: 0, scale: 0 }),
+                        )
+                    }
+                }),
+                // trunc(x): toward zero, as a numeric.
+                "trunc" => Ok(match v {
+                    Value::Numeric(d) => Value::Numeric(d.trunc_scale(0)),
+                    Value::Int(i) => Value::Int(i),
+                    Value::Null => Value::Null,
+                    o => Value::Numeric(
+                        Decimal::parse(&format_float(as_f64(&o)?.trunc()))
+                            .unwrap_or(Decimal { digits: 0, scale: 0 }),
+                    ),
+                }),
                 "reverse" => Ok(match v {
                     Value::Text(s) => Value::Text(s.chars().rev().collect()),
                     Value::Null => Value::Null,
@@ -4411,6 +4583,12 @@ fn eval(
                 vals.push(eval(a, cols, row)?);
             }
             match name.as_str() {
+                // Internal boolean NOT (prefix `NOT expr`).
+                "\u{0}not" => Ok(match vals.first() {
+                    Some(Value::Bool(b)) => Value::Bool(!b),
+                    Some(Value::Null) | None => Value::Null,
+                    Some(o) => return Err(format!("cannot negate {o:?}")),
+                }),
                 "least" => Ok(vals
                     .into_iter()
                     .filter(|v| v != &Value::Null)
@@ -4532,6 +4710,113 @@ fn eval(
                         Ok(vals.into_iter().next().unwrap_or(Value::Null))
                     }
                 }
+                // repeat(text, n)
+                "repeat" => {
+                    let s = match vals.first() {
+                        Some(Value::Text(s)) => s.clone(),
+                        Some(Value::Null) | None => return Ok(Value::Null),
+                        o => return Err(format!("repeat requires text, got {o:?}")),
+                    };
+                    let n = match vals.get(1) {
+                        Some(Value::Int(i)) => (*i).max(0) as usize,
+                        Some(Value::Null) => return Ok(Value::Null),
+                        o => return Err(format!("repeat count must be an integer, got {o:?}")),
+                    };
+                    Ok(Value::Text(s.repeat(n)))
+                }
+                // replace(string, from, to)
+                "replace" => {
+                    let (s, from, to) = match (vals.first(), vals.get(1), vals.get(2)) {
+                        (Some(Value::Text(s)), Some(Value::Text(f)), Some(Value::Text(t))) => {
+                            (s.clone(), f.clone(), t.clone())
+                        }
+                        (Some(Value::Null), _, _) | (_, Some(Value::Null), _) | (_, _, Some(Value::Null)) => {
+                            return Ok(Value::Null)
+                        }
+                        _ => return Err("replace requires three text arguments".into()),
+                    };
+                    Ok(Value::Text(s.replace(&from, &to)))
+                }
+                // split_part(string, delimiter, n) — 1-based, negative counts
+                // from the end.
+                "split_part" => {
+                    let s = match vals.first() {
+                        Some(Value::Text(s)) => s.clone(),
+                        Some(Value::Null) | None => return Ok(Value::Null),
+                        o => return Err(format!("split_part requires text, got {o:?}")),
+                    };
+                    let delim = match vals.get(1) {
+                        Some(Value::Text(d)) => d.clone(),
+                        Some(Value::Null) => return Ok(Value::Null),
+                        o => return Err(format!("split_part delimiter must be text, got {o:?}")),
+                    };
+                    let n = match vals.get(2) {
+                        Some(Value::Int(i)) => *i,
+                        Some(Value::Null) => return Ok(Value::Null),
+                        o => return Err(format!("split_part index must be an integer, got {o:?}")),
+                    };
+                    let parts: Vec<&str> = s.split(&delim).collect();
+                    let idx = if n > 0 {
+                        n as usize - 1
+                    } else {
+                        match parts.len().checked_sub(n.unsigned_abs() as usize) {
+                            Some(i) => i,
+                            None => return Ok(Value::Null),
+                        }
+                    };
+                    Ok(match parts.get(idx) {
+                        Some(p) => Value::Text((*p).to_string()),
+                        None => Value::Null,
+                    })
+                }
+                // mod(a, b)
+                "mod" => match (vals.first(), vals.get(1)) {
+                    (Some(Value::Int(a)), Some(Value::Int(b))) => {
+                        if *b == 0 {
+                            return Err("division by zero".into());
+                        }
+                        Ok(Value::Int(a % b))
+                    }
+                    (Some(Value::Numeric(a)), Some(Value::Numeric(b))) => {
+                        Ok(Value::Numeric((*a).rem(*b).ok_or("division by zero")?))
+                    }
+                    (Some(Value::Null), _) | (_, Some(Value::Null)) | (None, _) => Ok(Value::Null),
+                    (Some(a), Some(b)) => Ok(Value::Float(as_f64(a)? % as_f64(b)?)),
+                    _ => Err("mod expects two arguments".into()),
+                },
+                // sqrt(x) — PostgreSQL raises for negative input.
+                "sqrt" => match vals.first() {
+                    Some(Value::Null) | None => Ok(Value::Null),
+                    Some(v) => {
+                        let f = as_f64(v)?;
+                        if f < 0.0 {
+                            Err("cannot take square root of a negative number".into())
+                        } else {
+                            Ok(Value::Numeric(
+                                Decimal::parse(&format_float(f.sqrt()))
+                                    .unwrap_or(Decimal { digits: 0, scale: 0 }),
+                            ))
+                        }
+                    }
+                },
+                // trunc(x[, n])
+                "trunc" => match vals.first() {
+                    Some(Value::Null) | None => Ok(Value::Null),
+                    Some(Value::Numeric(d)) => {
+                        let n = match vals.get(1) {
+                            Some(Value::Int(i)) => *i,
+                            _ => 0,
+                        };
+                        Ok(Value::Numeric(d.trunc_scale(n)))
+                    }
+                    Some(v) => {
+                        let f = as_f64(v)?;
+                        Ok(Value::Numeric(
+                            Decimal::parse(&format_float(f.trunc()))
+                                .unwrap_or(Decimal { digits: 0, scale: 0 }),
+                        ))
+                    }
+                },
                 "left" => {
                     if let (Some(Value::Text(s)), Some(Value::Int(n))) = (vals.first(), vals.get(1)) {
                         let take = if *n >= 0 { *n as usize } else { 0 };

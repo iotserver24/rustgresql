@@ -204,3 +204,113 @@ SELECT id FROM sq WHERE NOT EXISTS (SELECT 1 FROM sq s2 WHERE s2.v > 25 AND s2.i
 -- Scalar subquery returning no row is NULL; CURRENT_DATE is a keyword
 SELECT (SELECT id FROM sq WHERE id = 999);
 SELECT CURRENT_DATE IS NOT NULL;
+
+---
+
+-- GROUP BY with HAVING, aggregate over expressions, DISTINCT rows
+CREATE TABLE hv (g text, v int);
+INSERT INTO hv VALUES ('a', 1), ('a', 2), ('b', 5), ('c', 1);
+SELECT g, count(*) FROM hv GROUP BY g HAVING count(*) > 1 ORDER BY g;
+SELECT DISTINCT v FROM hv ORDER BY v;
+SELECT count(DISTINCT v) FROM hv;
+SELECT g, sum(v * 2) FROM hv GROUP BY g ORDER BY g;
+
+---
+
+-- NULL semantics: comparisons, IS NULL, three-valued logic
+CREATE TABLE nl (a int, b int);
+INSERT INTO nl VALUES (1, NULL), (2, 2), (NULL, 3);
+SELECT a FROM nl WHERE b IS NULL ORDER BY a;
+SELECT a FROM nl WHERE b = 2 ORDER BY a;
+SELECT a FROM nl WHERE b IS NOT NULL ORDER BY a;
+SELECT count(*), count(b) FROM nl;
+SELECT COALESCE(b, -1) FROM nl ORDER BY a NULLS LAST;
+
+---
+
+-- JOIN variants: inner, self, left with no match
+CREATE TABLE jt (id int, pid int, name text);
+INSERT INTO jt VALUES (1, NULL, 'root'), (2, 1, 'kid'), (3, 99, 'orphan');
+SELECT j.name, p.name FROM jt j JOIN jt p ON j.pid = p.id ORDER BY j.name;
+SELECT j.name, p.name FROM jt j LEFT JOIN jt p ON j.pid = p.id ORDER BY j.name;
+
+---
+
+-- String and numeric function coverage
+SELECT upper('ab'), lower('AB'), initcap('a b'), trim('  x  ');
+SELECT lpad('7', 3, '0'), rpad('7', 3, '.'), repeat('ab', 3);
+SELECT length('héllo'), position('ll' IN 'hello'), substring('hello' FROM 2 FOR 3);
+SELECT abs(-5), ceil(1.2), floor(1.8), round(2.5), power(2, 10);
+SELECT mod(10, 3), sqrt(16), trunc(1.9);
+SELECT replace('aXbXc', 'X', '-'), split_part('a,b,c', ',', 2);
+
+---
+
+-- Case expression and boolean logic
+CREATE TABLE cx (v int);
+INSERT INTO cx VALUES (1), (5), (10);
+SELECT CASE WHEN v > 5 THEN 'big' WHEN v > 2 THEN 'mid' ELSE 'small' END FROM cx ORDER BY v;
+SELECT v, v > 3 AND v < 8 AS in_range FROM cx ORDER BY v;
+SELECT NOT (v = 1) FROM cx ORDER BY v;
+
+---
+
+-- ORDER BY / LIMIT / OFFSET behaviour
+CREATE TABLE ol (v int);
+INSERT INTO ol VALUES (5), (1), (3), (9), (7);
+SELECT v FROM ol ORDER BY v;
+SELECT v FROM ol ORDER BY v DESC;
+SELECT v FROM ol ORDER BY v LIMIT 2;
+SELECT v FROM ol ORDER BY v LIMIT 2 OFFSET 2;
+
+---
+
+-- Type coercion in INSERT: text to int, int to numeric, numeric rounding
+CREATE TABLE ty (a int, b numeric, c text);
+INSERT INTO ty VALUES ('42', 1.5, 7);
+SELECT * FROM ty;
+INSERT INTO ty VALUES (1.9, '2.25', 3);
+SELECT a, b, c FROM ty ORDER BY a, b;
+
+---
+
+-- UNIQUE + NULL: NULLs never conflict, duplicates rejected
+CREATE TABLE uq (v int UNIQUE);
+INSERT INTO uq VALUES (1);
+INSERT INTO uq VALUES (NULL);
+INSERT INTO uq VALUES (NULL);
+INSERT INTO uq VALUES (1);
+SELECT count(*) FROM uq;
+
+---
+
+-- FK: reject orphan insert, allow parent delete when no children
+CREATE TABLE par (id int PRIMARY KEY);
+CREATE TABLE chi (id int, pid int REFERENCES par(id));
+INSERT INTO par VALUES (1), (2);
+INSERT INTO chi VALUES (10, 1);
+INSERT INTO chi VALUES (11, 999);
+DELETE FROM par WHERE id = 2;
+SELECT count(*) FROM par;
+
+---
+
+-- Multi-row aggregate over empty table
+CREATE TABLE em (v int);
+SELECT count(*), sum(v), avg(v), min(v), max(v) FROM em;
+
+---
+
+-- Window function basics
+CREATE TABLE wf (g text, v int);
+INSERT INTO wf VALUES ('a', 1), ('a', 2), ('b', 3);
+SELECT g, v, row_number() OVER (PARTITION BY g ORDER BY v) FROM wf ORDER BY g, v;
+
+---
+
+-- Subquery in FROM (derived table) and IN list
+CREATE TABLE dv (v int);
+INSERT INTO dv VALUES (1), (2), (3), (4);
+SELECT s.v FROM (SELECT v FROM dv WHERE v > 1) s ORDER BY s.v;
+SELECT v FROM dv WHERE v IN (1, 3) ORDER BY v;
+SELECT v FROM dv WHERE v NOT IN (1, 3) ORDER BY v;

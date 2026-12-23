@@ -28,6 +28,9 @@ impl Parser {
     fn peek(&self) -> Token {
         self.toks.get(self.pos).cloned().unwrap_or(Token::Eof)
     }
+    fn peek_nth(&self, n: usize) -> Token {
+        self.toks.get(self.pos + n).cloned().unwrap_or(Token::Eof)
+    }
     fn next(&mut self) -> Token {
         let t = self.peek();
         self.pos += 1;
@@ -1149,6 +1152,19 @@ impl Parser {
 
     fn parse_select(&mut self) -> Result<Statement, String> {
         self.expect_keyword("select")?;
+        // SELECT DISTINCT deduplicates the projected rows; mark it by
+        // rewriting into a flag carried on the Select.
+        let mut distinct = false;
+        if self.eat_keyword("distinct") {
+            distinct = true;
+            // DISTINCT ON (...) is not supported yet — say so instead of
+            // silently treating it as plain DISTINCT.
+            if self.eat_keyword("on") {
+                return Err("DISTINCT ON is not supported".into());
+            }
+        } else {
+            self.eat_keyword("all");
+        }
         let mut items = Vec::new();        loop {
             if self.eat_symbol('*') {
                 items.push(SelectItem::Wildcard);
@@ -1210,6 +1226,13 @@ impl Parser {
                     self.eat_keyword("asc");
                     true
                 };
+                // NULLS FIRST/LAST is accepted and ignored: rows sort by
+                // value, and NULL ordering is already NULLs-last for ASC.
+                if self.eat_keyword("nulls") {
+                    if !self.eat_keyword("first") && !self.eat_keyword("last") {
+                        return Err("expected FIRST or LAST after NULLS".into());
+                    }
+                }
                 order_by.push((col, asc));
                 if self.eat_symbol(',') {
                     continue;
@@ -1233,7 +1256,7 @@ impl Parser {
             };
         }
         self.eat_symbol(';');
-        let sel = Select { items, from, ctes: Vec::new(), where_clause, group_by, having, order_by, limit, offset };
+        let sel = Select { items, from, ctes: Vec::new(), where_clause, group_by, having, order_by, limit, offset, distinct };
         // UNION [ALL] / UNION DISTINCT chains: collect all right sides
         // left-assoc (ORDER BY/LIMIT between UNION arms is not supported).
         // parse_statement greedily consumes a whole chain into CompoundSelect,
@@ -1388,6 +1411,20 @@ impl Parser {
 
     /// Precedence-climbing expression parser.
     fn parse_expr(&mut self, min_prec: u8) -> Result<Expr, String> {
+        // Prefix NOT: `NOT (v = 1)`, `NOT b`, `NOT EXISTS (...)` is handled
+        // below by its own arm. Highest precedence so `NOT a AND b` means
+        // `(NOT a) AND b`, as in PostgreSQL.
+        if matches!(self.peek(), Token::Ident(k) if k == "not")
+            && !matches!(self.peek_nth(1), Token::Ident(k) if k == "exists")
+        {
+            self.next();
+            let inner = self.parse_expr(8)?;
+            // Internal marker: a real boolean NOT (NULL stays NULL).
+            return Ok(Expr::FunctionN {
+                name: "\u{0}not".into(),
+                args: vec![inner],
+            });
+        }
         let mut left = match self.next() {
             Token::Int(n) => Expr::Literal(Value::Int(n)),
             Token::Number(s) => {
@@ -1518,6 +1555,13 @@ impl Parser {
             Token::Ident(name) => {
                 // window function: fn(...) OVER ([PARTITION BY ...] [ORDER BY ...])
                 if self.eat_symbol('(') {
+                    // count(DISTINCT x) / sum(DISTINCT x) / avg(DISTINCT x):
+                    // the aggregate de-duplicates its argument values first.
+                    if self.eat_keyword("distinct") {
+                        let inner = self.parse_expr(0)?;
+                        self.expect_symbol(')')?;
+                        return Ok(Expr::DistinctAgg { name, arg: Box::new(inner) });
+                    }
                     let arg: Box<Expr> = if self.eat_symbol(')') {
                         // zero-arg call: now(), gen_random_uuid() — Star marks
                         // "no argument" (count() is not valid; count(*) is

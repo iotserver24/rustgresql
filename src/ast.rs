@@ -295,6 +295,19 @@ impl Decimal {
         Decimal { digits: q, scale: n.max(0) as u32 }
     }
 
+    /// Truncate (toward zero) to `n` decimal places, like PostgreSQL trunc().
+    pub fn trunc_scale(self, n: i64) -> Decimal {
+        if n >= self.scale as i64 {
+            return self;
+        }
+        let drop = self.scale as i64 - n;
+        let mut q = self.digits;
+        for _ in 0..drop {
+            q /= 10;
+        }
+        Decimal { digits: q, scale: n.max(0) as u32 }
+    }
+
     pub fn ceil(self) -> Decimal {
         let rounded = self.round_scale(0);
         if self.digits.rem_euclid(10i128.pow(self.scale)) > 0 {
@@ -479,6 +492,8 @@ pub enum Expr {
     },
     Function { name: String, arg: Box<Expr> },
     FunctionN { name: String, args: Vec<Expr> },
+    /// count(DISTINCT x) / sum(DISTINCT x) / avg(DISTINCT x)
+    DistinctAgg { name: String, arg: Box<Expr> },
     Cast { expr: Box<Expr>, ty: DataType },
     Case {
         branches: Vec<(Expr, Expr)>,
@@ -523,6 +538,8 @@ pub struct Select {
     pub order_by: Vec<(String, bool)>, // (column, ascending)
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+    /// SELECT DISTINCT: deduplicate the projected rows.
+    pub distinct: bool,
 }
 
 /// select_body UNION [ALL] select_body [UNION [ALL] ...] — left-assoc chain;
