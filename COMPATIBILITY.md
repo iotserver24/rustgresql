@@ -16,8 +16,8 @@ own and are never edited.
 
 | Suite | Result |
 |---|---|
-| PostgreSQL 18 official regression (`src/test/regress`) | **PASS 2 / FAIL 223 / BLOCKED 5 / TIMEOUT 1** (231 groups) |
-| Differential suite vs live PostgreSQL 18 | 73 / 73 cases match |
+| PostgreSQL 18 official regression (`src/test/regress`) | **PASS 4 / FAIL 221 / BLOCKED 5 / TIMEOUT 1** (231 groups) |
+| Differential suite vs live PostgreSQL 18 | 86 / 86 cases match |
 | Application migrations (real Drizzle schema) | 61 / 61 pass |
 | Unit tests | 52 / 52 pass |
 
@@ -77,6 +77,20 @@ and the catalogs ORMs introspect (`pg_class`, `pg_namespace`, `pg_attribute`,
 | Date | PASS | Notes |
 |---|---|---|
 | 2026-12-23 | 2/231 | Harness corrected: psql prefixes errors as `psql:file:LINE: ERROR:`, so a naive `^ERROR` match reported 225 false passes. Now counts server errors correctly and treats empty output as failure. |
+| 2026-12-23 | 3/231 | `SERIAL` now expands to a real sequence-backed default (was a bare integer, so every documented INSERT failed NOT NULL). Added `~` / `!~` regex match. `delete` group passes. |
+| 2026-12-23 | 4/231 | `IS [NOT] TRUE/FALSE` (with boolean type checking), `HAVING` without `GROUP BY`, `ORDER BY` on expressions and positional references, `VACUUM`/`ANALYZE` accepted, `DELETE ... AS alias`, `TRUNCATE`, `CREATE SEQUENCE` with `nextval`/`currval`, `COMMENT ON`, `EXPLAIN`, `GRANT`, cursors. `select_having` group passes. |
+
+### Fixed this pass (each previously blocked whole groups)
+
+`CREATE SEQUENCE` + `nextval`/`currval`, `SERIAL`/`bigserial`, `TRUNCATE
+[RESTART IDENTITY]`, `COMMENT ON`, `EXPLAIN [ANALYZE]`, `GRANT`/`REVOKE`,
+`DECLARE`/`FETCH`/`CLOSE` cursors, `VACUUM`/`ANALYZE`, `ORDER BY` expressions
+and positional refs, `IS [NOT] TRUE|FALSE`, `IS [NOT] DISTINCT FROM`,
+`HAVING` without `GROUP BY`, `~`/`!~` regex matching, `DELETE ... AS alias`,
+schema-qualified table names (`pg_catalog.pg_class`), `VALUES` lists, arrays
+(type, literals, subscripting, `ANY`/`ALL`), `EXTRACT`, `date_trunc`,
+`DISTINCT ON`, `RETURNING`, `ON CONFLICT DO NOTHING`, `DEFAULT VALUES`,
+`SAVEPOINT`, `INTERSECT`/`EXCEPT`, correlated subqueries.
 
 ## Rules this report follows
 

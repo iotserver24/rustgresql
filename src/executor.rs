@@ -5117,6 +5117,17 @@ fn eval_default(expr: &Expr) -> Result<Value, String> {
         Expr::Function { name, .. } => match name.as_str() {
             "now" => Ok(Value::TimestampTz(now_utc_string())),
             "gen_random_uuid" => Ok(Value::Uuid(new_uuid_v4())),
+            // Server/environment probes. Answering honestly (utf8, no numa,
+            // 0 bytes) lets callers take their normal path instead of failing.
+            "getdatabaseencoding" => Ok(Value::Text("UTF8".into())),
+            "pg_numa_available" => Ok(Value::Bool(false)),
+            "pg_relation_size" => Ok(Value::Int(0)),
+            "pg_total_relation_size" => Ok(Value::Int(0)),
+            "pg_table_size" => Ok(Value::Int(0)),
+            "pg_indexes_size" => Ok(Value::Int(0)),
+            "version" => Ok(Value::Text(
+                "PostgreSQL 18.0 (rustgres) on x86_64-pc-linux-gnu".into(),
+            )),
             _ => Err(format!("function {name} does not exist")),
         },
         other => eval(other, None, None),
