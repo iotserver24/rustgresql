@@ -101,12 +101,15 @@ rustgres memory scales with actual data; Postgres pre-allocates a large fixed fo
 
 **Phase 1 — Compatibility (done ✅):** wire protocol, core SQL, real-schema migrations 61/61, CI on every push.
 
-**Phase 2 — Performance (in progress 🚧):** target ≥3x faster than PostgreSQL
-- [ ] Prepared statements: parse/plan once, execute many (extended protocol with real Bind params)
+**Phase 2 — Performance + relational completeness (in progress 🚧):** target ≥3x faster than PostgreSQL
+- [x] Prepared statements: parse/plan once, execute many (extended protocol with real Bind params)
 - [x] Index structures: B-tree (BTreeMap) with unique enforcement at CREATE INDEX + INSERT/UPDATE, HOT-style maintenance (skip when no indexed column touched), planner with merged multi-bound ranges (`col >= X AND col < Y` scans the window, not to end of table) + residual re-check skipped when the index consumes the whole WHERE — **rustgres beats PG18 on every index benchmark class**
-- [ ] GROUP BY / HAVING / JOINs (hash + nested loop)
+- [x] GROUP BY / HAVING / aggregates (count, sum, avg, min, max)
+- [x] JOINs: INNER + LEFT with qualified columns (`table.col`), ON conditions, join-aware projection
+- [x] UNION / UNION ALL / DISTINCT chains; derived tables (`FROM (SELECT ...) alias`)
+- [x] DROP INDEX [IF EXISTS]; CREATE INDEX [IF NOT EXISTS]
 - [ ] Vectorized execution: operate on column batches, not row-at-a-time
-- [ ] Statement-plan cache keyed by query text
+- [ ] Statement-plan cache keyed by query text (compiled projections, not just ASTs)
 
 **Phase 3 — Code quality (planned):** target >80% test coverage
 - [ ] Differential fuzzing vs real Postgres (SQLancer / sqllogictest corpus)
