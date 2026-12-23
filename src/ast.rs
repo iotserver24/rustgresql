@@ -39,8 +39,45 @@ pub struct ColumnDef {
 #[derive(Debug, Clone)]
 pub struct AlterTable {
     pub table: String,
-    pub add_column: Option<ColumnDef>,
+    /// Every action in order. Postgres applies them left to right, so
+    /// `ADD COLUMN a, ADD COLUMN b` must add both (keeping only the first
+    /// silently loses columns that later statements depend on).
+    pub actions: Vec<AlterAction>,
     pub if_not_exists: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum AlterAction {
+    AddColumn { column: ColumnDef, if_not_exists: bool },
+    /// ADD CONSTRAINT name <constraint>; `definition` is the resolved
+    /// constraint (see AlterTable.constraints storage).
+    AddConstraint { name: String, definition: ConstraintDef },
+    /// ALTER COLUMN name SET DATA TYPE ty
+    SetColumnType { column: String, ty: DataType },
+    /// ALTER COLUMN name SET|DROP NOT NULL. We do not track nullability, so
+    /// DROP NOT NULL is a no-op and SET NOT NULL is validated+ignored.
+    SetNotNull { column: String, not_null: bool },
+    /// DROP COLUMN [IF EXISTS] name
+    DropColumn { column: String, if_exists: bool },
+    /// DROP CONSTRAINT [IF EXISTS] name
+    DropConstraint { name: String, if_exists: bool },
+    /// Anything we parse but cannot apply (ENABLE TRIGGER, OWNER TO, ...).
+    /// Carried explicitly so the executor rejects it instead of pretending.
+    Unsupported { sql: String },
+}
+
+#[derive(Debug, Clone)]
+pub enum ConstraintDef {
+    /// FOREIGN KEY (cols) REFERENCES table (refcols) ON DELETE ... ON UPDATE ...
+    ForeignKey {
+        columns: Vec<String>,
+        ref_table: String,
+        ref_columns: Vec<String>,
+        on_delete: Option<String>,
+        on_update: Option<String>,
+    },
+    Unique { columns: Vec<String> },
+    Check { expression: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -298,6 +335,40 @@ pub enum Statement {
     Commit,
     Rollback,
     Show { param: String },
-    NoOp(String), // parsed and acknowledged (DO blocks, CREATE INDEX, ...)
+    /// DO $$ ... $$ — statements run inline in the current session.
+    DoBlock { body: Vec<Statement> },
+    /// plpgsql EXCEPTION wrapper: run `body`; if it fails, run `handler`
+    /// instead of propagating. This is the idempotency pattern migration
+    /// tools generate (`... EXCEPTION WHEN duplicate_object THEN null`).
+    ExceptionWrap { body: Vec<Statement>, handler: Vec<Statement> },
+    /// plpgsql IF <cond> THEN <body> END IF (guards around idempotent DDL).
+    IfBlock { condition: Expr, body: Vec<Statement> },
+    /// CREATE VIEW name [(cols)] AS select
+    CreateView { name: String, columns: Vec<String>, query: Box<Select>, or_replace: bool },
+    DropView { name: String, if_exists: bool },
+    /// CREATE FUNCTION name() RETURNS ... LANGUAGE plpgsql AS $$ ... $$ —
+    /// body is the parsed statement list (plpgsql subset).
+    CreateFunction {
+        name: String,
+        returns: String,
+        body: Vec<Statement>,
+        or_replace: bool,
+    },
+    DropFunction { name: String, if_exists: bool },
+    /// CREATE TRIGGER name AFTER|BEFORE INSERT|UPDATE|DELETE ON table
+    /// FOR EACH ROW EXECUTE FUNCTION fn()
+    CreateTrigger {
+        name: String,
+        table: String,
+        timing: crate::storage::TriggerTiming,
+        events: Vec<crate::storage::TriggerEvent>,
+        function: String,
+    },
+    DropTrigger { name: String, table: Option<String>, if_exists: bool },
+    /// Statements parsed but with no effect on our engine. Used only for
+    /// statements whose omission does not change stored data or query
+    /// results (COMMENT ON, SET session GUCs, ...). Anything that WOULD
+    /// install database behavior must not be silently accepted.
+    NoOp(String),
     BeginExtended, // used by extended protocol when unprepared statements arrive
 }

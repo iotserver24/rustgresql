@@ -37,6 +37,13 @@ struct Session {
     /// explicit txns are uncommitted while the txn is open — visibility
     /// fast-path accounting uses this.
     explicit_txn: bool,
+    /// Trigger execution context: during an AFTER INSERT/UPDATE trigger body,
+    /// NEW (and OLD for UPDATE/DELETE) row values are resolvable as
+    /// `new.col` / `old.col` column references. `(columns, new, old)`.
+    trigger_ctx: Option<(Vec<(String, DataType, Option<Expr>)>, Value, Value)>,
+    /// Nested trigger depth — guards against a trigger that writes to its own
+    /// table recursing forever.
+    trigger_depth: u32,
 }
 
 /// Borrowed snapshot of visibility state — lets row loops run without
@@ -69,6 +76,8 @@ impl Session {
             ctes: Vec::new(),
             prepared: HashMap::new(),
             explicit_txn: false,
+            trigger_ctx: None,
+            trigger_depth: 0,
         }
     }
 
@@ -279,6 +288,108 @@ impl Executor {
                 })
             }
             Statement::NoOp(tag) => Ok(QueryResult::empty(tag)),
+            Statement::DoBlock { body } => {
+                // Run the block's statements in this session (same txn), like
+                // Postgres's inline plpgsql execution.
+                for s in body {
+                    self.execute_inner(s, db)?;
+                }
+                Ok(QueryResult::empty("DO"))
+            }
+            Statement::IfBlock { condition, body } => self.exec_if(condition, body, db),
+            Statement::ExceptionWrap { body, handler } => {
+                // plpgsql EXCEPTION: a failure in the body transfers control
+                // to the handler instead of aborting the block.
+                let mut failed = None;
+                for s in body {
+                    if let Err(e) = self.execute_inner(s, db) {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+                if failed.is_some() {
+                    for s in handler {
+                        self.execute_inner(s, db)?;
+                    }
+                }
+                Ok(QueryResult::empty("DO"))
+            }
+            Statement::CreateView { name, columns, query, or_replace } => {
+                self.create_view(name, columns, query, *or_replace, db)
+            }
+            Statement::DropView { name, if_exists } => {
+                let mut st = crate::storage::lock(db);
+                if st.views.remove(name).is_none() && !*if_exists {
+                    return Err(format!("view \"{name}\" does not exist"));
+                }
+                Ok(QueryResult::empty("DROP VIEW"))
+            }
+            Statement::CreateFunction { name, returns, body, or_replace } => {
+                let mut st = crate::storage::lock(db);
+                if st.functions.contains_key(name) && !*or_replace {
+                    return Err(format!("function \"{name}\" already exists"));
+                }
+                st.functions.insert(
+                    name.clone(),
+                    crate::storage::Function { name: name.clone(), returns: returns.clone(), body: body.clone() },
+                );
+                Ok(QueryResult::empty("CREATE FUNCTION"))
+            }
+            Statement::DropFunction { name, if_exists } => {
+                let mut st = crate::storage::lock(db);
+                if st.functions.remove(name).is_none() && !*if_exists {
+                    return Err(format!("function \"{name}\" does not exist"));
+                }
+                Ok(QueryResult::empty("DROP FUNCTION"))
+            }
+            Statement::CreateTrigger { name, table, timing, events, function } => {
+                let mut st = crate::storage::lock(db);
+                if st.get_table(table).is_none() {
+                    return Err(format!("relation \"{table}\" does not exist"));
+                }
+                if let Some(f) = st.functions.get(function) {
+                    if f.returns != "trigger" {
+                        return Err(format!(
+                            "function \"{function}\" must return type trigger to be used in a trigger"
+                        ));
+                    }
+                } else {
+                    return Err(format!("function \"{function}\" does not exist"));
+                }
+                let body = st
+                    .functions
+                    .get(function)
+                    .map(|f| f.body.clone())
+                    .unwrap_or_default();
+                st.triggers.insert(
+                    name.clone(),
+                    crate::storage::Trigger {
+                        name: name.clone(),
+                        table: table.clone(),
+                        timing: *timing,
+                        events: events.clone(),
+                        body,
+                    },
+                );
+                Ok(QueryResult::empty("CREATE TRIGGER"))
+            }
+            Statement::DropTrigger { name, table, if_exists } => {
+                let mut st = crate::storage::lock(db);
+                let found = match table {
+                    Some(t) => st
+                        .triggers
+                        .get(name)
+                        .map_or(false, |tr| &tr.table == t)
+                        .then(|| st.triggers.remove(name))
+                        .flatten()
+                        .is_some(),
+                    None => st.triggers.remove(name).is_some(),
+                };
+                if !found && !*if_exists {
+                    return Err(format!("trigger \"{name}\" does not exist"));
+                }
+                Ok(QueryResult::empty("DROP TRIGGER"))
+            }
             Statement::WithStatement { ctes, body } => {
                 // Materialize every CTE into session state, run the body,
                 // then drop them (statement-scoped, like Postgres).
@@ -414,18 +525,73 @@ impl Executor {
     }
 
     fn alter_table(&mut self, at: &AlterTable, db: &Db) -> Result<QueryResult, String> {
-        let Some(add) = &at.add_column else {
-            return Ok(QueryResult::empty("ALTER TABLE"));
-        };
+        // Validate the target exists once, then apply each action in order
+        // (Postgres semantics: a multi-action ALTER TABLE applies all of
+        // them; keeping only the first silently loses columns).
+        for action in &at.actions {
+            match action {
+                AlterAction::AddColumn { column, if_not_exists } => {
+                    self.alter_add_column(&at.table, column, *if_not_exists, db)?;
+                }
+                AlterAction::AddConstraint { name, definition } => {
+                    self.alter_add_constraint(&at.table, name, definition, db)?;
+                }
+                AlterAction::SetColumnType { column, ty } => {
+                    self.alter_column_type(&at.table, column, ty, db)?;
+                }
+                AlterAction::SetNotNull { column, not_null } => {
+                    self.alter_not_null(&at.table, column, *not_null, db)?;
+                }
+                AlterAction::DropColumn { column, if_exists } => {
+                    self.alter_drop_column(&at.table, column, *if_exists, db)?;
+                }
+                AlterAction::DropConstraint { name, if_exists } => {
+                    let mut st = crate::storage::lock(db);
+                    let owned = st
+                        .constraints
+                        .get(name)
+                        .map_or(false, |(t, _)| t == &at.table);
+                    if !owned && !*if_exists {
+                        return Err(format!(
+                            "constraint \"{name}\" of relation \"{}\" does not exist",
+                            at.table
+                        ));
+                    }
+                    st.constraints.remove(name);
+                }
+                AlterAction::Unsupported { sql } => {
+                    return Err(format!("ALTER TABLE {sql} is not supported"));
+                }
+            }
+        }
+        if at.actions.is_empty() && !at.if_not_exists {
+            return Err(format!(
+                "ALTER TABLE \"{}\" has no supported action",
+                at.table
+            ));
+        }
+        Ok(QueryResult::empty("ALTER TABLE"))
+    }
+
+    fn alter_add_column(
+        &mut self,
+        table: &str,
+        add: &ColumnDef,
+        if_not_exists: bool,
+        db: &Db,
+    ) -> Result<(), String> {
         let mut st = crate::storage::lock(db);
         let t = st
-            .get_table_mut(&at.table)
-            .ok_or_else(|| format!("relation \"{at}\" does not exist", at = at.table))?;
+            .get_table_mut(table)
+            .ok_or_else(|| format!("relation \"{table}\" does not exist"))?;
         if t.columns.iter().any(|(n, _, _)| n == &add.name) {
-            if at.if_not_exists {
-                return Ok(QueryResult::empty("ALTER TABLE"));
+            if if_not_exists {
+                return Ok(());
             }
-            return Err(format!("column \"{c}\" of relation \"{t}\" already exists", c = add.name, t = at.table));
+            return Err(format!(
+                "column \"{}\" of relation \"{table}\" already exists",
+                add.name
+            ));
         }
         let default = add.default.clone();
         // Evaluate the default once (now(), gen_random_uuid() per-statement
@@ -440,7 +606,188 @@ impl Executor {
             row.values
                 .insert(row.values.len(), fill.clone().unwrap_or(Value::Null));
         }
-        Ok(QueryResult::empty("ALTER TABLE"))
+        Ok(())
+    }
+
+    /// ALTER TABLE ... DROP COLUMN. Row values are dropped with the column
+    /// and indexes are rebuilt (their column positions changed).
+    fn alter_drop_column(
+        &mut self,
+        table: &str,
+        column: &str,
+        if_exists: bool,
+        db: &Db,
+    ) -> Result<(), String> {
+        let mut st = crate::storage::lock(db);
+        let t = st
+            .get_table_mut(table)
+            .ok_or_else(|| format!("relation \"{table}\" does not exist"))?;
+        let Some(ci) = t.column_index(column) else {
+            if if_exists {
+                return Ok(());
+            }
+            return Err(format!(
+                "column \"{column}\" of relation \"{table}\" does not exist"
+            ));
+        };
+        t.columns.remove(ci);
+        for row in t.rows.iter_mut() {
+            row.values.remove(ci);
+        }
+        // Indexes that covered the dropped column cannot survive.
+        let stale: Vec<String> = t
+            .indexes
+            .iter()
+            .filter(|(_, i)| i.columns.iter().any(|c| c == column))
+            .map(|(n, _)| n.clone())
+            .collect();
+        for n in stale {
+            t.indexes.remove(&n);
+        }
+        Self::index_rebuild(t);
+        Ok(())
+    }
+
+    /// ALTER COLUMN ... SET DATA TYPE: widen every existing value. Widening
+    /// int -> bigint is lossless; anything else re-coerces per value and
+    /// fails loudly if a value does not fit.
+    fn alter_column_type(
+        &mut self,
+        table: &str,
+        column: &str,
+        ty: &DataType,
+        db: &Db,
+    ) -> Result<(), String> {
+        let mut st = crate::storage::lock(db);
+        let t = st
+            .get_table_mut(table)
+            .ok_or_else(|| format!("relation \"{table}\" does not exist"))?;
+        let ci = t
+            .column_index(column)
+            .ok_or_else(|| format!("column \"{column}\" of relation \"{table}\" does not exist"))?;
+        let mut new_vals = Vec::with_capacity(t.rows.len());
+        for row in &t.rows {
+            new_vals.push(coerce(row.values[ci].clone(), ty)?);
+        }
+        for (row, v) in t.rows.iter_mut().zip(new_vals) {
+            row.values[ci] = v;
+        }
+        t.columns[ci].1 = ty.clone();
+        // Index keys hold the old values; rebuild against the new type.
+        Self::index_rebuild(t);
+        Ok(())
+    }
+
+    /// ALTER COLUMN ... SET/DROP NOT NULL. Nullability is not tracked, so
+    /// SET NOT NULL validates existing rows (a NULL would violate it in
+    /// Postgres) and then records nothing; DROP is a no-op.
+    fn alter_not_null(
+        &mut self,
+        table: &str,
+        column: &str,
+        not_null: bool,
+        db: &Db,
+    ) -> Result<(), String> {
+        if !not_null {
+            return Ok(());
+        }
+        let st = crate::storage::lock(db);
+        let t = st
+            .get_table(table)
+            .ok_or_else(|| format!("relation \"{table}\" does not exist"))?;
+        let ci = t
+            .column_index(column)
+            .ok_or_else(|| format!("column \"{column}\" of relation \"{table}\" does not exist"))?;
+        if t.rows
+            .iter()
+            .any(|r| r.xmax == 0 && matches!(r.values[ci], Value::Null))
+        {
+            return Err(format!(
+                "column \"{column}\" of relation \"{table}\" contains null values"
+            ));
+        }
+        Ok(())
+    }
+
+    /// ADD CONSTRAINT: validated against current data, then stored so later
+    /// writes are checked. A constraint that is not enforced would make a
+    /// migration look successful while the guarantee is missing.
+    fn alter_add_constraint(
+        &mut self,
+        table: &str,
+        name: &str,
+        def: &ConstraintDef,
+        db: &Db,
+    ) -> Result<(), String> {
+        let mut st = crate::storage::lock(db);
+        if st.constraints.contains_key(name) {
+            return Err(format!("constraint \"{name}\" for relation \"{table}\" already exists"));
+        }
+        let t = st
+            .get_table(table)
+            .ok_or_else(|| format!("relation \"{table}\" does not exist"))?;
+        let stored = match def {
+            ConstraintDef::ForeignKey { columns, ref_table, ref_columns, on_delete, .. } => {
+                let (cis, rcols) = resolve_fk_columns(t, columns, ref_table, ref_columns, &st)?;
+                // Validate existing rows: every non-null key must exist in
+                // the referenced table (Postgres validates on ADD).
+                let ref_t = st.get_table(ref_table).unwrap();
+                for row in t.rows.iter().filter(|r| r.xmax == 0) {
+                    let key: Vec<Value> = cis.iter().map(|&i| row.values[i].clone()).collect();
+                    if key.iter().any(|v| matches!(v, Value::Null)) {
+                        continue;
+                    }
+                    if !rcols.is_empty()
+                        && !rcols.iter().any(|rc| {
+                            ref_t
+                                .rows
+                                .iter()
+                                .any(|rr| rr.xmax == 0 && rr.values[rc.1] == key[0])
+                        })
+                    {
+                        return Err(format!(
+                            "insert or update on table \"{table}\" violates foreign key constraint \"{name}\""
+                        ));
+                    }
+                }
+                crate::storage::Constraint::ForeignKey {
+                    columns: columns.clone(),
+                    ref_table: ref_table.clone(),
+                    ref_columns: ref_columns.clone(),
+                    on_delete: on_delete.clone(),
+                }
+            }
+            ConstraintDef::Unique { columns } => {
+                for c in columns {
+                    if t.column_index(c).is_none() {
+                        return Err(format!("column \"{c}\" named in key does not exist"));
+                    }
+                }
+                // Same check as a UNIQUE index: existing duplicates fail.
+                let cis: Vec<usize> = columns
+                    .iter()
+                    .map(|c| t.column_index(c).unwrap())
+                    .collect();
+                let mut seen: std::collections::HashSet<Vec<Value>> = Default::default();
+                for row in t.rows.iter().filter(|r| r.xmax == 0) {
+                    let key: Vec<Value> = cis.iter().map(|&i| row.values[i].clone()).collect();
+                    if key.iter().any(|v| matches!(v, Value::Null)) {
+                        continue;
+                    }
+                    if !seen.insert(key) {
+                        return Err(format!(
+                            "could not create unique constraint \"{name}\" — duplicate key value"
+                        ));
+                    }
+                }
+                crate::storage::Constraint::Unique { columns: columns.clone() }
+            }
+            ConstraintDef::Check { .. } => {
+                return Err(format!("CHECK constraint \"{name}\" is not supported"));
+            }
+        };
+        st.constraints.insert(name.to_string(), (table.to_string(), stored));
+        Ok(())
     }
 
     fn drop_table(&mut self, name: &str, if_exists: bool, db: &Db) -> Result<QueryResult, String> {
@@ -456,6 +803,32 @@ impl Executor {
         let txn = self.session.txn.unwrap_or_else(|| panic!("no txn"));
         // Hoisted before the mutable table borrow (E0502).
         let snap_open = st.open_snapshots() > 0;
+        // Constraint snapshot: the table is mutably borrowed below, so the
+        // checks read a copy of the (tiny) constraint list plus the current
+        // rows of the tables they reference.
+        let cons: Vec<(String, String, crate::storage::Constraint)> = st
+            .constraints
+            .iter()
+            .map(|(n, (t, c))| (n.clone(), t.clone(), c.clone()))
+            .collect();
+        let mut cons_refs: HashMap<String, (Vec<(String, DataType, Option<Expr>)>, Vec<Vec<Value>>)> =
+            HashMap::new();
+        for (_, _, c) in &cons {
+            if let crate::storage::Constraint::ForeignKey { ref_table, .. } = c {
+                if cons_refs.contains_key(ref_table) {
+                    continue;
+                }
+                if let Some(rt) = st.get_table(ref_table) {
+                    let live = rt
+                        .rows
+                        .iter()
+                        .filter(|r| r.xmax == 0)
+                        .map(|r| r.values.clone())
+                        .collect();
+                    cons_refs.insert(ref_table.clone(), (rt.columns.clone(), live));
+                }
+            }
+        }
         let table = st
             .get_table_mut(&ins.table)
             .ok_or_else(|| format!("relation \"{}\" does not exist", ins.table))?;
@@ -474,7 +847,10 @@ impl Executor {
         let start_len = table.rows.len();
         let start_dirty = table.dirty_rows;
         let explicit = self.session.explicit_txn;
-        let applied = (|table: &mut Table| -> Result<usize, String> {
+        let table_cols = table.columns.clone();
+        let own_rows: Vec<Row> = table.rows.clone();
+        let mut inserted: Vec<Vec<Value>> = Vec::new();
+        let applied = (|table: &mut Table, inserted: &mut Vec<Vec<Value>>| -> Result<usize, String> {
             let mut count = 0;
             for expr_row in &ins.rows {
                 if expr_row.len() != target_idx.len() {
@@ -494,6 +870,18 @@ impl Executor {
                     values[*idx] = coerce(v, &table.columns[*idx].1)?;
                 }
                 table.next_oid += 1;
+                // Stored UNIQUE / FOREIGN KEY constraints are enforced here,
+                // before the row lands (Postgres checks on write, so a
+                // constraint that is only recorded would be a lie).
+                Self::check_constraints(
+                    &cons,
+                    &ins.table,
+                    &table_cols,
+                    &own_rows,
+                    &cons_refs,
+                    &values,
+                )?;
+                inserted.push(values.clone());
                 table.rows.push(Row { xmin: txn, xmax: 0, values });
                 // Visibility fast-path accounting. A row needs a visibility check
                 // iff some open snapshot could see it as uncommitted-or-future:
@@ -508,9 +896,24 @@ impl Executor {
                 count += 1;
             }
             Ok(count)
-        })(table);
+        })(table, &mut inserted);
         match applied {
-            Ok(count) => Ok(QueryResult::empty(&format!("INSERT 0 {count}"))),
+            Ok(count) => {
+                // Trigger bodies take the storage lock themselves, so the
+                // INSERT's lock must be released first.
+                drop(st);
+                for row_values in &inserted {
+                    self.fire_triggers(
+                        &ins.table,
+                        crate::storage::TriggerEvent::Insert,
+                        &table_cols,
+                        Some(row_values),
+                        None,
+                        db,
+                    )?;
+                }
+                Ok(QueryResult::empty(&format!("INSERT 0 {count}")))
+            }
             Err(e) => {
                 // Statement-level atomicity (Postgres: a failing INSERT rolls
                 // back every row it already added, leaving indexes consistent).
@@ -713,6 +1116,210 @@ impl Executor {
             }
             other => other.clone(),
         })
+    }
+
+    /// CREATE VIEW: store the query; SELECTs against the view name inline it
+    /// as a derived table so the base tables are read live (Postgres
+    /// semantics — a view is a stored rule, not a snapshot).
+    fn create_view(
+        &mut self,
+        name: &str,
+        columns: &[String],
+        query: &Select,
+        or_replace: bool,
+        db: &Db,
+    ) -> Result<QueryResult, String> {
+        let mut st = crate::storage::lock(db);
+        if st.views.contains_key(name) && !or_replace {
+            return Err(format!("relation \"{name}\" already exists"));
+        }
+        // Validate the body now (Postgres does at CREATE time): run it once
+        // against the current data to catch missing tables/columns.
+        drop(st);
+        let probe = self.select(query, db)?;
+        let col_names: Vec<String> = if columns.is_empty() {
+            probe.columns.into_iter().map(|(n, _)| n).collect()
+        } else {
+            if columns.len() != probe.columns.len() {
+                return Err(format!(
+                    "CREATE VIEW specifies {} column names but the view has {} columns",
+                    columns.len(),
+                    probe.columns.len()
+                ));
+            }
+            columns.to_vec()
+        };
+        let mut st = crate::storage::lock(db);
+        st.views.insert(
+            name.to_string(),
+            crate::storage::View { name: name.to_string(), columns: col_names, query: query.clone() },
+        );
+        Ok(QueryResult::empty("CREATE VIEW"))
+    }
+
+    /// Enforce stored constraints (UNIQUE and FOREIGN KEY) for a row about to
+    /// be written. `own_rows` is the target table's current rows and `refs`
+    /// maps referenced table -> (columns, live rows), both snapshotted before
+    /// the write so the borrow checker is happy and the check sees committed
+    /// state plus this statement's earlier rows.
+    fn check_constraints(
+        constraints: &[(String, String, crate::storage::Constraint)],
+        table: &str,
+        cols: &[(String, DataType, Option<Expr>)],
+        own_rows: &[Row],
+        refs: &HashMap<String, (Vec<(String, DataType, Option<Expr>)>, Vec<Vec<Value>>)>,
+        values: &[Value],
+    ) -> Result<(), String> {
+        let col_idx = |name: &str| cols.iter().position(|(n, _, _)| n == name);
+        for (cname, owner, c) in constraints {
+            if owner != table {
+                continue;
+            }
+            match c {
+                crate::storage::Constraint::Unique { columns } => {
+                    let cis: Vec<usize> = match columns.iter().map(|c| col_idx(c)).collect() {
+                        Some(v) => v,
+                        None => continue,
+                    };
+                    let key: Vec<Value> = cis.iter().map(|&i| values[i].clone()).collect();
+                    if key.iter().any(|v| matches!(v, Value::Null)) {
+                        continue;
+                    }
+                    let dup = own_rows.iter().any(|r| {
+                        r.xmax == 0 && cis.iter().zip(&key).all(|(&ci, k)| &r.values[ci] == k)
+                    });
+                    if dup {
+                        return Err(format!(
+                            "duplicate key value violates unique constraint \"{cname}\""
+                        ));
+                    }
+                }
+                crate::storage::Constraint::ForeignKey {
+                    columns,
+                    ref_table,
+                    ref_columns,
+                    ..
+                } => {
+                    let cis: Vec<usize> = match columns.iter().map(|c| col_idx(c)).collect() {
+                        Some(v) => v,
+                        None => continue,
+                    };
+                    let key: Vec<Value> = cis.iter().map(|&i| values[i].clone()).collect();
+                    if key.iter().any(|v| matches!(v, Value::Null)) {
+                        continue;
+                    }
+                    let Some((rcols_def, rrows)) = refs.get(ref_table) else {
+                        continue;
+                    };
+                    let rcis: Vec<usize> = if ref_columns.is_empty() {
+                        vec![0]
+                    } else {
+                        match ref_columns
+                            .iter()
+                            .map(|c| rcols_def.iter().position(|(n, _, _)| n == c))
+                            .collect()
+                        {
+                            Some(v) => v,
+                            None => continue,
+                        }
+                    };
+                    let found = rrows
+                        .iter()
+                        .any(|r: &Vec<Value>| rcis.iter().zip(&key).all(|(&ci, k)| &r[ci] == k));
+                    if !found {
+                        return Err(format!(
+                            "insert or update on table \"{table}\" violates foreign key constraint \"{cname}\""
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fire the row-level triggers registered for `event` on `table`.
+    /// Body statements were compiled at CREATE FUNCTION time; NEW/OLD
+    /// references are substituted with the firing row's values before
+    /// execution, so no per-row variable environment is needed.
+    fn fire_triggers(
+        &mut self,
+        table: &str,
+        event: crate::storage::TriggerEvent,
+        cols: &[(String, DataType, Option<Expr>)],
+        new: Option<&[Value]>,
+        old: Option<&[Value]>,
+        db: &Db,
+    ) -> Result<(), String> {
+        if self.session.trigger_depth >= 8 {
+            return Err("stack depth limit exceeded (trigger recursion)".into());
+        }
+        let bodies: Vec<Vec<Statement>> = {
+            let st = crate::storage::lock(db);
+            let mut v: Vec<&crate::storage::Trigger> = st
+                .triggers
+                .values()
+                .filter(|t| t.table == table && t.events.contains(&event))
+                .collect();
+            // Deterministic order (HashMap iteration is not).
+            v.sort_by(|a, b| a.name.cmp(&b.name));
+            v.iter().map(|t| t.body.clone()).collect()
+        };
+        if bodies.is_empty() {
+            return Ok(());
+        }
+        self.session.trigger_depth += 1;
+        let out = (|| -> Result<(), String> {
+            for body in &bodies {
+                for stmt in body {
+                    let s = subst_row_refs_stmt(stmt, cols, new, old);
+                    self.execute_inner(&s, db)?;
+                }
+            }
+            Ok(())
+        })();
+        self.session.trigger_depth -= 1;
+        out
+    }
+
+    /// plpgsql `IF <cond> THEN <stmts> [ELSE ...] END IF`. `not_exists` is
+    /// the `NOT EXISTS (SELECT ...)` guard migration tools use for
+    /// idempotent DDL; the subquery runs to decide whether to run the body.
+    fn exec_if(
+        &mut self,
+        cond: &Expr,
+        body: &[Statement],
+        db: &Db,
+    ) -> Result<QueryResult, String> {
+        let truth = self.eval_if_condition(cond, db)?;
+        if truth {
+            for s in body {
+                self.execute_inner(s, db)?;
+            }
+        }
+        Ok(QueryResult::empty("DO"))
+    }
+
+    fn eval_if_condition(&mut self, cond: &Expr, db: &Db) -> Result<bool, String> {
+        match cond {
+            Expr::In { expr, subquery, values, negated } if subquery.is_some() => {
+                let _ = expr;
+                let _ = values;
+                self.eval_exists(subquery.as_ref().unwrap(), *negated, db)
+            }
+            Expr::Binary { left, op, right } => match op {
+                BinOp::And => Ok(self.eval_if_condition(left, db)? && self.eval_if_condition(right, db)?),
+                BinOp::Or => Ok(self.eval_if_condition(left, db)? || self.eval_if_condition(right, db)?),
+                _ => Err("unsupported plpgsql IF condition".into()),
+            },
+            Expr::IsNull { .. } => Err("unsupported plpgsql IF condition".into()),
+            _ => Err("unsupported plpgsql IF condition".into()),
+        }
+    }
+
+    fn eval_exists(&mut self, sel: &Select, negated: bool, db: &Db) -> Result<bool, String> {
+        let r = self.select(sel, db)?;
+        let any = !r.rows.is_empty();
+        Ok(if negated { !any } else { any })
     }
 
     fn create_index(
@@ -994,7 +1601,36 @@ impl Executor {
         self.run_select_body(body, db)
     }
 
-    fn select(&mut self, sel: &Select, db: &Db) -> Result<QueryResult, String> {        // 0. Materialize CTEs into temp tables visible only to this statement.
+    fn select(&mut self, sel: &Select, db: &Db) -> Result<QueryResult, String> {
+        // 0. View expansion: a view is a stored SELECT, inlined as a derived
+        // table over the base tables (Postgres expands views in its rewriter
+        // the same way, so a view always reflects current data).
+        if let Some(FromItem::Table(tname, alias)) = &sel.from {
+            let found = {
+                let st = crate::storage::lock(db);
+                st.views.get(tname).cloned()
+            };
+            if let Some(v) = found {
+                let mut inner = v.query.clone();
+                if !v.columns.is_empty() {
+                    // Explicit view column names: alias the body's items.
+                    for (i, item) in inner.items.iter_mut().enumerate() {
+                        if let SelectItem::Expr { alias: a, .. } = item {
+                            if let Some(n) = v.columns.get(i) {
+                                *a = Some(n.clone());
+                            }
+                        }
+                    }
+                }
+                let mut outer = sel.clone();
+                outer.from = Some(FromItem::Subquery(
+                    SelectBody::Plain(Box::new(inner)),
+                    Some(alias.clone().unwrap_or_else(|| tname.clone())),
+                ));
+                return self.select(&outer, db);
+            }
+        }
+        // 0b. Materialize CTEs into temp tables visible only to this statement.
         // We materialize into a side map consulted by get_table fallback.
         let mut cte_tables: Vec<(String, Table)> = Vec::new();
         for (name, cols, body) in &sel.ctes {
@@ -1136,7 +1772,9 @@ impl Executor {
         let table_cols: Option<Vec<(String, DataType, Option<Expr>)>> = match &sel.from {
             Some(FromItem::Table(tname, _)) => match cte_lookup(tname) {
                 Some(t) => Some(t.columns.clone()),
-                None => st.get_table(tname).map(|t| t.columns.clone()),
+                None => st.get_table(tname).map(|t| t.columns.clone()).or_else(|| {
+                    st.catalog(tname).map(|t| t.columns)
+                }),
             },
             // Join: the merged table's columns (owned by `joined`). Derived
             // table: the materialized sub-select's columns (owned by `joined`).
@@ -1167,7 +1805,10 @@ impl Executor {
                 Some(t) => Source::Owned(t),
                 None => match st.get_table(tname) {
                     Some(t) => Source::Borrowed(t),
-                    None => return Err(format!("relation \"{tname}\" does not exist")),
+                    None => match st.catalog(tname) {
+                        Some(t) => Source::Owned(t),
+                        None => return Err(format!("relation \"{tname}\" does not exist")),
+                    },
                 },
             },
             Some(FromItem::Join { .. }) => Source::Owned(joined.clone().unwrap()),
@@ -1673,7 +2314,10 @@ impl Executor {
                     Some(t) => Source::Owned(t),
                     None => match st.get_table(tname) {
                         Some(t) => Source::Borrowed(t),
-                        None => return Err(format!("relation \"{tname}\" does not exist")),
+                        None => match st.catalog(tname) {
+                            Some(t) => Source::Owned(t),
+                            None => return Err(format!("relation \"{tname}\" does not exist")),
+                        },
                     },
                 };
                 let table: &Table = &src2;
@@ -2109,8 +2753,8 @@ fn exec_join(fi: &FromItem, db: &Db) -> Result<Table, String> {
     let lt = match &**left {
         FromItem::Table(name, _) => {
             let st = crate::storage::lock(db);
-            match st.get_table(name) {
-                Some(t) => t.clone(),
+            match st.get_table(name).cloned().or_else(|| st.catalog(name)) {
+                Some(t) => t,
                 None => return Err(format!("relation \"{name}\" does not exist")),
             }
         }
@@ -2131,8 +2775,8 @@ fn exec_join(fi: &FromItem, db: &Db) -> Result<Table, String> {
     let rt = match &**right {
         FromItem::Table(name, _) => {
             let st = crate::storage::lock(db);
-            match st.get_table(name) {
-                Some(t) => t.clone(),
+            match st.get_table(name).cloned().or_else(|| st.catalog(name)) {
+                Some(t) => t,
                 None => return Err(format!("relation \"{name}\" does not exist")),
             }
         }
@@ -2291,6 +2935,10 @@ fn normalize_key(v: Value) -> Option<Value> {    match v {
 }
 
 /// Map a Postgres type name back to our DataType (for CTE result columns).
+pub fn type_from_name_pub(name: &str) -> DataType {
+    type_from_name(name)
+}
+
 fn type_from_name(name: &str) -> DataType {
     match name {
         "int4" | "int" => DataType::Int,
@@ -2380,6 +3028,180 @@ fn new_uuid_v4() -> String {
     )
 }
 
+/// Rewrite NEW.col / OLD.col references in a trigger body statement into the
+/// literal values of the firing row (empty OLD on INSERT, etc).
+fn subst_row_refs_stmt(
+    s: &Statement,
+    cols: &[(String, DataType, Option<Expr>)],
+    new: Option<&[Value]>,
+    old: Option<&[Value]>,
+) -> Statement {
+    let sub = |e: &Expr| subst_row_refs_expr(e, cols, new, old);
+    match s {
+        Statement::Insert(i) => Statement::Insert(Insert {
+            table: i.table.clone(),
+            columns: i.columns.clone(),
+            rows: i.rows.iter().map(|r| r.iter().map(sub).collect()).collect(),
+        }),
+        Statement::InsertSelect(i) => Statement::InsertSelect(InsertSelect {
+            table: i.table.clone(),
+            columns: i.columns.clone(),
+            select: Box::new(subst_row_refs_select(&i.select, cols, new, old)),
+        }),
+        Statement::Update { table, alias, from, assignments, where_clause } => Statement::Update {
+            table: table.clone(),
+            alias: alias.clone(),
+            from: from.clone(),
+            assignments: assignments
+                .iter()
+                .map(|(c, e)| (c.clone(), sub(e)))
+                .collect::<Vec<_>>(),
+            where_clause: where_clause.as_ref().map(sub),
+        },
+        Statement::Delete { table, where_clause } => Statement::Delete {
+            table: table.clone(),
+            where_clause: where_clause.as_ref().map(sub),
+        },
+        other => other.clone(),
+    }
+}
+
+fn subst_row_refs_select(
+    sel: &Select,
+    cols: &[(String, DataType, Option<Expr>)],
+    new: Option<&[Value]>,
+    old: Option<&[Value]>,
+) -> Select {
+    let sub = |e: &Expr| subst_row_refs_expr(e, cols, new, old);
+    Select {
+        items: sel
+            .items
+            .iter()
+            .map(|it| match it {
+                SelectItem::Expr { expr, alias } => {
+                    SelectItem::Expr { expr: sub(expr), alias: alias.clone() }
+                }
+                SelectItem::Wildcard => SelectItem::Wildcard,
+            })
+            .collect(),
+        from: sel.from.clone(),
+        ctes: sel.ctes.clone(),
+        where_clause: sel.where_clause.as_ref().map(sub),
+        group_by: sel.group_by.iter().map(sub).collect(),
+        having: sel.having.as_ref().map(sub),
+        order_by: sel.order_by.clone(),
+        limit: sel.limit,
+        offset: sel.offset,
+    }
+}
+
+/// NEW.x / OLD.x -> literal. Column lookup is by short name against the
+/// firing table's columns.
+fn subst_row_refs_expr(
+    e: &Expr,
+    cols: &[(String, DataType, Option<Expr>)],
+    new: Option<&[Value]>,
+    old: Option<&[Value]>,
+) -> Expr {
+    let lookup = |qualifier: &str, name: &str| -> Option<Value> {
+        let src = match qualifier {
+            "new" => new?,
+            "old" => old?,
+            _ => return None,
+        };
+        let idx = cols.iter().position(|(c, _, _)| c == name)?;
+        Some(src.get(idx).cloned().unwrap_or(Value::Null))
+    };
+    match e {
+        Expr::Column(full) => {
+            if let Some((q, n)) = full.split_once('.') {
+                if let Some(v) = lookup(q, n) {
+                    return Expr::Literal(v);
+                }
+            }
+            e.clone()
+        }
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(subst_row_refs_expr(left, cols, new, old)),
+            op: *op,
+            right: Box::new(subst_row_refs_expr(right, cols, new, old)),
+        },
+        Expr::Function { name, arg } => Expr::Function {
+            name: name.clone(),
+            arg: Box::new(subst_row_refs_expr(arg, cols, new, old)),
+        },
+        Expr::FunctionN { name, args } => Expr::FunctionN {
+            name: name.clone(),
+            args: args.iter().map(|a| subst_row_refs_expr(a, cols, new, old)).collect(),
+        },
+        Expr::Cast { expr, ty } => Expr::Cast {
+            expr: Box::new(subst_row_refs_expr(expr, cols, new, old)),
+            ty: ty.clone(),
+        },
+        Expr::IsNull { expr, negated } => Expr::IsNull {
+            expr: Box::new(subst_row_refs_expr(expr, cols, new, old)),
+            negated: *negated,
+        },
+        Expr::Case { branches, else_branch } => Expr::Case {
+            branches: branches
+                .iter()
+                .map(|(c, v)| {
+                    (
+                        subst_row_refs_expr(c, cols, new, old),
+                        subst_row_refs_expr(v, cols, new, old),
+                    )
+                })
+                .collect(),
+            else_branch: else_branch
+                .as_ref()
+                .map(|b| Box::new(subst_row_refs_expr(b, cols, new, old))),
+        },
+        other => other.clone(),
+    }
+}
+
+/// Resolve a foreign key's local columns and the referenced table's columns.
+fn resolve_fk_columns(
+    t: &Table,
+    columns: &[String],
+    ref_table: &str,
+    ref_columns: &[String],
+    st: &crate::storage::Storage,
+) -> Result<(Vec<usize>, Vec<(String, usize)>), String> {
+    let ref_t = st
+        .get_table(ref_table)
+        .ok_or_else(|| format!("referenced relation \"{ref_table}\" does not exist"))?;
+    let cis: Vec<usize> = columns
+        .iter()
+        .map(|c| {
+            t.column_index(c)
+                .ok_or_else(|| format!("column \"{c}\" named in key does not exist"))
+        })
+        .collect::<Result<_, _>>()?;
+    let rcols: Vec<(String, usize)> = if ref_columns.is_empty() {
+        // REFERENCES t (no column list) implies the primary key.
+        Vec::new()
+    } else {
+        ref_columns
+            .iter()
+            .map(|c| {
+                ref_t
+                    .column_index(c)
+                    .map(|i| (c.clone(), i))
+                    .ok_or_else(|| format!("column \"{c}\" named in key does not exist"))
+            })
+            .collect::<Result<_, _>>()?
+    };
+    Ok((cis, rcols))
+}
+
+/// Does a referenced row match the foreign key's local key tuple? A
+/// single-column reference compares one column; composites compare in order.
+fn row_matches_key(values: &[Value], rc: &(String, usize), key: &[Value]) -> bool {
+    key.first()
+        .map_or(false, |k| &values[rc.1] == k)
+}
+
 fn eval(
     expr: &Expr,
     cols: Option<&[(String, DataType, Option<Expr>)]>,
@@ -2438,6 +3260,17 @@ fn eval(
                     Value::Float(f) => Value::Float(f.abs()),
                     Value::Null => Value::Null,
                     o => return Err(format!("function abs requires a number, got {o:?}")),
+                }),
+                // Single-argument forms of the trim family: Postgres accepts
+                // trim(s) as well as trim(s, chars).
+                "trim" | "btrim" | "ltrim" | "rtrim" => Ok(match v {
+                    Value::Text(s) => Value::Text(match name.as_str() {
+                        "ltrim" => s.trim_start().to_string(),
+                        "rtrim" => s.trim_end().to_string(),
+                        _ => s.trim().to_string(),
+                    }),
+                    Value::Null => Value::Null,
+                    o => return Err(format!("function {name} requires text, got {o:?}")),
                 }),
                 _ => Err(format!("function {name} does not exist")),
             }

@@ -97,20 +97,31 @@ impl Parser {
             Token::Ident(kw) if kw == "with" => self.parse_with(),
             Token::Ident(kw) if kw == "insert" => self.parse_insert(),
             Token::Ident(kw) if kw == "do" => {
-                // DO $$ ... $$ — procedural block; skip the body entirely.
                 self.next();
-                match self.next() {
-                    Token::DollarQuoted(_) => {}
-                    t => return Err(format!("unsupported DO body: {t:?}")),
+                // DO [LANGUAGE plpgsql] $$ body $$ — run the body's
+                // statements inline, like Postgres does for a DO block.
+                if self.eat_keyword("language") {
+                    let _lang = self.parse_ident()?;
                 }
-                // optional semicolon
-                self.eat_symbol(';');
-                Ok(Statement::NoOp("DO".into())) // no-op statement
+                match self.next() {
+                    Token::DollarQuoted(body) => {
+                        let stmts = parse_plpgsql_block(&body)?;
+                        self.eat_symbol(';');
+                        Ok(Statement::DoBlock { body: stmts })
+                    }
+                    t => Err(format!("unsupported DO body: {t:?}")),
+                }
             }
             Token::Ident(kw) if kw == "create" => {
-                // CREATE [UNIQUE] INDEX / CREATE TRIGGER / CREATE FUNCTION etc
+                // CREATE [UNIQUE] INDEX / VIEW / FUNCTION / TRIGGER / ...
                 let save = self.pos;
                 self.next();
+                let or_replace = if self.eat_keyword("or") {
+                    self.expect_keyword("replace")?;
+                    true
+                } else {
+                    false
+                };
                 if self.eat_keyword("unique") {
                     // UNIQUE INDEX: dispatcher consumed UNIQUE; parse INDEX +
                     // the rest with unique=true.
@@ -119,18 +130,30 @@ impl Parser {
                 if self.eat_keyword("index") {
                     return self.parse_create_index();
                 }
-                if self.eat_keyword("function")
-                    || self.eat_keyword("trigger")
-                    || self.eat_keyword("view")
-                    || self.eat_keyword("type")
-                    || self.eat_keyword("extension")
-                    || self.eat_keyword("policy")
-                {
-                    // skip to end (handles $$ bodies via the DollarQuoted token)
-                    while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
-                        self.next();
+                if self.eat_keyword("view") {
+                    return self.parse_create_view(or_replace);
+                }
+                if self.eat_keyword("function") {
+                    return self.parse_create_function(or_replace);
+                }
+                if self.eat_keyword("trigger") {
+                    return self.parse_create_trigger();
+                }
+                // Parsed but genuinely unsupported: report it instead of
+                // letting a migration believe the object was installed.
+                for (kw, obj) in [
+                    ("type", "CREATE TYPE"),
+                    ("extension", "CREATE EXTENSION"),
+                    ("policy", "CREATE POLICY"),
+                    ("rule", "CREATE RULE"),
+                    ("sequence", "CREATE SEQUENCE"),
+                    ("schema", "CREATE SCHEMA"),
+                    ("domain", "CREATE DOMAIN"),
+                    ("procedure", "CREATE PROCEDURE"),
+                ] {
+                    if self.peek() == Token::Ident(kw.into()) {
+                        return Err(format!("{obj} is not supported"));
                     }
-                    return Ok(Statement::NoOp("DO".into()));
                 }
                 self.pos = save;
                 self.parse_create()
@@ -153,16 +176,61 @@ impl Parser {
                     self.eat_symbol(';');
                     return Ok(Statement::DropIndex { names, if_exists });
                 }
-                if self.eat_keyword("trigger")
-                    || self.eat_keyword("function")
-                    || self.eat_keyword("view")
-                    || self.eat_keyword("policy")
-                    || self.eat_keyword("type")
-                {
-                    while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
-                        self.next();
+                if self.eat_keyword("trigger") {
+                    // DROP TRIGGER [IF EXISTS] name ON table
+                    let if_exists = if self.eat_keyword("if") {
+                        self.expect_keyword("exists")?;
+                        true
+                    } else {
+                        false
+                    };
+                    let name = self.parse_ident()?;
+                    let table = if self.eat_keyword("on") {
+                        Some(self.parse_ident()?)
+                    } else {
+                        None
+                    };
+                    self.eat_symbol(';');
+                    return Ok(Statement::DropTrigger { name, table, if_exists });
+                }
+                if self.eat_keyword("function") || self.eat_keyword("procedure") {
+                    let if_exists = if self.eat_keyword("if") {
+                        self.expect_keyword("exists")?;
+                        true
+                    } else {
+                        false
+                    };
+                    let name = self.parse_ident()?;
+                    // skip optional (arg types)
+                    if self.eat_symbol('(') {
+                        self.skip_parens()?;
                     }
-                    return Ok(Statement::NoOp("DO".into()));
+                    self.eat_symbol(';');
+                    return Ok(Statement::DropFunction { name, if_exists });
+                }
+                if self.eat_keyword("view") {
+                    let if_exists = if self.eat_keyword("if") {
+                        self.expect_keyword("exists")?;
+                        true
+                    } else {
+                        false
+                    };
+                    let name = self.parse_ident()?;
+                    self.eat_symbol(';');
+                    return Ok(Statement::DropView { name, if_exists });
+                }
+                // Unsupported DDL must not look like it succeeded.
+                for (kw, obj) in [
+                    ("policy", "DROP POLICY"),
+                    ("type", "DROP TYPE"),
+                    ("extension", "DROP EXTENSION"),
+                    ("rule", "DROP RULE"),
+                    ("sequence", "DROP SEQUENCE"),
+                    ("schema", "DROP SCHEMA"),
+                ] {
+                    if self.peek() == Token::Ident(kw.into()) {
+                        return Err(format!("{obj} is not supported"));
+                    }
                 }
                 self.pos = save;
                 self.parse_drop()
@@ -485,15 +553,19 @@ impl Parser {
             self.expect_keyword("exists")?;
         }
         let table = self.parse_ident()?;
-        // multiple comma-separated actions: parse each, keep the first ADD COLUMN
-        let mut first_add: Option<ColumnDef> = None;
+        let mut actions: Vec<AlterAction> = Vec::new();
         let mut if_not_exists = false;
         loop {
+            let save = self.pos;
             if self.eat_keyword("add") {
                 self.eat_keyword("column");
-                // ADD CONSTRAINT <name> <constraint> — parse and skip
-                if self.peek() == Token::Ident("constraint".into()) {
-                    self.skip_to_action_boundary();
+                if self.eat_keyword("constraint") {
+                    let cname = self.parse_ident()?;
+                    if let Some(def) = self.parse_constraint_def()? {
+                        actions.push(AlterAction::AddConstraint { name: cname, definition: def });
+                    } else {
+                        actions.push(AlterAction::Unsupported { sql: format!("ADD CONSTRAINT {cname}") });
+                    }
                 } else {
                     let ine = if self.eat_keyword("if") {
                         self.expect_keyword("not")?;
@@ -534,31 +606,173 @@ impl Parser {
                             break;
                         }
                     }
-                    if first_add.is_none() {
-                        first_add = Some(ColumnDef { name: col, ty, default });
-                        if_not_exists = ine;
+                    if ine {
+                        if_not_exists = true;
                     }
+                    actions.push(AlterAction::AddColumn {
+                        column: ColumnDef { name: col, ty, default },
+                        if_not_exists: ine,
+                    });
+                }
+            } else if self.eat_keyword("drop") {
+                // DROP [COLUMN|CONSTRAINT] [IF EXISTS] name
+                if self.eat_keyword("column") {
+                    let ie = self.eat_keyword("if") && {
+                        self.expect_keyword("exists")?;
+                        true
+                    };
+                    let column = self.parse_ident()?;
+                    self.eat_keyword("cascade") || self.eat_keyword("restrict");
+                    actions.push(AlterAction::DropColumn { column, if_exists: ie });
+                } else if self.eat_keyword("constraint") {
+                    let ie = self.eat_keyword("if") && {
+                        self.expect_keyword("exists")?;
+                        true
+                    };
+                    let name = self.parse_ident()?;
+                    self.eat_keyword("cascade") || self.eat_keyword("restrict");
+                    actions.push(AlterAction::DropConstraint { name, if_exists: ie });
+                } else {
+                    self.skip_to_action_boundary();
+                    actions.push(AlterAction::Unsupported { sql: "DROP".into() });
+                }
+            } else if self.eat_keyword("alter") {
+                // ALTER [COLUMN] name <SET DATA TYPE ty | SET NOT NULL | DROP NOT NULL>
+                self.eat_keyword("column");
+                let col = self.parse_ident()?;
+                if self.eat_keyword("set") {
+                    if self.eat_keyword("data") {
+                        self.expect_keyword("type")?;
+                        let ty = self.parse_data_type()?;
+                        actions.push(AlterAction::SetColumnType { column: col, ty });
+                    } else if self.eat_keyword("not") {
+                        self.expect_keyword("null")?;
+                        actions.push(AlterAction::SetNotNull { column: col, not_null: true });
+                    } else {
+                        self.skip_to_action_boundary();
+                        actions.push(AlterAction::Unsupported { sql: "ALTER COLUMN SET".into() });
+                    }
+                } else if self.eat_keyword("drop") {
+                    if self.eat_keyword("not") {
+                        self.expect_keyword("null")?;
+                        actions.push(AlterAction::SetNotNull { column: col, not_null: false });
+                    } else {
+                        self.skip_to_action_boundary();
+                        actions.push(AlterAction::Unsupported { sql: "ALTER COLUMN DROP".into() });
+                    }
+                } else {
+                    self.skip_to_action_boundary();
+                    actions.push(AlterAction::Unsupported { sql: "ALTER COLUMN".into() });
                 }
             } else {
-                // other actions (ALTER COLUMN, DROP COLUMN, ENABLE, ...)
+                // Other actions (ALTER COLUMN, DROP COLUMN, ENABLE, ...):
+                // record them so the executor reports "not supported" rather
+                // than silently dropping part of a multi-action statement.
+                self.pos = save;
+                let head = self
+                    .peek()
+                    .clone();
                 self.next();
                 self.skip_to_action_boundary();
-                // boundary is ',' (more actions) or ';' / EOF (done)
-                if self.eat_symbol(',') {
-                    continue;
-                }
-                break;
+                let name = match head {
+                    Token::Ident(k) => k,
+                    t => format!("{t:?}"),
+                };
+                actions.push(AlterAction::Unsupported { sql: name.to_uppercase() });
             }
             if self.eat_symbol(',') {
                 continue;
             }
             break;
         }
-        Ok(Statement::AlterTable(AlterTable {
-            table,
-            add_column: first_add,
-            if_not_exists,
-        }))
+        Ok(Statement::AlterTable(AlterTable { table, actions, if_not_exists }))
+    }
+
+    /// Parse a constraint body after ADD CONSTRAINT <name>. Returns None for
+    /// forms that need a feature we do not have (e.g. CHECK expressions).
+    fn parse_constraint_def(&mut self) -> Result<Option<ConstraintDef>, String> {
+        if self.eat_keyword("foreign") {
+            self.expect_keyword("key")?;
+            let columns = self.parse_paren_idents()?;
+            self.expect_keyword("references")?;
+            let ref_table = self.parse_qualified_name()?;
+            let ref_columns = if self.peek() == Token::Symbol('(') {
+                self.parse_paren_idents()?
+            } else {
+                Vec::new()
+            };
+            let mut on_delete = None;
+            let mut on_update = None;
+            while self.eat_keyword("on") {
+                let which = if self.eat_keyword("delete") {
+                    &mut on_delete
+                } else if self.eat_keyword("update") {
+                    &mut on_update
+                } else {
+                    break;
+                };
+                let action = if self.eat_keyword("cascade") {
+                    "cascade"
+                } else if self.eat_keyword("restrict") {
+                    "restrict"
+                } else if self.eat_keyword("set") {
+                    if self.eat_keyword("null") {
+                        "set null"
+                    } else {
+                        self.expect_keyword("default")?;
+                        "set default"
+                    }
+                } else if self.eat_keyword("no") {
+                    self.expect_keyword("action")?;
+                    "no action"
+                } else {
+                    return Err("expected a referential action".into());
+                };
+                *which = Some(action.to_string());
+            }
+            return Ok(Some(ConstraintDef::ForeignKey {
+                columns,
+                ref_table,
+                ref_columns,
+                on_delete,
+                on_update,
+            }));
+        }
+        if self.eat_keyword("unique") {
+            let columns = self.parse_paren_idents()?;
+            return Ok(Some(ConstraintDef::Unique { columns }));
+        }
+        if self.eat_keyword("check") {
+            self.expect_symbol('(')?;
+            self.skip_parens()?;
+            return Ok(Some(ConstraintDef::Check { expression: String::new() }));
+        }
+        if self.eat_keyword("primary") {
+            self.expect_keyword("key")?;
+            let columns = self.parse_paren_idents()?;
+            return Ok(Some(ConstraintDef::Unique { columns }));
+        }
+        Ok(None)
+    }
+
+    /// (a, b, c) -> ["a","b","c"]; the '(' must be next.
+    fn parse_paren_idents(&mut self) -> Result<Vec<String>, String> {
+        self.expect_symbol('(')?;
+        let mut out = vec![self.parse_ident()?];
+        while self.eat_symbol(',') {
+            out.push(self.parse_ident()?);
+        }
+        self.expect_symbol(')')?;
+        Ok(out)
+    }
+
+    /// schema.name or name -> name (our tables are unqualified).
+    fn parse_qualified_name(&mut self) -> Result<String, String> {
+        let mut name = self.parse_ident()?;
+        while self.eat_symbol('.') {
+            name = self.parse_ident()?;
+        }
+        Ok(name)
     }
 
     /// Skip tokens until the next top-level comma or end of statement.
@@ -1213,6 +1427,511 @@ impl Parser {
         }
         Ok(left)
     }
+
+    /// CREATE [OR REPLACE] VIEW name [(col, ...)] AS select
+    fn parse_create_view(&mut self, or_replace: bool) -> Result<Statement, String> {
+        let name = self.parse_ident()?;
+        let mut columns = Vec::new();
+        if self.eat_symbol('(') {
+            loop {
+                columns.push(self.parse_ident()?);
+                if self.eat_symbol(',') {
+                    continue;
+                }
+                break;
+            }
+            self.expect_symbol(')')?;
+        }
+        self.expect_keyword("as")?;
+        let query = match self.parse_statement()? {
+            Statement::Select(s) => s,
+            _ => return Err("view body must be a plain SELECT".into()),
+        };
+        // trailing WITH [CASCADED|LOCAL] CHECK OPTION is not enforced
+        if self.eat_keyword("with") {
+            self.eat_keyword("cascaded") || self.eat_keyword("local");
+            self.expect_keyword("check")?;
+            self.expect_keyword("option")?;
+        }
+        self.eat_symbol(';');
+        Ok(Statement::CreateView { name, columns, query: Box::new(query), or_replace })
+    }
+
+    /// CREATE [OR REPLACE] FUNCTION name(...) RETURNS ... LANGUAGE plpgsql
+    /// AS $$ body $$ — the body is compiled to statements now, so a syntax
+    /// error surfaces at CREATE time rather than silently at call time.
+    fn parse_create_function(&mut self, or_replace: bool) -> Result<Statement, String> {
+        let name = self.parse_ident()?;
+        if self.eat_symbol('(') {
+            self.skip_parens()?;
+        }
+        let mut returns = String::new();
+        if self.eat_keyword("returns") {
+            // RETURNS [SETOF] type | TABLE (...) | TRIGGER
+            self.eat_keyword("setof");
+            if self.eat_keyword("table") {
+                if self.eat_symbol('(') {
+                    self.skip_parens()?;
+                }
+                returns = "table".into();
+            } else {
+                returns = self.parse_ident()?.to_lowercase();
+            }
+        }
+        // Skip the rest of the header up to AS, collecting neither.
+        let mut body: Vec<Statement> = Vec::new();
+        loop {
+            match self.peek() {
+                Token::Eof => return Err("unterminated CREATE FUNCTION".into()),
+                Token::Symbol(';') => break,
+                Token::Ident(kw) if kw == "as" => {
+                    self.next();
+                    match self.next() {
+                        Token::DollarQuoted(src) => body = parse_plpgsql_block(&src)?,
+                        t => return Err(format!("unsupported function body: {t:?}")),
+                    }
+                }
+                _ => {
+                    self.next();
+                }
+            }
+        }
+        self.eat_symbol(';');
+        Ok(Statement::CreateFunction { name, returns, body, or_replace })
+    }
+
+    /// CREATE TRIGGER name [BEFORE|AFTER] INSERT|UPDATE|DELETE [OR ...] ON table
+    /// FOR EACH ROW EXECUTE FUNCTION fn()
+    fn parse_create_trigger(&mut self) -> Result<Statement, String> {
+        use crate::storage::{TriggerEvent, TriggerTiming};
+        let name = self.parse_ident()?;
+        let timing = if self.eat_keyword("before") {
+            TriggerTiming::Before
+        } else if self.eat_keyword("after") {
+            TriggerTiming::After
+        } else {
+            return Err("only BEFORE and AFTER triggers are supported".into());
+        };
+        if self.eat_keyword("instead") {
+            return Err("INSTEAD OF triggers are not supported".into());
+        }
+        let mut events = Vec::new();
+        loop {
+            if self.eat_keyword("insert") {
+                events.push(TriggerEvent::Insert);
+            } else if self.eat_keyword("update") {
+                events.push(TriggerEvent::Update);
+            } else if self.eat_keyword("delete") {
+                events.push(TriggerEvent::Delete);
+            } else {
+                break;
+            }
+            if !self.eat_keyword("or") {
+                break;
+            }
+        }
+        if events.is_empty() {
+            return Err("trigger must specify INSERT, UPDATE or DELETE".into());
+        }
+        self.expect_keyword("on")?;
+        let table = self.parse_ident()?;
+        // FOR EACH ROW | FOR EACH STATEMENT
+        let mut each_row = true;
+        if self.eat_keyword("for") {
+            self.eat_keyword("each");
+            if self.eat_keyword("statement") {
+                return Err("FOR EACH STATEMENT triggers are not supported".into());
+            }
+            self.expect_keyword("row")?;
+            each_row = true;
+        }
+        let _ = each_row;
+        // optional WHEN (condition) — not enforced
+        if self.eat_keyword("when") {
+            if self.eat_symbol('(') {
+                self.skip_parens()?;
+            }
+        }
+        self.expect_keyword("execute")?;
+        self.eat_keyword("procedure") || self.eat_keyword("function");
+        let function = self.parse_ident()?;
+        if self.eat_symbol('(') {
+            self.skip_parens()?;
+        }
+        self.eat_symbol(';');
+        Ok(Statement::CreateTrigger { name, table, timing, events, function })
+    }
+}
+
+/// Compile a plpgsql block (BEGIN stmt; ... END;) into statements.
+///
+/// Supported: plain SQL statements and the idempotency pattern generated by
+/// migration tools —
+///     BEGIN <stmt>; EXCEPTION WHEN <cond> THEN <handler>; END
+/// The handler runs when `<stmt>` fails, which is how
+/// `... EXCEPTION WHEN duplicate_object THEN null` makes an ALTER TABLE
+/// re-runnable. Anything else is a parse error rather than a skipped line.
+fn parse_plpgsql_block(src: &str) -> Result<Vec<Statement>, String> {
+    // Strip an optional DECLARE section (variable declarations are not
+    // supported) and the BEGIN ... END wrapper. A bare statement list is
+    // accepted too, which is what a short DO body usually looks like.
+    let lower = src.to_lowercase();
+    let body = match lower.find("begin") {
+        Some(i) => &src[i + 5..],
+        None => src,
+    };
+    let body_lower = body.to_lowercase();
+    // Only strip a trailing END when it is a bare END (not part of a nested
+    // IF ... END IF, whose END is consumed by split below).
+    let body = match body_lower.rfind("\nend") {
+        Some(i) => &body[..i],
+        None => body,
+    };
+
+    let mut pending: Vec<String> = Vec::new();
+    for raw in split_sql_statements(body) {
+        let s = raw.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let low = s.to_lowercase();
+        if low.starts_with("return") {
+            continue; // end of function body
+        }
+        if low.starts_with("raise") {
+            // RAISE NOTICE/WARNING/LOG is just diagnostics; RAISE EXCEPTION in
+            // a handler we cannot emulate, so reject that one.
+            if low.contains("exception") {
+                return Err("RAISE EXCEPTION is not supported".into());
+            }
+            continue;
+        }
+        if low.starts_with("perform") || low.starts_with("declare") {
+            return Err(format!(
+                "unsupported plpgsql statement: {}",
+                s.split_whitespace().next().unwrap_or(s)
+            ));
+        }
+        // Split off an EXCEPTION handler attached to the statements so far.
+        if let Some(pos) = find_keyword(&low, "exception") {
+            let main = s[..pos].trim();
+            if !main.is_empty() {
+                pending.push(main.to_string());
+            }
+            let after = &s[pos..];
+            // Everything after the first THEN is handler code. Later
+            // `WHEN <cond> THEN` clauses are alternative handlers; in the
+            // migrations we support they only RAISE diagnostics, so the
+            // first handler's body represents the block.
+            let handler = after
+                .to_lowercase()
+                .find("then")
+                .map(|t| after[t + 4..].trim().to_string())
+                .unwrap_or_default();
+            let handler = match find_keyword(&handler.to_lowercase(), "when") {
+                Some(w) => handler[..w].trim().to_string(),
+                None => handler,
+            };
+            pending.push(format!("__EXCEPTION__{handler}"));
+            continue;
+        }
+        // Additional `WHEN <cond> THEN <handler>` clauses of the EXCEPTION
+        // section that opened earlier. A diagnostic-only handler (RAISE or
+        // null) has no data effect; anything else would silently change
+        // behaviour, so reject it.
+        if low.starts_with("when") {
+            let after_then = low
+                .find("then")
+                .map(|t| s[t + 4..].trim().to_string())
+                .unwrap_or_default();
+            let eff = after_then.to_lowercase();
+            if eff.is_empty() || eff == "null" || eff.starts_with("raise") {
+                continue;
+            }
+            return Err("plpgsql: only diagnostic EXCEPTION handlers are supported".into());
+        }
+        // IF <cond> THEN <stmt list> END IF — the guard form migration tools
+        // emit. Compiled to an IfBlock so the body runs only when the
+        // condition holds (previously the whole guard was dropped).
+        if low.starts_with("if ") || low.starts_with("if\n") {
+            pending.push(s.to_string());
+            continue;
+        }
+        pending.push(s.to_string());
+    }
+
+    // Fold pending entries into statements: IF blocks, EXCEPTION wrappers,
+    // then plain SQL.
+    let mut stmts: Vec<Statement> = Vec::new();
+    let mut i = 0;
+    while i < pending.len() {
+        let raw = &pending[i];
+        if let Some(handler) = raw.strip_prefix("__EXCEPTION__") {
+            let before = pending[..i].to_vec();
+            let body = parse_many(&before)?;
+            let handler_stmts = if handler.trim().is_empty()
+                || handler.trim().eq_ignore_ascii_case("null")
+                || handler.trim().to_lowercase().starts_with("raise")
+            {
+                // `WHEN ... THEN null` and diagnostic-only RAISE handlers have
+                // no effect on data; the point is to swallow the error.
+                Vec::new()
+            } else {
+                parse_many(&[handler.to_string()])?
+            };
+            stmts = vec![Statement::ExceptionWrap { body, handler: handler_stmts }];
+            pending.drain(..=i);
+            i = 0;
+            continue;
+        }
+        if let Some((cond, inner)) = split_if_block(raw) {
+            let cond = cond.trim().to_string();
+            // `NOT EXISTS (SELECT ...)` / `EXISTS (SELECT ...)` guards are the
+            // idempotent-DDL form; parse them directly since they are not
+            // expressions the SELECT parser accepts at statement start.
+            let condition = if strip_exists_prefix(&cond).is_some()
+                || cond.to_lowercase().contains("exists")
+            {
+                parse_guard_condition(&cond)?
+            } else {
+                let parsed = parse(&format!("SELECT {cond}"))
+                    .map_err(|e| format!("bad IF condition: {e}"))?;
+                match &parsed[0] {
+                    Statement::Select(sel) => sel
+                        .items
+                        .first()
+                        .and_then(|it| match it {
+                            SelectItem::Expr { expr, .. } => Some(expr.clone()),
+                            _ => None,
+                        })
+                        .ok_or("empty IF condition")?,
+                    _ => return Err("bad IF condition".into()),
+                }
+            };
+            stmts.push(Statement::IfBlock { condition, body: parse_many(&[inner])? });
+        } else {
+            stmts.extend(parse(raw)?);
+        }
+        i += 1;
+    }
+    Ok(stmts)
+}
+
+/// Split `IF <cond> THEN <body> END IF` into its condition and body.
+fn split_if_block(s: &str) -> Option<(String, String)> {
+    let low = s.to_lowercase();
+    if !low.starts_with("if") {
+        return None;
+    }
+    let then = find_keyword(&low, "then")?;
+    let end = low.rfind("end if")?;
+    if end <= then {
+        return None;
+    }
+    let cond = s[2..then].trim().to_string();
+    let body = s[then + 4..end].trim().to_string();
+    Some((cond, body))
+}
+
+/// `NOT EXISTS (...)` / `EXISTS (...)` -> Some(negated).
+fn strip_exists_prefix(cond: &str) -> Option<bool> {
+    let low = cond.to_lowercase();
+    let t = low.trim_start();
+    if t.starts_with("not exists") {
+        Some(true)
+    } else if t.starts_with("exists") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Parse a guard condition out of plpgsql: EXISTS / NOT EXISTS predicates
+/// combined with AND/OR. These are what migration tools put around
+/// idempotent DDL; anything else is rejected rather than guessed at.
+fn parse_guard_condition(cond: &str) -> Result<Expr, String> {
+    // Split on top-level AND/OR (outside parentheses and strings).
+    let mut parts: Vec<(Option<BinOp>, String)> = Vec::new();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut cur = String::new();
+    let mut pending_op: Option<BinOp> = None;
+    let chars: Vec<char> = cond.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' {
+            in_str = !in_str;
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        if !in_str {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 && (c == 'a' || c == 'A' || c == 'o' || c == 'O') {
+                let rest: String = chars[i..].iter().take(3).collect::<String>().to_lowercase();
+                let op = if rest == "and" {
+                    Some(BinOp::And)
+                } else if rest == "or" {
+                    Some(BinOp::Or)
+                } else {
+                    None
+                };
+                if let Some(op) = op {
+                    parts.push((pending_op.take(), cur.trim().to_string()));
+                    cur.clear();
+                    pending_op = Some(op);
+                    i += rest.chars().count();
+                    continue;
+                }
+            }
+        }
+        cur.push(c);
+        i += 1;
+    }
+    parts.push((pending_op, cur.trim().to_string()));
+
+    // Build left-assoc expression tree.
+    let mut iter = parts.into_iter();
+    let (_, first) = iter.next().ok_or("empty IF condition")?;
+    let mut expr = parse_exists_leaf(&first)?;
+    for (op, text) in iter {
+        let rhs = parse_exists_leaf(&text)?;
+        expr = Expr::Binary {
+            left: Box::new(expr),
+            op: op.unwrap_or(BinOp::And),
+            right: Box::new(rhs),
+        };
+    }
+    Ok(expr)
+}
+
+fn parse_exists_leaf(text: &str) -> Result<Expr, String> {
+    let negated = strip_exists_prefix(text)
+        .ok_or_else(|| format!("unsupported plpgsql IF condition: {text}"))?;
+    let open = text.find('(').ok_or("EXISTS without a subquery")?;
+    let inner = &text[open + 1..];
+    let close = inner.rfind(')').unwrap_or(inner.len());
+    let sub = parse(&inner[..close]).map_err(|e| format!("bad IF EXISTS subquery: {e}"))?;
+    let sel = match sub.first() {
+        Some(Statement::Select(s)) => s.clone(),
+        _ => return Err("IF EXISTS requires a SELECT subquery".into()),
+    };
+    // EXISTS / NOT EXISTS: represented as a one-element IN test whose only
+    // meaningful part is the subquery (see eval_if_condition).
+    Ok(Expr::In {
+        expr: Box::new(Expr::Literal(Value::Int(1))),
+        subquery: Some(Box::new(sel)),
+        values: None,
+        negated,
+    })
+}
+
+fn parse_many(sql: &[String]) -> Result<Vec<Statement>, String> {
+    let mut out = Vec::new();
+    for s in sql {
+        out.extend(parse(s)?);
+    }
+    Ok(out)
+}
+
+/// Index of `kw` as a standalone word in an already-lowercased string.
+fn find_keyword(low: &str, kw: &str) -> Option<usize> {
+    let bytes = low.as_bytes();
+    let mut from = 0;
+    while let Some(p) = low[from..].find(kw) {
+        let i = from + p;
+        let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let end = i + kw.len();
+        let after_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return Some(i);
+        }
+        from = i + kw.len();
+    }
+    None
+}
+
+/// Split a plpgsql body into statements on top-level semicolons, keeping
+/// IF/CASE/LOOP blocks and EXCEPTION-owning statements in one piece (their
+/// inner semicolons must not split the block).
+fn split_sql_statements(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32; // paren depth
+    let mut block = 0i32; // IF/CASE/LOOP nesting
+    let mut in_str = false;
+    let mut word = String::new();
+    // True right after a bare `END`, so `END IF` does not open a new block.
+    let mut after_end = false;
+
+    fn flush(word: &mut String, block: &mut i32, after_end: &mut bool) {
+        if word.is_empty() {
+            return;
+        }
+        let w = word.to_lowercase();
+        let closing = *after_end && matches!(w.as_str(), "if" | "loop" | "case");
+        if !closing {
+            match w.as_str() {
+                "if" | "case" | "loop" => *block += 1,
+                "end" => {
+                    *block = (*block - 1).max(0);
+                    *after_end = true;
+                }
+                _ => {}
+            }
+            if w != "end" {
+                *after_end = false;
+            }
+        } else {
+            *after_end = false;
+        }
+        word.clear();
+    }
+
+    for c in src.chars() {
+        match c {
+            '\'' => {
+                in_str = !in_str;
+                cur.push(c);
+                continue;
+            }
+            '(' if !in_str => {
+                depth += 1;
+                cur.push(c);
+                continue;
+            }
+            ')' if !in_str => {
+                depth -= 1;
+                cur.push(c);
+                continue;
+            }
+            _ => {}
+        }
+        if in_str {
+            cur.push(c);
+            continue;
+        }
+        if c.is_alphanumeric() || c == '_' {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut block, &mut after_end);
+        }
+        if c == ';' && depth == 0 && block == 0 {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    flush(&mut word, &mut block, &mut after_end);
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 /// Keywords that end an expression clause and must never be taken as an

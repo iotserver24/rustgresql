@@ -3,7 +3,7 @@
 //! recovery = execute dump, then replay the WAL tail. The dump is written
 //! through the ordinary parser/executor, so one code path handles all types.
 
-use crate::ast::{ColumnDef, DataType, Expr, Statement, Value};
+use crate::ast::{AlterAction, ColumnDef, DataType, Expr, Statement, Value};
 use crate::executor::Executor;
 use crate::storage::{lock, Db};
 
@@ -207,14 +207,31 @@ pub fn stmt_to_sql(stmt: &Statement) -> Option<String> {
                 .collect::<Vec<_>>()
                 .join(", ")
         )),
-        Statement::AlterTable(at) => at.add_column.as_ref().map(|add| {
-            format!(
-                "ALTER TABLE \"{}\" ADD COLUMN \"{}\" {};",
-                at.table.replace('"', "\"\""),
-                add.name.replace('"', "\"\""),
-                type_name(&add.ty)
-            )
-        }),
+        Statement::AlterTable(at) => {
+            // Serialize every supported action, not just the first.
+            let parts: Vec<String> = at
+                .actions
+                .iter()
+                .filter_map(|a| match a {
+                    AlterAction::AddColumn { column, if_not_exists } => Some(format!(
+                        "ADD COLUMN {}\"{}\" {}",
+                        if *if_not_exists { "IF NOT EXISTS " } else { "" },
+                        column.name.replace('"', "\"\""),
+                        type_name(&column.ty)
+                    )),
+                    _ => None,
+                })
+                .collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "ALTER TABLE \"{}\" {};",
+                    at.table.replace('"', "\"\""),
+                    parts.join(", ")
+                ))
+            }
+        }
         _ => None,
     }
 }

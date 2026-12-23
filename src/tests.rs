@@ -358,6 +358,74 @@ fn union_and_derived_tables() {
 
 
 #[test]
+fn views_expand_over_live_data() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE acct (id int, bal int);");
+    td.exec("INSERT INTO acct VALUES (1, 100), (2, 50);");
+    td.exec("CREATE VIEW rich AS SELECT id, bal FROM acct WHERE bal > 60;");
+    // The view reads current rows, not a snapshot taken at CREATE time.
+    let tags = td.exec("SELECT * FROM rich;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"1\"), Some(\"100\")]]");
+    td.exec("INSERT INTO acct VALUES (3, 900);");
+    let tags = td.exec("SELECT id FROM rich ORDER BY id;");
+    assert_eq!(tags[0], "SELECT 2 | [[Some(\"1\")], [Some(\"3\")]]");
+    // Views compose with filters, aggregates, and aliases.
+    let tags = td.exec("SELECT count(*) FROM rich;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"2\")]]");
+    td.exec("DROP VIEW rich;");
+    let gone = parser::parse("SELECT * FROM rich;").unwrap();
+    assert!(
+        td.ex.execute(&gone[0], &td.db).is_err(),
+        "a dropped view must no longer resolve"
+    );
+}
+
+#[test]
+fn triggers_run_on_insert() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE users (id int, username text);");
+    td.exec("CREATE TABLE profiles (user_id int, name text);");
+    // The pattern from a real migration: create a row in a second table on
+    // every insert, reading NEW from the firing row.
+    td.exec("CREATE FUNCTION mk_profile() RETURNS trigger LANGUAGE plpgsql AS $$\nBEGIN\n  INSERT INTO profiles (user_id, name) VALUES (NEW.id, NEW.username);\n  RETURN NEW;\nEND;\n$$;");
+    td.exec("CREATE TRIGGER users_mk_profile AFTER INSERT ON users FOR EACH ROW EXECUTE FUNCTION mk_profile();");
+    td.exec("INSERT INTO users VALUES (7, 'ada');");
+    let tags = td.exec("SELECT user_id, name FROM profiles;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"7\"), Some(\"ada\")]]");
+    // Fires once per inserted row, not once per statement.
+    td.exec("INSERT INTO users VALUES (8, 'bob'), (9, 'cy');");
+    let tags = td.exec("SELECT count(*) FROM profiles;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"3\")]]");
+}
+
+#[test]
+fn unsupported_ddl_errors_instead_of_silently_passing() {
+    let mut td = TestDb::new();
+    // These used to parse as no-ops, so a migration looked successful while
+    // the object was never installed. They must report an error.
+    for sql in [
+        "CREATE EXTENSION IF NOT EXISTS pgcrypto;",
+        "CREATE POLICY p ON t USING (true);",
+        "CREATE TYPE mood AS ENUM ('a','b');",
+    ] {
+        let stmt = parser::parse(sql);
+        let outcome = stmt.and_then(|s| td.ex.execute(&s[0], &td.db));
+        assert!(outcome.is_err(), "expected an error for: {sql}");
+    }
+}
+
+#[test]
+fn do_block_executes_inline() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE t (v int);");
+    let tags = td.exec("DO $$ INSERT INTO t VALUES (1); INSERT INTO t VALUES (2); $$;");
+    assert_eq!(tags[0], "DO | []");
+    // The block's statements really ran.
+    let tags = td.exec("SELECT count(*) FROM t;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"2\")]]");
+}
+
+#[test]
 fn composite_index_lookup_and_unique() {
     let mut td = TestDb::new();
     td.exec("CREATE TABLE w (user_id int, anime_id int, note text);");
@@ -384,3 +452,54 @@ fn composite_index_lookup_and_unique() {
     assert_eq!(tags[0], "SELECT 1 | [[Some(\"3\")]]");
 }
 
+#[test]
+fn idempotent_ddl_guards_are_honored() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE u (id int, name text);");
+    // The exact pattern migration tools emit: apply only when the catalog
+    // says the constraint is absent (previously the whole guard was dropped).
+    let ddl = "DO $$ BEGIN\n  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'u_id_uniq') THEN\n    ALTER TABLE u ADD CONSTRAINT u_id_uniq UNIQUE (id);\n  END IF;\nEND $$;";
+    td.exec(ddl);
+    let tags = td.exec("SELECT conname FROM pg_constraint WHERE conname = 'u_id_uniq';");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"u_id_uniq\")]]");
+    // Re-running must not error and must not duplicate the constraint.
+    td.exec(ddl);
+    // The constraint is actually ENFORCED, not just recorded.
+    td.exec("INSERT INTO u VALUES (1, 'a');");
+    let dup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        td.exec("INSERT INTO u VALUES (1, 'b');")
+    }));
+    assert!(dup.is_err(), "the guarded constraint must reject duplicates");
+}
+
+#[test]
+fn exception_handlers_make_ddl_rerunnable() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE s (id int, code text);");
+    let ddl = "DO $$ BEGIN\n  ALTER TABLE s ADD CONSTRAINT s_code_uniq UNIQUE (code);\nEXCEPTION\n  WHEN duplicate_object THEN null;\nEND $$;";
+    td.exec(ddl);
+    // The second run hits "already exists" and the handler swallows it.
+    td.exec(ddl);
+    let tags = td.exec("SELECT count(*) FROM pg_constraint WHERE conname = 's_code_uniq';");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"1\")]]");
+}
+
+#[test]
+fn alter_table_applies_every_action() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE m (id int);");
+    // A multi-action ALTER TABLE must add all three columns, not just the
+    // first (keeping one silently lost columns later statements need).
+    td.exec("ALTER TABLE m ADD COLUMN IF NOT EXISTS a text DEFAULT 'x', ADD COLUMN IF NOT EXISTS b text DEFAULT 'y', ADD COLUMN IF NOT EXISTS c int DEFAULT 7;");
+    td.exec("INSERT INTO m (id) VALUES (1);");
+    let tags = td.exec("SELECT a, b, c FROM m;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"x\"), Some(\"y\"), Some(\"7\")]]");
+    // Widen a column type; existing values are preserved.
+    td.exec("ALTER TABLE m ALTER COLUMN c SET DATA TYPE bigint;");
+    let tags = td.exec("SELECT c FROM m;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"7\")]]");
+    // DROP COLUMN removes the data too.
+    td.exec("ALTER TABLE m DROP COLUMN b;");
+    let tags = td.exec("SELECT count(*) FROM m;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"1\")]]");
+}

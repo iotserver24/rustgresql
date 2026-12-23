@@ -110,9 +110,71 @@ impl Table {
     }
 }
 
+/// A plain (non-materialized) view: a stored SELECT that reads run on the
+/// base tables, inlined as a derived table by the executor (Postgres
+/// expands views in the rewriter the same way).
+#[derive(Debug, Clone)]
+pub struct View {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub query: crate::ast::Select,
+}
+
+/// A row-level trigger. Postgres runs these from the executor after the
+/// firing statement's rows are written; ours supports the common subset:
+/// AFTER INSERT/UPDATE/DELETE ... FOR EACH ROW EXECUTE FUNCTION f(), where
+/// `body` is the trigger function's single statement with NEW/OLD bound.
+#[derive(Debug, Clone)]
+pub struct Trigger {
+    pub name: String,
+    pub table: String,
+    pub timing: TriggerTiming,
+    pub events: Vec<TriggerEvent>,
+    pub body: Vec<crate::ast::Statement>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TriggerTiming {
+    After,
+    Before,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TriggerEvent {
+    Insert,
+    Update,
+    Delete,
+}
+
+/// A procedural-language function (plpgsql subset: BEGIN stmt; ... END).
+#[derive(Debug, Clone)]
+pub struct Function {
+    pub name: String,
+    pub returns: String,
+    pub body: Vec<crate::ast::Statement>,
+}
+
+/// A declared constraint. Enforced by the executor on write.
+#[derive(Debug, Clone)]
+pub enum Constraint {
+    ForeignKey {
+        columns: Vec<String>,
+        ref_table: String,
+        ref_columns: Vec<String>,
+        on_delete: Option<String>,
+    },
+    Unique { columns: Vec<String> },
+}
+
 #[derive(Default)]
 pub struct Storage {
     pub tables: HashMap<String, Table>,
+    pub views: HashMap<String, View>,
+    pub functions: HashMap<String, Function>,
+    pub triggers: HashMap<String, Trigger>,
+    /// Constraint name -> (table, constraint). Names are unique per database
+    /// like Postgres.
+    pub constraints: HashMap<String, (String, Constraint)>,
     pub next_txn: u64,
     /// Sessions inside an explicit transaction (they hold a fixed snapshot
     /// and may still need old row versions).
@@ -160,7 +222,91 @@ impl Storage {
         self.tables.get(name)
     }
 
+    /// System-catalog tables, synthesized on demand from live metadata.
+    /// Migration tools probe these to make DDL idempotent
+    /// (`IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = ...)`),
+    /// so returning nothing would make every guard take the wrong branch.
+    pub fn catalog(&self, name: &str) -> Option<Table> {
+        let lower = name.to_lowercase();
+        let (cols, rows): (Vec<(&str, &str)>, Vec<Vec<Value>>) = match lower.as_str() {
+            "pg_constraint" => {
+                let mut rows = Vec::new();
+                for (cname, (table, _c)) in &self.constraints {
+                    rows.push(vec![
+                        Value::Text(cname.clone()),
+                        Value::Int(oid_of(cname)),
+                        Value::Text(table.clone()),
+                    ]);
+                }
+                (vec![("conname", "text"), ("oid", "int4"), ("conrelid", "int4")], rows)
+            }
+            "pg_class" => {
+                let mut rows = Vec::new();
+                for t in self.tables.keys() {
+                    rows.push(vec![
+                        Value::Text(t.clone()),
+                        Value::Int(oid_of(t)),
+                        Value::Int(oid_of("public")),
+                        Value::Text("r".to_string()),
+                    ]);
+                }
+                for v in self.views.keys() {
+                    rows.push(vec![
+                        Value::Text(v.clone()),
+                        Value::Int(oid_of(v)),
+                        Value::Int(oid_of("public")),
+                        Value::Text("v".to_string()),
+                    ]);
+                }
+                // Index names live in pg_class too (relkind 'i').
+                for t in self.tables.values() {
+                    for idx in t.indexes.keys() {
+                        rows.push(vec![
+                            Value::Text(idx.clone()),
+                            Value::Int(oid_of(idx)),
+                            Value::Int(oid_of("public")),
+                            Value::Text("i".to_string()),
+                        ]);
+                    }
+                }
+                (
+                    vec![("relname", "text"), ("oid", "int4"), ("relnamespace", "int4"), ("relkind", "text")],
+                    rows,
+                )
+            }
+            "pg_namespace" => (
+                vec![("nspname", "text"), ("oid", "int4")],
+                vec![vec![Value::Text("public".into()), Value::Int(oid_of("public"))]],
+            ),
+            _ => return None,
+        };
+        Some(Table {
+            name: name.to_string(),
+            columns: cols
+                .into_iter()
+                .map(|(n, t)| (n.to_string(), crate::executor::type_from_name_pub(t), None))
+                .collect(),
+            rows: rows
+                .into_iter()
+                .map(|values| Row { xmin: 0, xmax: 0, values })
+                .collect(),
+            next_oid: 1,
+            indexes: std::collections::BTreeMap::new(),
+            dirty_rows: 0,
+        })
+    }
+
     pub fn get_table_mut(&mut self, name: &str) -> Option<&mut Table> {
         self.tables.get_mut(name)
     }
+}
+
+/// Stable synthetic oid for a catalog object name (catalogs only need
+/// referential consistency between pg_class and pg_namespace).
+fn oid_of(name: &str) -> i64 {
+    let mut h: i64 = 5381;
+    for b in name.bytes() {
+        h = h.wrapping_mul(33).wrapping_add(b as i64);
+    }
+    h.unsigned_abs() as i64 % 1_000_000 + 1000
 }
