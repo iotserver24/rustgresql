@@ -807,3 +807,21 @@ SELECT s FROM rx2 WHERE s ~ '^[a-z]+$' ORDER BY s;
 SELECT s FROM rx2 WHERE s ~ '[0-9]' ORDER BY s;
 SELECT s FROM rx2 WHERE s !~ '^a' ORDER BY s;
 SELECT s FROM rx2 WHERE s ~ 'a|e' ORDER BY s;
+
+---
+
+-- IS [NOT] TRUE/FALSE never produce NULL (boolean column: an int column is a
+-- type error in PostgreSQL, which we match)
+CREATE TABLE bo (id int, v boolean);
+INSERT INTO bo VALUES (1, true), (2, NULL), (3, false);
+SELECT id, v IS TRUE, v IS NOT TRUE, v IS FALSE, v IS NOT FALSE FROM bo ORDER BY id;
+
+---
+
+-- HAVING without GROUP BY treats the table as one group
+CREATE TABLE hv2 (a int);
+INSERT INTO hv2 VALUES (1), (2), (3);
+SELECT min(a), max(a) FROM hv2 HAVING min(a) = max(a);
+SELECT min(a), max(a) FROM hv2 HAVING min(a) < max(a);
+SELECT 1 AS one FROM hv2 HAVING 1 < 2;
+SELECT 1 AS one FROM hv2 HAVING 1 > 2;

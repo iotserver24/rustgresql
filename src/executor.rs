@@ -3023,7 +3023,14 @@ impl Executor {
             SelectItem::Expr { expr: Expr::Function { name, .. }, .. }
             if matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max"))
             || matches!(it, SelectItem::Expr { expr: Expr::DistinctAgg { .. }, .. })
-            || matches!(it, SelectItem::Expr { expr: Expr::FilterAgg { .. }, .. }));
+            || matches!(it, SelectItem::Expr { expr: Expr::FilterAgg { .. }, .. }))
+            // HAVING without GROUP BY still makes this an aggregate query over
+            // the whole table (SQL: one group covering all rows).
+            || sel
+                .having
+                .as_ref()
+                .map(|h| expr_has_aggregate(h))
+                .unwrap_or(false);
         let rows = if !sel.group_by.is_empty() || sel.having.is_some() {
             let table_cols_ref = table_cols.clone().unwrap_or_default();
             // Compute group keys once per row (no re-eval per group).
@@ -4276,6 +4283,37 @@ fn dedup_rows(rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
 /// reported even when the table has no rows (PostgreSQL reports it at plan
 /// time; deferring to per-row evaluation made the error disappear on an empty
 /// table, silently returning success).
+/// Does the expression contain an aggregate call anywhere?
+fn expr_has_aggregate(e: &Expr) -> bool {
+    let mut found = false;
+    let mut stack: Vec<&Expr> = vec![e];
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::Function { name, arg } => {
+                if matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max") {
+                    found = true;
+                }
+                stack.push(arg);
+            }
+            Expr::DistinctAgg { .. } | Expr::FilterAgg { .. } => found = true,
+            Expr::Binary { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Expr::FunctionN { args, .. } => stack.extend(args.iter()),
+            Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } => {
+                stack.push(expr)
+            }
+            Expr::IsDistinct { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
 fn is_aggregate_expr(e: &Expr) -> bool {
     matches!(
         e,
@@ -4344,6 +4382,7 @@ fn expr_needs_correlation(e: &Expr, prefixes: &[String]) -> bool {
         Expr::IsDistinct { left, right, .. } => {
             expr_needs_correlation(left, prefixes) || expr_needs_correlation(right, prefixes)
         }
+        Expr::IsBool { expr, .. } => expr_needs_correlation(expr, prefixes),
         Expr::FunctionN { args, .. } => args.iter().any(|a| expr_needs_correlation(a, prefixes)),
         Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => expr_needs_correlation(expr, prefixes),
         Expr::Extract { source, .. } | Expr::DateTrunc { source, .. } => {
@@ -4403,6 +4442,7 @@ fn for_each_column(e: &Expr, f: &mut impl FnMut(&str)) {
             for_each_column(left, f);
             for_each_column(right, f);
         }
+        Expr::IsBool { expr, .. } => for_each_column(expr, f),
         Expr::FunctionN { args, .. } => args.iter().for_each(|a| for_each_column(a, f)),
         Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => for_each_column(expr, f),
         Expr::Extract { source, .. } | Expr::DateTrunc { source, .. } => {
@@ -6213,6 +6253,29 @@ fn eval(
         Expr::DateTrunc { unit, source } => {
             let v = eval(source, cols, row)?;
             date_trunc_value(unit, &v)
+        }
+        // a IS [NOT] TRUE|FALSE: NULL is never "true", so this test always
+        // produces a boolean (that is the whole difference from `a = TRUE`).
+        Expr::IsBool { expr, want, negated } => {
+            let v = eval(expr, cols, row)?;
+            let is = match &v {
+                Value::Bool(b) => *b == *want,
+                // NULL satisfies neither IS TRUE nor IS FALSE.
+                Value::Null => false,
+                // PostgreSQL requires a boolean operand here; accepting an
+                // int would silently invent an interpretation.
+                other => {
+                    return Err(format!(
+                        "argument of IS {} must be boolean, not {}",
+                        if *want { "TRUE" } else { "FALSE" },
+                        match other {
+                            Value::Int(_) => "integer",
+                            _ => "text",
+                        }
+                    ))
+                }
+            };
+            Ok(Value::Bool(if *negated { !is } else { is }))
         }
         // a IS [NOT] DISTINCT FROM b — NULL-safe comparison: two NULLs are
         // not distinct from each other.

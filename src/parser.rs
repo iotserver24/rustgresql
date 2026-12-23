@@ -2316,6 +2316,20 @@ impl Parser {
                         };
                         continue;
                     }
+                    // IS [NOT] TRUE / FALSE: a boolean test that never yields
+                    // NULL, unlike `x = TRUE`.
+                    if self.eat_keyword("true") || self.eat_keyword("false") {
+                        let want = matches!(
+                            self.toks.get(self.pos - 1),
+                            Some(Token::Ident(k)) if k == "true"
+                        );
+                        left = Expr::IsBool {
+                            expr: Box::new(left),
+                            want,
+                            negated,
+                        };
+                        continue;
+                    }
                     self.expect_keyword("null")?;
                     left = Expr::IsNull { expr: Box::new(left), negated };
                     continue;
