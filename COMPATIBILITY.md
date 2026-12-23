@@ -35,6 +35,23 @@ never counted as passing. A group that hangs past the 60 s launcher is
 | +1 | 4/231 | `IS [NOT] TRUE/FALSE` with boolean type checking, `HAVING` without `GROUP BY`, `ORDER BY` expressions and positional refs, `VACUUM`/`ANALYZE`, `DELETE ... AS alias`. `select_having` passes. `sanity_check` also reaches zero errors. |
 | +1 | 5/231 | Declarative partitioning (RANGE/LIST/HASH/DEFAULT with real routing and transparent parent reads), `RIGHT`/`FULL OUTER JOIN`, `pg_init_privs`/`pg_depend`/`pg_shdepend` catalogs, `pg_class.reltoastrelid`/`relfilenode`/`relrowsecurity`, `ALTER TABLE ATTACH/DETACH PARTITION`, `$n` reported as a missing parameter. `init_privs` passes. |
 
+### Stability findings (this pass)
+
+The suite surfaced three process-killing bugs, each found by backtrace rather
+than guesswork, plus a harness flaw:
+
+| Finding | Effect | Fix |
+|---|---|---|
+| Infinite view recursion (view selecting from itself) | stack overflow, **process abort** | cycle detection with PostgreSQL's message |
+| Planned column index exceeding a row's width | index-out-of-bounds panic | returns NULL |
+| Scalar subquery returning zero columns | panic indexing `columns[0]` | returns NULL |
+| Harness counted a dead server as passes | reported 111/231 falsely | connection-loss and dead-process now FAIL + warning |
+
+Remaining known stability gap: one pathological group exhausts the sandbox's
+4 GB memory cap (`memory allocation failed`), aborting the process. The run
+therefore still ends early and later groups are reported as failures, never as
+passes.
+
 ## Remaining work, quantified
 
 Error tallies across the whole failing suite (each is a statement that could not
