@@ -353,6 +353,24 @@ impl Executor {
                     .ok_or_else(|| format!("cursor \"{name}\" does not exist"))?;
                 Ok(QueryResult::empty("CLOSE CURSOR"))
             }
+            Statement::CreateType { name, variants, domain_of } => {
+                let mut st = crate::storage::lock(db);
+                if st.types.contains_key(name) {
+                    return Err(format!("type \"{name}\" already exists"));
+                }
+                st.types
+                    .insert(name.clone(), (variants.clone(), domain_of.clone()));
+                Ok(QueryResult::empty("CREATE TYPE"))
+            }
+            Statement::DropType { names, if_exists } => {
+                let mut st = crate::storage::lock(db);
+                for n in names {
+                    if st.types.remove(n).is_none() && !*if_exists {
+                        return Err(format!("type \"{n}\" does not exist"));
+                    }
+                }
+                Ok(QueryResult::empty("DROP TYPE"))
+            }
             Statement::CreateSequence { name, start, increment, minvalue, maxvalue, cycle } => {
                 let mut st = crate::storage::lock(db);
                 if st.sequences.contains_key(name) {

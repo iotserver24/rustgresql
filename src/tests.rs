@@ -447,12 +447,18 @@ fn unsupported_ddl_errors_instead_of_silently_passing() {
     for sql in [
         "CREATE EXTENSION IF NOT EXISTS pgcrypto;",
         "CREATE POLICY p ON t USING (true);",
-        "CREATE TYPE mood AS ENUM ('a','b');",
     ] {
         let stmt = parser::parse(sql);
         let outcome = stmt.and_then(|s| td.ex.execute(&s[0], &td.db));
         assert!(outcome.is_err(), "expected an error for: {sql}");
     }
+    // CREATE TYPE is implemented now, so it must succeed and be usable
+    // rather than merely being accepted.
+    td.exec("CREATE TYPE mood AS ENUM ('a','b');");
+    td.exec("CREATE TABLE tm (m mood);");
+    td.exec("INSERT INTO tm VALUES ('a');");
+    let tags = td.exec("SELECT m FROM tm;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"a\")]]");
 }
 
 #[test]

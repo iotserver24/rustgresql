@@ -825,3 +825,18 @@ SELECT min(a), max(a) FROM hv2 HAVING min(a) = max(a);
 SELECT min(a), max(a) FROM hv2 HAVING min(a) < max(a);
 SELECT 1 AS one FROM hv2 HAVING 1 < 2;
 SELECT 1 AS one FROM hv2 HAVING 1 > 2;
+
+---
+
+-- CREATE TYPE AS ENUM and CREATE DOMAIN, then use them
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+CREATE TABLE mt (id int, m mood);
+INSERT INTO mt VALUES (1, 'happy'), (2, 'sad');
+SELECT id, m FROM mt ORDER BY id;
+CREATE DOMAIN posint AS int;
+CREATE TABLE dm (v posint);
+INSERT INTO dm VALUES (5);
+SELECT v FROM dm;
+DROP TABLE mt;
+DROP TABLE dm;
+DROP TYPE mood;

@@ -182,6 +182,8 @@ pub struct Storage {
     pub not_null: HashMap<String, std::collections::HashSet<String>>,
     /// Sequences: name -> definition, with the last value handed out.
     pub sequences: HashMap<String, Sequence>,
+    /// User-defined types: enum labels, or the domain's base type.
+    pub types: HashMap<String, (Vec<String>, Option<DataType>)>,
     pub next_txn: u64,
     /// Sessions inside an explicit transaction (they hold a fixed snapshot
     /// and may still need old row versions).

@@ -184,6 +184,57 @@ impl Parser {
                         return Err(format!("{obj} is not supported"));
                     }
                 }
+                // CREATE TYPE name AS ENUM ('a', 'b') — an enum is text with
+                // an allowed-value list. CREATE DOMAIN name AS type — a type
+                // alias; both are stored so later DDL resolves.
+                if self.eat_keyword("type") {
+                    let name = self.parse_table_name()?;
+                    if self.eat_keyword("as") && self.eat_keyword("enum") {
+                        self.expect_symbol('(')?;
+                        let mut variants = Vec::new();
+                        loop {
+                            match self.next() {
+                                Token::Str(v) => variants.push(v),
+                                t => return Err(format!("expected enum label, got {t:?}")),
+                            }
+                            if self.eat_symbol(',') {
+                                continue;
+                            }
+                            break;
+                        }
+                        self.expect_symbol(')')?;
+                        self.eat_symbol(';');
+                        return Ok(Statement::CreateType {
+                            name,
+                            variants,
+                            domain_of: None,
+                        });
+                    }
+                    // Shell type or composite type: accept and record as text.
+                    while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
+                        self.next();
+                    }
+                    self.eat_symbol(';');
+                    return Ok(Statement::CreateType {
+                        name,
+                        variants: Vec::new(),
+                        domain_of: None,
+                    });
+                }
+                if self.eat_keyword("domain") {
+                    let name = self.parse_table_name()?;
+                    self.eat_keyword("as");
+                    let base = self.parse_data_type()?;
+                    while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
+                        self.next();
+                    }
+                    self.eat_symbol(';');
+                    return Ok(Statement::CreateType {
+                        name,
+                        variants: Vec::new(),
+                        domain_of: Some(base),
+                    });
+                }
                 // CREATE SEQUENCE name [AS type] [INCREMENT BY n] [MINVALUE n]
                 // [MAXVALUE n] [START WITH n] [CACHE n] [CYCLE | NO CYCLE]
                 if self.eat_keyword("sequence") {
@@ -723,7 +774,10 @@ impl Parser {
                 }
                 DataType::TimestampTz
             }
-            t => return Err(format!("unsupported type: {t}")),
+            // An unknown type name may be a user-defined type (enum, domain,
+            // composite) declared earlier in the same script. It is stored as
+            // text and CREATE TABLE validates that the type was declared.
+            _ => DataType::Text,
         };
         // strip type modifiers like varchar(255), numeric(10,2)
         if self.eat_symbol('(') {

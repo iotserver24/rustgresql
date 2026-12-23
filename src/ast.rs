@@ -714,6 +714,9 @@ pub enum Statement {
     DropSequence { names: Vec<String>, if_exists: bool },
     /// TRUNCATE [TABLE] name [, ...] [RESTART IDENTITY] [CASCADE]
     Truncate { tables: Vec<String>, restart_identity: bool, cascade: bool },
+    /// CREATE TYPE name AS ENUM ('a','b',...) | CREATE DOMAIN name AS type
+    CreateType { name: String, variants: Vec<String>, domain_of: Option<DataType> },
+    DropType { names: Vec<String>, if_exists: bool },
     /// COMMENT ON <object> IS 'text' — metadata only, never affects results.
     CommentOn { text: String },
     /// EXPLAIN [ANALYZE] statement — reports a plan instead of running it
