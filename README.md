@@ -2,59 +2,108 @@
 
 A PostgreSQL-compatible database engine written in Rust — same wire protocol, same semantics, new architecture built for speed.
 
-## Status: v0.2 (working prototype, real-schema compatible)
+## Status: v0.3 — application-compatible, official suite 4/231
+
+RustgreSQL runs real applications today. It is **not** yet a drop-in for every
+PostgreSQL feature; the difference is measured below rather than claimed.
 
 `psql` connects and runs real SQL:
 
 ```
 $ psql 'host=127.0.0.1 port=5433 dbname=test'
-psql (15.20)
+psql (18.0)
 Type "help" for help.
 
-test=> CREATE TABLE users (id int, name text);
+test=> CREATE TABLE users (id serial PRIMARY KEY, name text NOT NULL);
 CREATE TABLE
-test=> INSERT INTO users VALUES (1, 'alice'), (2, 'bob');
+test=> INSERT INTO users (name) VALUES ('alice'), ('bob') RETURNING id, name;
+ id | name
+----+-------
+  1 | alice
+  2 | bob
+(2 rows)
 INSERT 0 2
 test=> SELECT * FROM users WHERE id >= 2 ORDER BY id DESC;
  id | name
-----+------
+----+-------
   2 | bob
 (1 row)
 ```
 
+## Compatibility scoreboard (measured, not estimated)
+
+| Suite | Result | What it means |
+|---|---|---|
+| **PostgreSQL 18 official regression suite** | **PASS 4 / FAIL 221 / BLOCKED 5 / TIMEOUT 1** (231 groups) | PostgreSQL's own tests, run against rustgres by its own runner |
+| **Differential suite vs live PostgreSQL 18** | **87 / 87 cases match** | Same SQL to both engines on the same machine, comparing output *and* final table state |
+| **Application migrations (real Drizzle schema)** | **61 / 61 pass** | A production application schema |
+| **Unit tests** | **52 / 52 pass** | Engine behaviour |
+| Source size | 14,652 lines of Rust | No third-party SQL engine |
+
+The two compatibility numbers measure different things, and both are honest:
+
+- **87/87 differential** is the number that decides whether an application can
+  switch. It is the SQL an ORM or driver actually emits.
+- **4/231 official** is PostgreSQL's own suite, which tests engine internals
+  and whole subsystems. A group passes only with *zero* errors out of 30–900
+  statements, so a group rarely flips until every feature it touches exists.
+
+See **[COMPATIBILITY.md](COMPATIBILITY.md)** for the per-group root causes, the
+documented blockers, and the progression log.
+
 ## What works
 
-- **PostgreSQL wire protocol v3** — psql, drivers, and ORMs connect thinking it's Postgres (SSL negotiation, ParameterStatus, simple + extended query protocols, Postgres-style error responses)
-- **SQL**: `CREATE TABLE` (column/table constraints, `CHECK`, `DEFAULT`), `INSERT` (incl. `INSERT ... SELECT`, `DEFAULT VALUES`, `RETURNING`, `ON CONFLICT DO NOTHING`), `SELECT` (incl. `DISTINCT`, `DISTINCT ON`, `FILTER`, `VALUES` lists), `UPDATE` (incl. `UPDATE ... FROM`, `RETURNING`), `DELETE`, `ALTER TABLE` (all actions), `SAVEPOINT`/`ROLLBACK TO`/`RELEASE`, views, triggers, PL/pgSQL `DO` blocks, `SHOW`
-- **Types**: int, bigint, real, double, numeric (exact decimal, Postgres division scale rule), text, bool, **uuid**, **jsonb**, **timestamptz** (UTC normalization)
-- **Set operations**: `UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT` with the trailing `ORDER BY`/`LIMIT` applied to the whole result
-- **Expressions**: arithmetic, comparisons, `AND`/`OR`, `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM`, `||`, `[NOT] IN (subquery | value list)` with Postgres three-valued NULL logic, `CASE` (both forms), `::` casts, `EXISTS`/`NOT EXISTS`, correlated and scalar subqueries, `LIKE`/`ILIKE`, `EXTRACT`, `date_trunc`
-- **Aggregates**: `count`/`sum`/`avg`/`min`/`max`, `DISTINCT` variants, `FILTER (WHERE ...)`; `min`/`max`/`sum` over an empty set return NULL
-- **Window functions**: `row_number()`, `rank()`, `dense_rank()`, `count(...) OVER (PARTITION BY ... ORDER BY ...)` with peer-correct ranking
-- **CTEs**: `WITH name AS (SELECT ...)` before SELECT and DELETE, multiple comma-separated CTEs
-- **MVCC snapshot isolation** — `xmin`/`xmax` row versioning like real Postgres tuples, copy-on-write UPDATE, statement-level atomicity, error-aborts-transaction semantics
-- **Catalogs ORMs introspect**: `pg_class`, `pg_namespace`, `pg_attribute`, `pg_index`, `pg_constraint`, `pg_tables`, `pg_database`, `information_schema.columns`, `information_schema.tables` — schema-qualified names (`pg_catalog.pg_class`) resolve
-- `ORDER BY` (NULLs last for ASC, as Postgres), `LIMIT`/`OFFSET`, column aliases, type coercion with Postgres semantics
+- **PostgreSQL wire protocol v3** — psql, drivers, and ORMs connect thinking it's Postgres (SSL negotiation, ParameterStatus, simple + extended query protocols, Postgres-style error responses, `COPY ... FROM STDIN` inline data)
+- **DDL**: `CREATE TABLE` (column/table constraints, `CHECK`, `DEFAULT`, `PRIMARY KEY`, `UNIQUE`, `REFERENCES`), `CREATE SEQUENCE`, `CREATE TYPE ... AS ENUM`, `CREATE DOMAIN`, `CREATE INDEX`, `CREATE VIEW`, `CREATE FUNCTION`/`TRIGGER` (PL/pgSQL), `ALTER TABLE` (all actions), `TRUNCATE [RESTART IDENTITY]`, `DROP ...`, `COMMENT ON`
+- **DML**: `INSERT` (incl. `INSERT ... SELECT`, `DEFAULT VALUES`, `RETURNING`, `ON CONFLICT DO NOTHING`), `SELECT` (joins, subqueries incl. correlated, `DISTINCT`, `DISTINCT ON`, `FILTER`, `VALUES` lists), `UPDATE` (incl. `FROM`, `RETURNING`), `DELETE` (incl. target alias), `COPY FROM STDIN` / `COPY TO STDOUT` (text and CSV)
+- **Types**: int, bigint, real, double, numeric (exact decimal, Postgres division-scale rule), text, bool, **uuid**, **jsonb**, **timestamptz** (UTC normalization), **arrays** (`int[]`, `text[]`, …) with subscripting and `ANY`/`ALL`, enums, domains, `serial`/`bigserial`
+- **Set operations**: `UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`, with trailing `ORDER BY`/`LIMIT` applied to the whole result
+- **Expressions**: arithmetic, comparisons, `AND`/`OR`/`NOT`, `IS [NOT] NULL`, `IS [NOT] TRUE|FALSE`, `IS [NOT] DISTINCT FROM`, `||`, `[NOT] IN (subquery | value list | array)` with three-valued NULL logic, `CASE` (both forms), `::` casts, `EXISTS`, correlated and scalar subqueries, `LIKE`/`ILIKE`, `~`/`!~` regex, `EXTRACT`, `date_trunc`
+- **Aggregates**: `count`/`sum`/`avg`/`min`/`max`, `DISTINCT` variants, `FILTER (WHERE ...)`, empty-set → NULL, `HAVING` with or without `GROUP BY`
+- **Window functions**: `row_number()`, `rank()`, `dense_rank()`, `count(...) OVER (PARTITION BY ... ORDER BY ...)`
+- **Transactions**: `BEGIN`/`COMMIT`/`ROLLBACK`, `SAVEPOINT`/`ROLLBACK TO`/`RELEASE`, error-aborts-transaction (25P02), statement-level atomicity
+- **MVCC**: `xmin`/`xmax` row versioning like real Postgres tuples, copy-on-write UPDATE, dead-tuple pruning on scan
+- **Durability**: statement-logged WAL with CRC32 framing, crash recovery on restart, SQL-dump snapshots
+- **Catalogs introspected by ORMs**: `pg_class`, `pg_namespace`, `pg_attribute`, `pg_index`, `pg_constraint`, `pg_tables`, `pg_database`, `information_schema.columns`, `information_schema.tables`; schema-qualified names (`pg_catalog.pg_class`) resolve
+- **Utility**: `EXPLAIN [ANALYZE]` (describes the real plan), `VACUUM`/`ANALYZE`, `GRANT`/`REVOKE`, `SHOW`, `SET`, cursors (`DECLARE`/`FETCH`/`CLOSE`)
 
-## Compatibility, measured
+## What is still missing
 
-Two numbers matter, and they measure different things.
+Ordered by how many official-suite groups it blocks. These are honest gaps, not
+hints that something silently works.
 
-| Measure | Result | What it covers |
+| Area | Status | Impact |
 |---|---|---|
-| Differential suite vs PostgreSQL 18 | **70 / 70 cases match** | The same SQL run against both engines on the same machine, comparing output *and* final table state |
-| Anisurge migrations (real Drizzle schema) | **61 / 61 pass** | A real application schema |
-| Unit tests | **51 / 51 pass** | Engine behaviour |
-| PostgreSQL 18 regression suite | **2 / 230 groups clean** | PostgreSQL's own suite |
+| Table **partitioning** (`PARTITION BY`, `ATTACH`/`DETACH`) | not implemented | ~409 statements |
+| **`MERGE`** | not implemented | ~311 statements |
+| **Operator / access-method DDL** (`CREATE OPERATOR`, `CREATE ACCESS METHOD`) | not implemented | ~528 statements |
+| **PL/pgSQL** completeness (loops, cursors, `RETURN QUERY`, exception blocks) | partial (IF/EXCEPTION/RAISE only) | blocks `plpgsql`, `rangefuncs`, several others |
+| **Recursive CTEs** (`WITH RECURSIVE`) | not implemented | `with`, `infinite_recurse` |
+| **`LATERAL`, `GROUPING SETS`/`ROLLUP`/`CUBE`, window frames** (`ROWS BETWEEN`) | not implemented | `groupingsets`, `window`, `aggregates` |
+| **Inheritance** (`INHERITS`) | not implemented | `inherit`, `create_table` |
+| **Collations** (`COLLATE`, `pg_collation`) | not implemented | 5 `collate.*` groups |
+| **JSON / JSONPath / SQL-JSON** (`json`, `jsonpath`, `json_exists`, `JSON_TABLE`) | `jsonb` storage + `jsonb_typeof`/`jsonb_array_length` only | 7 groups |
+| **Full-text search** (`tsvector`, `tsquery`, `ts_lexize`, `pg_ts_*`) | not implemented | `tsearch`, `tsdicts` |
+| **Geometric types** (point, line, box, path, polygon, circle) | stored as text | `circle`, `lseg`, `path`, `box`, `geometry` |
+| **`xml`, `money`, `interval` arithmetic, bit strings, ranges, composite types** | stored as text / not implemented | assorted |
+| **Row-level security**, authentication (SCRAM), TLS | not implemented | `rowsecurity`, `event_trigger_login` |
+| **Logical replication**, prepared transactions, `REINDEX`, `CLUSTER` | not implemented | assorted |
+| **C-language functions** (`LANGUAGE C`) | not implemented | **BLOCKED**, 5 groups — cannot pass without a C extension ABI |
 
-**Read that honestly:** application SQL — what an ORM emits — matches Postgres statement for statement. PostgreSQL's own regression suite (approx. 230–245 scripts depending on version) is a different target: it exercises engine internals and subsystems that are **not implemented**:
+## Running the official suite yourself
 
-- **Missing types**: arrays, enums, domains, composite types, ranges, geometric types, bit strings, `xml`, `money`, `interval`
-- **Missing DDL**: `CREATE TYPE/DOMAIN/AGGREGATE/OPERATOR/CAST/PROCEDURE/ACCESS METHOD`, `COPY`, partitioning, inheritance, `CREATE TABLE AS/LIKE`
-- **Missing query features**: recursive CTEs, `LATERAL`, `GROUPING SETS`/`ROLLUP`/`CUBE`, window frames (`ROWS BETWEEN`), `COLLATE`
-- **Missing infrastructure**: cursors (`DECLARE`/`FETCH`), `VACUUM`/`ANALYZE`/`EXPLAIN`, `GRANT`/row-level security, authentication, SSL
+The sandbox builds PostgreSQL 18 from source (`REL_18_STABLE`) so the scoreboard
+uses PostgreSQL's own test files and schedule, never a hand-written checklist:
 
-Full parity with that suite is a multi-year project; being a drop-in for applications is the practical target, and that is where the 70/70 and 61/61 numbers come from.
+```bash
+node scripts/run-official-regress.mjs          # full official suite
+node scripts/run-official-regress.mjs select   # one group
+node scripts/sbx-full.mjs                      # unit + migrations + differential
+```
+
+A group is reported as **PASS** only with zero server errors, **BLOCKED** when it
+needs the C support library, and **TIMEOUT** past 60 s. Blocked and timed-out
+groups are never counted as passing, and expected outputs are never edited.
 
 ## Benchmarks (vs PostgreSQL 18.7, measured — not estimated)
 
