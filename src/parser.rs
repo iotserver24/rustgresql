@@ -297,6 +297,48 @@ impl Parser {
                 self.next();
                 Ok(Statement::Rollback)
             }
+            Token::Ident(kw) if kw == "set" => {
+                // SET <param> = <value> | SET <param> TO <value> | SET SESSION/
+                // LOCAL ... | SET TRANSACTION ... . We do not model GUCs, so
+                // the statement is accepted and ignored — it changes no stored
+                // data and no query result we produce.
+                self.next();
+                // optional scope
+                self.eat_keyword("session") || self.eat_keyword("local");
+                if self.eat_keyword("transaction") {
+                    while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
+                        self.next();
+                    }
+                    self.eat_symbol(';');
+                    return Ok(Statement::Set { param: "transaction".into() });
+                }
+                if self.eat_keyword("time") {
+                    self.expect_keyword("zone")?;
+                }
+                // param name may be dotted (e.g. SET LOCAL foo.bar)
+                let mut name = self.parse_ident()?;
+                while self.eat_symbol('.') {
+                    name.push('.');
+                    name.push_str(&self.parse_ident()?);
+                }
+                if self.eat_symbol('=') || self.eat_keyword("to") {
+                    // value may be a literal, an identifier, or a list
+                    while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
+                        let _ = self.next();
+                    }
+                }
+                self.eat_symbol(';');
+                Ok(Statement::Set { param: name })
+            }
+            Token::Ident(kw) if kw == "reset" => {
+                self.next();
+                self.eat_keyword("all");
+                while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
+                    self.next();
+                }
+                self.eat_symbol(';');
+                Ok(Statement::Set { param: "reset".into() })
+            }
             Token::Ident(kw) if kw == "show" => {
                 self.next();
                 let name = self.parse_ident()?;

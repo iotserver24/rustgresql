@@ -316,6 +316,7 @@ impl Executor {
                     tag: "SET".into(),
                 })
             }
+            Statement::Set { .. } => Ok(QueryResult::empty("SET")),
             Statement::NoOp(tag) => Ok(QueryResult::empty(tag)),
             Statement::DoBlock { body } => {
                 // Run the block's statements in this session (same txn), like

@@ -341,6 +341,9 @@ pub enum Statement {
     Commit,
     Rollback,
     Show { param: String },
+    /// SET / RESET of a session parameter. GUCs are not modelled; accepted
+    /// because they change no stored state.
+    Set { param: String },
     /// DO $$ ... $$ — statements run inline in the current session.
     DoBlock { body: Vec<Statement> },
     /// plpgsql EXCEPTION wrapper: run `body`; if it fails, run `handler`
