@@ -8,6 +8,9 @@ pub enum DataType {
     Double,
     Text,
     Bool,
+    Uuid,
+    Jsonb,
+    TimestampTz,
 }
 
 impl DataType {
@@ -19,6 +22,9 @@ impl DataType {
             DataType::Double => "float8",
             DataType::Text => "text",
             DataType::Bool => "bool",
+            DataType::Uuid => "uuid",
+            DataType::Jsonb => "jsonb",
+            DataType::TimestampTz => "timestamptz",
         }
     }
 }
@@ -27,6 +33,13 @@ impl DataType {
 pub struct ColumnDef {
     pub name: String,
     pub ty: DataType,
+    pub default: Option<Expr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AlterTable {
+    pub table: String,
+    pub add_column: Option<ColumnDef>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +49,13 @@ pub enum Value {
     Float(f64),
     Text(String),
     Bool(bool),
+    /// UUID stored in canonical lowercase hyphenated form.
+    Uuid(String),
+    /// JSONB stored as canonical serialized text.
+    Jsonb(String),
+    /// Timestamp with time zone, stored as UTC in Postgres format
+    /// "2026-12-23 09:12:00.123+00".
+    TimestampTz(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -66,6 +86,11 @@ pub enum Expr {
         right: Box<Expr>,
     },
     Function { name: String, arg: Box<Expr> },
+    Cast { expr: Box<Expr>, ty: DataType },
+    Case {
+        branches: Vec<(Expr, Expr)>,
+        else_branch: Option<Box<Expr>>,
+    },
     IsNull { expr: Box<Expr>, negated: bool },
     Star,
 }
@@ -108,9 +133,11 @@ pub enum Statement {
     DropTable { name: String, if_exists: bool },
     Delete { table: String, where_clause: Option<Expr> },
     Update { table: String, assignments: Vec<(String, Expr)>, where_clause: Option<Expr> },
+    AlterTable(AlterTable),
     Begin,
     Commit,
     Rollback,
     Show { param: String },
+    NoOp(String), // parsed and acknowledged (DO blocks, CREATE INDEX, ...)
     BeginExtended, // used by extended protocol when unprepared statements arrive
 }

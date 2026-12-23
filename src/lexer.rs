@@ -9,6 +9,8 @@ pub enum Token {
     Int(i64),
     Symbol(char), // one of , ( ) ; * = < > . + - / % or the two-char ops
     Concat,       // ||
+    Cast,         // ::
+    DollarQuoted(String), // $$...$$
     Eof,
 }
 
@@ -143,7 +145,30 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token>, String> {
             i += 2;
             continue;
         }
-        if "(),;*=<>+-/.%".contains(c) {
+        if c == ':' && i + 1 < chars.len() && chars[i + 1] == ':' {
+            toks.push(Token::Cast);
+            i += 2;
+            continue;
+        }
+        if c == '$' && i + 1 < chars.len() && chars[i + 1] == '$' {
+            // dollar-quoted string: $$...$$ (no custom tags for now)
+            i += 2;
+            let start = i;
+            loop {
+                if i + 1 >= chars.len() {
+                    return Err("unterminated dollar-quoted string".into());
+                }
+                if chars[i] == '$' && chars[i + 1] == '$' {
+                    break;
+                }
+                i += 1;
+            }
+            let s: String = chars[start..i].iter().collect();
+            i += 2;
+            toks.push(Token::DollarQuoted(s));
+            continue;
+        }
+        if "(),;*=<>+-/.%~".contains(c) {
             toks.push(Token::Symbol(c));
             i += 1;
             continue;

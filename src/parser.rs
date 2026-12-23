@@ -74,12 +74,54 @@ impl Parser {
 
     fn parse_statement(&mut self) -> Result<Statement, String> {
         match self.peek() {
-            Token::Ident(kw) if kw == "select" || kw == "values" => self.parse_select(),
+            Token::Ident(kw) if kw == "select" || kw == "values" || kw == "with" => {
+                self.parse_select()
+            }
             Token::Ident(kw) if kw == "insert" => self.parse_insert(),
-            Token::Ident(kw) if kw == "create" => self.parse_create(),
-            Token::Ident(kw) if kw == "drop" => self.parse_drop(),
+            Token::Ident(kw) if kw == "do" => {
+                // DO $$ ... $$ — procedural block; skip the body entirely.
+                self.next();
+                match self.next() {
+                    Token::DollarQuoted(_) => {}
+                    t => return Err(format!("unsupported DO body: {t:?}")),
+                }
+                // optional semicolon
+                self.eat_symbol(';');
+                Ok(Statement::NoOp("DO".into())) // no-op statement
+            }
+            Token::Ident(kw) if kw == "create" => {
+                // CREATE [UNIQUE] INDEX / CREATE TRIGGER / CREATE FUNCTION etc
+                let save = self.pos;
+                self.next();
+                if self.eat_keyword("unique") {}
+                if self.eat_keyword("index") {
+                    return self.parse_create_index();
+                }
+                self.pos = save;
+                self.parse_create()
+            }
+            Token::Ident(kw) if kw == "drop" => {
+                let save = self.pos;
+                self.next();
+                self.eat_keyword("unique");
+                if self.eat_keyword("index")
+                    || self.eat_keyword("trigger")
+                    || self.eat_keyword("function")
+                    || self.eat_keyword("view")
+                    || self.eat_keyword("policy")
+                    || self.eat_keyword("type")
+                {
+                    while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
+                        self.next();
+                    }
+                    return Ok(Statement::NoOp("DO".into()));
+                }
+                self.pos = save;
+                self.parse_drop()
+            }
             Token::Ident(kw) if kw == "delete" => self.parse_delete(),
             Token::Ident(kw) if kw == "update" => self.parse_update(),
+            Token::Ident(kw) if kw == "alter" => self.parse_alter_table(),
             Token::Ident(kw) if kw == "begin" || kw == "start" => {
                 self.next();
                 // ignore optional WORK/TRANSACTION
@@ -105,26 +147,44 @@ impl Parser {
 
     fn parse_data_type(&mut self) -> Result<DataType, String> {
         let base = self.parse_ident()?;
-        // strip type modifiers like varchar(255), numeric(10,2)
-        if self.eat_symbol('(') {
-            while !self.eat_symbol(')') {
-                self.next();
-            }
-        }
-        Ok(match base.as_str() {
+        let mut ty = match base.as_str() {
             "int" | "integer" | "int4" => DataType::Int,
             "bigint" | "int8" => DataType::BigInt,
             "real" | "float4" => DataType::Real,
             "double" | "float8" | "float" => {
-                // DOUBLE PRECISION
                 self.eat_keyword("precision");
                 DataType::Double
             }
             "decimal" | "numeric" => DataType::Double,
             "text" | "varchar" | "char" | "character" | "string" => DataType::Text,
             "bool" | "boolean" => DataType::Bool,
+            "uuid" => DataType::Uuid,
+            "jsonb" => DataType::Jsonb,
+            "json" => DataType::Jsonb,
+            "timestamp" | "timestamptz" => {
+                if base == "timestamp" {
+                    // timestamp with time zone / timestamptz
+                    if self.eat_keyword("with") {
+                        self.expect_keyword("time")?;
+                        self.expect_keyword("zone")?;
+                    }
+                    self.eat_keyword("without") && {
+                        self.expect_keyword("time")?;
+                        self.expect_keyword("zone")?;
+                        true
+                    };
+                }
+                DataType::TimestampTz
+            }
             t => return Err(format!("unsupported type: {t}")),
-        })
+        };
+        // strip type modifiers like varchar(255), numeric(10,2)
+        if self.eat_symbol('(') {
+            while !self.eat_symbol(')') {
+                self.next();
+            }
+        }
+        Ok(ty)
     }
 
     fn parse_create(&mut self) -> Result<Statement, String> {
@@ -142,22 +202,80 @@ impl Parser {
         self.expect_symbol('(')?;
         let mut columns = Vec::new();
         loop {
+            // Table-level constraint? (CONSTRAINT name ... | UNIQUE(...) | PRIMARY KEY(...))
+            if self.peek() == Token::Ident("constraint".into())
+                || self.peek() == Token::Ident("unique".into())
+                || self.peek() == Token::Ident("primary".into())
+                || self.peek() == Token::Ident("foreign".into())
+                || self.peek() == Token::Ident("check".into())
+            {
+                // skip to the next comma at depth 0 or the closing paren
+                let mut depth = 0i32;
+                loop {
+                    match self.next() {
+                        Token::Symbol('(') => depth += 1,
+                        Token::Symbol(')') if depth == 0 => {
+                            // consumed the final ')'
+                            return Ok(Statement::CreateTable(CreateTable {
+                                name,
+                                columns,
+                                if_not_exists,
+                            }));
+                        }
+                        Token::Symbol(')') => depth -= 1,
+                        Token::Symbol(',') if depth == 0 => break,
+                        Token::Eof => return Err("unterminated CREATE TABLE".into()),
+                        _ => {}
+                    }
+                }
+                continue;
+            }
             let col = self.parse_ident()?;
             let ty = self.parse_data_type()?;
-            // skip column constraints: not null, primary key, default X, etc.
+            // column constraints: capture DEFAULT, skip the rest
+            let mut default = None;
             loop {
                 if self.eat_keyword("not") {
                     self.expect_keyword("null")?;
                 } else if self.eat_keyword("primary") {
                     self.expect_keyword("key")?;
-                } else if self.eat_keyword("unique") {
-                } else if self.eat_keyword("default") {
-                    self.next(); // consume the default value token
-                } else if self.eat_keyword("references") {
-                    self.next(); // table name
                     if self.eat_symbol('(') {
                         while !self.eat_symbol(')') {
                             self.next();
+                        }
+                    }
+                } else if self.eat_keyword("unique") {
+                    if self.eat_symbol('(') {
+                        while !self.eat_symbol(')') {
+                            self.next();
+                        }
+                    }
+                } else if self.eat_keyword("default") {
+                    default = Some(self.parse_default_expr()?);
+                } else if self.eat_keyword("references") {
+                    // possibly schema-qualified: "public"."chat_rooms"
+                    self.next(); // table name
+                    // skip .qualifier chains
+                    while self.eat_symbol('.') {
+                        self.next();
+                    }
+                    if self.eat_symbol('(') {
+                        while !self.eat_symbol(')') {
+                            self.next();
+                        }
+                    }
+                    // ON DELETE/UPDATE actions
+                    while self.eat_keyword("on") {
+                        self.next(); // delete|update
+                        while self.eat_keyword("cascade")
+                            || self.eat_keyword("restrict")
+                            || self.eat_keyword("no")
+                            || self.eat_keyword("set")
+                            || self.eat_keyword("action")
+                            || self.eat_keyword("null")
+                            || self.eat_keyword("default")
+                        {
+                            // consume action words (no action, set null, etc.)
                         }
                     }
                 } else if self.eat_keyword("check") {
@@ -166,12 +284,14 @@ impl Parser {
                         self.next();
                     }
                 } else if self.eat_keyword("constraint") {
+                    // CONSTRAINT <name> <constraint...> — skip the name, then
+                    // keep looping so the following UNIQUE/PRIMARY/... is consumed
                     self.next();
                 } else {
                     break;
                 }
             }
-            columns.push(ColumnDef { name: col, ty });
+            columns.push(ColumnDef { name: col, ty, default });
             if self.eat_symbol(',') {
                 continue;
             }
@@ -179,6 +299,123 @@ impl Parser {
         }
         self.expect_symbol(')')?;
         Ok(Statement::CreateTable(CreateTable { name, columns, if_not_exists }))
+    }
+
+    /// DEFAULT expression: a literal, a bare function call like now() or
+    /// gen_random_uuid(), or a cast like '{}'::jsonb. Reuses the main
+    /// expression parser (which handles :: casts) after the function-call
+    /// special case, since `fn(args)` there expects a scalar arg.
+    fn parse_default_expr(&mut self) -> Result<Expr, String> {
+        if let Token::Ident(name) = self.peek() {
+            let name = match self.next() {
+                Token::Ident(n) => n,
+                _ => unreachable!(),
+            };
+            if self.eat_symbol('(') {
+                // function call, possibly with args — skip to matching ')'
+                let mut depth = 1;
+                while depth > 0 {
+                    match self.next() {
+                        Token::Symbol('(') => depth += 1,
+                        Token::Symbol(')') => depth -= 1,
+                        Token::Eof => return Err("unterminated default expression".into()),
+                        _ => {}
+                    }
+                }
+                return Ok(Expr::Function { name, arg: Box::new(Expr::Star) });
+            }
+            // not a call: push the identifier back by parsing from a literal path
+            if let Ok(v) = self.parse_scalar_after_ident(&name) {
+                return Ok(Expr::Literal(v));
+            }
+            // bare boolean/null defaults: DEFAULT false / true / null
+            match name.as_str() {
+                "false" => return Ok(Expr::Literal(Value::Bool(false))),
+                "true" => return Ok(Expr::Literal(Value::Bool(true))),
+                "null" => return Ok(Expr::Literal(Value::Null)),
+                _ => {}
+            }
+            return Ok(Expr::Column(name));
+        }
+        self.parse_expr(0)
+    }
+
+    fn parse_scalar_after_ident(&mut self, _name: &str) -> Result<Value, String> {
+        Err("not a scalar".into())
+    }
+
+    /// CREATE [UNIQUE] INDEX name ON table (cols) [WHERE ...] — parsed and
+    /// acknowledged; index enforcement comes with the B-tree milestone.
+    fn parse_create_index(&mut self) -> Result<Statement, String> {
+        if self.eat_keyword("if") {
+            self.expect_keyword("not")?;
+            self.expect_keyword("exists")?;
+        }
+        let _name = self.parse_ident()?;
+        self.expect_keyword("on")?;
+        // possibly schema-qualified table name
+        let _table = self.parse_ident()?;
+        if self.eat_symbol('.') {
+            self.parse_ident()?;
+        }
+        // optional USING <method>
+        if self.eat_keyword("using") {
+            self.next();
+        }
+        if self.eat_symbol('(') {
+            let mut depth = 1;
+            while depth > 0 {
+                match self.next() {
+                    Token::Symbol('(') => depth += 1,
+                    Token::Symbol(')') => depth -= 1,
+                    Token::Eof => return Err("unterminated index columns".into()),
+                    _ => {}
+                }
+            }
+        }
+        // optional WHERE clause
+        if self.eat_keyword("where") {
+            self.parse_expr(0)?;
+        }
+        Ok(Statement::NoOp("DO".into()))
+    }
+
+    fn parse_alter_table(&mut self) -> Result<Statement, String> {
+        self.expect_keyword("alter")?;
+        self.expect_keyword("table")?;
+        // optional IF EXISTS
+        if self.eat_keyword("if") {
+            self.expect_keyword("exists")?;
+        }
+        let table = self.parse_ident()?;
+        if self.eat_keyword("add") {
+            self.eat_keyword("column");
+            if self.eat_keyword("if") {
+                self.expect_keyword("not")?;
+                self.expect_keyword("exists")?;
+            }
+            let col = self.parse_ident()?;
+            let ty = self.parse_data_type()?;
+            let mut default = None;
+            loop {
+                if self.eat_keyword("not") {
+                    self.expect_keyword("null")?;
+                } else if self.eat_keyword("default") {
+                    default = Some(self.parse_default_expr()?);
+                } else {
+                    break;
+                }
+            }
+            return Ok(Statement::AlterTable(AlterTable {
+                table,
+                add_column: Some(ColumnDef { name: col, ty, default }),
+            }));
+        }
+        // ALTER COLUMN ... SET DATA TYPE / DROP COLUMN etc: parse and skip
+        while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
+            self.next();
+        }
+        Ok(Statement::AlterTable(AlterTable { table, add_column: None }))
     }
 
     fn parse_drop(&mut self) -> Result<Statement, String> {
@@ -231,6 +468,26 @@ impl Parser {
             break;
         }
         self.eat_keyword("returning"); // parse and ignore for now
+        // ON CONFLICT (cols) DO NOTHING | DO UPDATE SET ... — accepted; the
+        // conflict target is not enforced until indexes land.
+        if self.eat_keyword("on") {
+            self.expect_keyword("conflict")?;
+            if self.eat_symbol('(') {
+                while !self.eat_symbol(')') {
+                    self.next();
+                }
+            }
+            if self.eat_keyword("do") {
+                if self.eat_keyword("nothing") {
+                } else if self.eat_keyword("update") {
+                    self.expect_keyword("set")?;
+                    // skip assignments to end of statement
+                    while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
+                        self.next();
+                    }
+                }
+            }
+        }
         while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
             self.next();
         }
@@ -346,7 +603,16 @@ impl Parser {
             Token::Number(s) => Expr::Literal(Value::Float(
                 s.parse().map_err(|_| format!("bad number: {s}"))?,
             )),
-            Token::Str(s) => Expr::Literal(Value::Text(s)),
+            Token::Str(s) => {
+                let mut e = Expr::Literal(Value::Text(s));
+                // immediate cast: '...'::type
+                while self.peek() == Token::Cast {
+                    self.next();
+                    let ty = self.parse_data_type()?;
+                    e = Expr::Cast { expr: Box::new(e), ty };
+                }
+                e
+            }
             Token::Ident(kw) if kw == "true" => Expr::Literal(Value::Bool(true)),
             Token::Ident(kw) if kw == "false" => Expr::Literal(Value::Bool(false)),
             Token::Ident(kw) if kw == "null" => Expr::Literal(Value::Null),
@@ -354,6 +620,27 @@ impl Parser {
                 let e = self.parse_expr(0)?;
                 self.expect_symbol(')')?;
                 e
+            }
+            Token::Cast => {
+                // e.g. DEFAULT '::jsonb' — invalid, but parse a type after
+                return Err("cast operator with no expression".into());
+            }
+            Token::Ident(kw) if kw == "case" => {
+                // CASE [WHEN cond THEN val]... [ELSE val] END
+                self.next(); // case
+                let mut branches: Vec<(Expr, Expr)> = Vec::new();
+                let mut else_branch: Option<Expr> = None;
+                while self.eat_keyword("when") {
+                    let cond = self.parse_expr(0)?;
+                    self.expect_keyword("then")?;
+                    let val = self.parse_expr(0)?;
+                    branches.push((cond, val));
+                }
+                if self.eat_keyword("else") {
+                    else_branch = Some(self.parse_expr(0)?);
+                }
+                self.expect_keyword("end")?;
+                Expr::Case { branches, else_branch: else_branch.map(Box::new) }
             }
             Token::Symbol('-') => {
                 let e = self.parse_expr(9)?;
@@ -405,8 +692,9 @@ impl Parser {
                     continue;
                 }
                 Token::Ident(kw) if kw == "not" => {
-                    // NOT IN / NOT LIKE not supported yet; bail clearly
-                    return Err("bare NOT in expression is not supported".into());
+                    // NOT here belongs to the caller (NOT NULL constraint,
+                    // NOT IN...) — end this expression.
+                    break;
                 }
                 Token::Symbol('=') => BinOp::Eq,
                 Token::Symbol('<') => BinOp::Lt,
@@ -419,6 +707,12 @@ impl Parser {
                 Token::Symbol('|') | Token::Concat => BinOp::Concat,
                 _ => break,
             };
+            // Postgres cast: expr::TypeName binds tighter than any binary op
+            if self.peek() == Token::Cast {
+                self.next();
+                let ty = self.parse_data_type()?;
+                left = Expr::Cast { expr: Box::new(left), ty };
+            }
             let prec = precedence(op);
             if prec < min_prec {
                 break;

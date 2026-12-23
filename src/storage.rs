@@ -17,7 +17,7 @@ pub struct Row {
 #[derive(Debug, Clone)]
 pub struct Table {
     pub name: String,
-    pub columns: Vec<(String, DataType)>,
+    pub columns: Vec<(String, DataType, Option<crate::ast::Expr>)>, // (name, type, default)
     pub rows: Vec<Row>,
     pub next_oid: i64, // synthetic oid for INSERT tags
 }
@@ -26,7 +26,7 @@ impl Table {
     pub fn column_index(&self, name: &str) -> Option<usize> {
         // unqualified or qualified column name; match on last segment
         let short = name.rsplit('.').next().unwrap_or(name);
-        self.columns.iter().position(|(c, _)| c == short)
+        self.columns.iter().position(|(c, _, _)| c == short)
     }
 }
 

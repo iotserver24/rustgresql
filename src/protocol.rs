@@ -254,6 +254,9 @@ fn type_oid(ty: &str) -> u32 {
         "float8" => 701,
         "bool" => 16,
         "text" => 25,
+        "uuid" => 2950,
+        "jsonb" => 3802,
+        "timestamptz" => 1184,
         _ => 25,
     }
 }

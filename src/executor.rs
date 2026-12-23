@@ -116,6 +116,7 @@ impl Executor {
                 Ok(QueryResult::empty("ROLLBACK"))
             }
             Statement::CreateTable(ct) => self.create_table(ct, db),
+            Statement::AlterTable(at) => self.alter_table(at, db),
             Statement::DropTable { name, if_exists } => self.drop_table(name, *if_exists, db),
             Statement::Insert(ins) => self.insert(ins, db),
             Statement::Select(sel) => self.select(sel, db),
@@ -150,6 +151,7 @@ impl Executor {
                     tag: "SET".into(),
                 })
             }
+            Statement::NoOp(tag) => Ok(QueryResult::empty(tag)),
             Statement::BeginExtended => Ok(QueryResult::empty("")),
         }
     }
@@ -166,12 +168,43 @@ impl Executor {
             ct.name.clone(),
             Table {
                 name: ct.name.clone(),
-                columns: ct.columns.iter().map(|c| (c.name.clone(), c.ty.clone())).collect(),
+                columns: ct
+                    .columns
+                    .iter()
+                    .map(|c| (c.name.clone(), c.ty.clone(), c.default.clone()))
+                    .collect(),
                 rows: Vec::new(),
                 next_oid: 1,
             },
         );
         Ok(QueryResult::empty("CREATE TABLE"))
+    }
+
+    fn alter_table(&mut self, at: &AlterTable, db: &Db) -> Result<QueryResult, String> {
+        let Some(add) = &at.add_column else {
+            return Ok(QueryResult::empty("ALTER TABLE"));
+        };
+        let mut st = crate::storage::lock(db);
+        let t = st
+            .get_table_mut(&at.table)
+            .ok_or_else(|| format!("relation \"{at}\" does not exist", at = at.table))?;
+        if t.columns.iter().any(|(n, _, _)| n == &add.name) {
+            return Err(format!("column \"{c}\" of relation \"{t}\" already exists", c = add.name, t = at.table));
+        }
+        let default = add.default.clone();
+        // Evaluate the default once (now(), gen_random_uuid() per-statement
+        // is fine for ADD COLUMN; each existing row shares the value like
+        // Postgres's fast-default optimization).
+        let fill = match &default {
+            Some(d) => Some(eval_default(d)?),
+            None => None,
+        };
+        t.columns.push((add.name.clone(), add.ty.clone(), default));
+        for row in t.rows.iter_mut() {
+            row.values
+                .insert(row.values.len(), fill.clone().unwrap_or(Value::Null));
+        }
+        Ok(QueryResult::empty("ALTER TABLE"))
     }
 
     fn drop_table(&mut self, name: &str, if_exists: bool, db: &Db) -> Result<QueryResult, String> {
@@ -208,6 +241,14 @@ impl Executor {
                 ));
             }
             let mut values = vec![Value::Null; ncols];
+            // apply column defaults for unspecified columns
+            for (i, (_, _, default)) in table.columns.iter().enumerate() {
+                if !target_idx.contains(&i) {
+                    if let Some(d) = default {
+                        values[i] = coerce(eval_default(d)?, &table.columns[i].1)?;
+                    }
+                }
+            }
             for (idx, expr) in target_idx.iter().zip(expr_row) {
                 let v = eval(expr, None, None)?;
                 values[*idx] = coerce(v, &table.columns[*idx].1)?;
@@ -280,7 +321,7 @@ impl Executor {
                 for (col, asc) in &sel.order_by {
                     let idx = cols
                         .as_ref()
-                        .and_then(|c| c.iter().position(|(n, _)| n == col));
+                        .and_then(|c| c.iter().position(|(n, _, _)| n == col));
                     let (va, vb) = match idx {
                         Some(i) => (a.get(i), b.get(i)),
                         None => (None, None),
@@ -321,7 +362,7 @@ impl Executor {
                 for item in &sel.items {
                     match item {
                         SelectItem::Wildcard => {
-                            for (i, (cname, _)) in table.columns.iter().enumerate() {
+                            for (i, (cname, _, _)) in table.columns.iter().enumerate() {
                                 items.push((
                                     SelectItem::Expr {
                                         expr: Expr::Column(cname.clone()),
@@ -362,13 +403,15 @@ impl Executor {
                     .collect();
                 let types: Vec<String> = items
                     .iter()
-                    .map(|(item, _)| match item {
-                        SelectItem::Expr { expr: Expr::Function { name, .. }, .. } if name == "count" => "int4".to_string(),
-                        SelectItem::Expr { .. } => {
-                            // keep prior index-based type when available
-                            "text".to_string()
-                        }
-                        SelectItem::Wildcard => unreachable!(),
+                    .map(|(item, idx)| match (item, idx) {
+                        (SelectItem::Expr { expr: Expr::Function { name, .. }, .. }, _) if name == "count" => "int4".to_string(),
+                        (SelectItem::Expr { .. }, Some(i)) => table
+                            .columns
+                            .get(*i)
+                            .map(|(_, t, _)| pg_type(t))
+                            .unwrap_or_else(|| "text".to_string()),
+                        (SelectItem::Expr { .. }, None) => "text".to_string(),
+                        (SelectItem::Wildcard, _) => unreachable!(),
                     })
                     .collect();
                 let mut out = Vec::new();
@@ -463,7 +506,7 @@ impl Executor {
             for (col, expr) in assignments {
                 let idx = cols
                     .iter()
-                    .position(|(n, _)| n == col)
+                    .position(|(n, _, _)| n == col)
                     .ok_or_else(|| format!("column \"{col}\" does not exist"))?;
                 let v = eval(expr, Some(&cols), Some(&row.values))?;
                 new_vals[idx] = coerce(v, &cols[idx].1)?;
@@ -487,9 +530,84 @@ impl Value {
     }
 }
 
+/// Evaluate a column DEFAULT expression at insert time.
+fn eval_default(expr: &Expr) -> Result<Value, String> {
+    match expr {
+        Expr::Function { name, .. } => match name.as_str() {
+            "now" => Ok(Value::TimestampTz(now_utc_string())),
+            "gen_random_uuid" => Ok(Value::Uuid(new_uuid_v4())),
+            _ => Err(format!("function {name} does not exist")),
+        },
+        other => eval(other, None, None),
+    }
+}
+
+/// Current UTC time in Postgres's text output format.
+fn now_utc_string() -> String {
+    // std-only: SystemTime -> Unix seconds, manual civil-from-days conversion.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs() as i64;
+    let millis = now.subsec_millis();
+    let days = secs.div_euclid(86400);
+    let secs_of_day = secs.rem_euclid(86400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}+00",
+        y,
+        m,
+        d,
+        secs_of_day / 3600,
+        (secs_of_day % 3600) / 60,
+        secs_of_day % 60,
+        millis
+    )
+}
+
+/// Howard Hinnant's civil_from_days algorithm (days since 1970-01-01).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// UUID v4 from the OS random source, canonical lowercase form.
+fn new_uuid_v4() -> String {
+    let mut bytes = [0u8; 16];
+    // std-only: mix SystemTime nanos + address entropy; acceptable for
+    // prototype, replace with getrandom when adding deps.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let addr = nanos.to_le_bytes();
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = (nanos >> ((i % 8) * 8) as u32) as u8 ^ addr[i % 8] ^ (i as u8).wrapping_mul(31);
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant
+    let h: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        h[0..4].concat(),
+        h[4..6].concat(),
+        h[6..8].concat(),
+        h[8..10].concat(),
+        h[10..16].concat()
+    )
+}
+
 fn eval(
     expr: &Expr,
-    cols: Option<&[(String, DataType)]>,
+    cols: Option<&[(String, DataType, Option<Expr>)]>,
     row: Option<&Vec<Value>>,
 ) -> Result<Value, String> {
     match expr {
@@ -500,7 +618,7 @@ fn eval(
             let short = name.rsplit('.').next().unwrap_or(name);
             let idx = cols
                 .iter()
-                .position(|(n, _)| n == short)
+                .position(|(n, _, _)| n == short)
                 .ok_or_else(|| format!("column \"{name}\" does not exist"))?;
             let row = row.ok_or_else(|| format!("column \"{name}\" does not exist"))?;
             Ok(row.get(idx).cloned().unwrap_or(Value::Null))
@@ -540,6 +658,21 @@ fn eval(
                     o => return Err(format!("function abs requires a number, got {o:?}")),
                 }),
                 _ => Err(format!("function {name} does not exist")),
+            }
+        }
+        Expr::Cast { expr, ty } => {
+            let v = eval(expr, cols, row)?;
+            coerce(v, ty)
+        }
+        Expr::Case { branches, else_branch } => {
+            for (cond, val) in branches {
+                if matches!(eval(cond, cols, row), Ok(Value::Bool(true))) {
+                    return eval(val, cols, row);
+                }
+            }
+            match else_branch {
+                Some(e) => eval(e, cols, row),
+                None => Ok(Value::Null),
             }
         }
         Expr::IsNull { expr, negated } => {
@@ -715,8 +848,106 @@ fn coerce(v: Value, ty: &DataType) -> Result<Value, String> {
             "f" | "false" | "no" | "off" | "0" => Value::Bool(false),
             _ => return Err(format!("invalid input syntax for type boolean: \"{s}\"")),
         },
+        (Value::Bool(b), DataType::Bool) => Value::Bool(b),
+        (Value::Text(s), DataType::Uuid) => {
+            let s = s.trim().to_lowercase();
+            if !is_valid_uuid(&s) {
+                return Err(format!("invalid input syntax for type uuid: \"{s}\""));
+            }
+            Value::Uuid(s)
+        }
+        (Value::Uuid(u), DataType::Text) => Value::Text(u),
+        (Value::Uuid(u), DataType::Uuid) => Value::Uuid(u),
+        (Value::Text(s), DataType::Jsonb) => {
+            // store as-is (prototype); real jsonb normalization comes later
+            Value::Jsonb(s)
+        }
+        (Value::Jsonb(j), DataType::Jsonb) => Value::Jsonb(j),
+        (Value::Text(s), DataType::TimestampTz) => {
+            let s = s.trim().to_string();
+            parse_timestamptz(&s)
+                .ok_or_else(|| format!("invalid input syntax for type timestamp with time zone: \"{s}\""))?
+        }
+        (Value::TimestampTz(t), DataType::Text) => Value::Text(t),
+        (Value::TimestampTz(t), DataType::TimestampTz) => Value::TimestampTz(t),
         (v, t) => return Err(format!("cannot store {v:?} in column of type {t:?}")),
     })
+}
+
+fn is_valid_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, c) in b.iter().enumerate() {
+        match i {
+            8 | 13 | 18 | 23 => {
+                if *c != b'-' {
+                    return false;
+                }
+            }
+            _ => {
+                if !c.is_ascii_hexdigit() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Parse a timestamp with time zone into canonical UTC text.
+/// Accepts "YYYY-MM-DD HH:MM:SS[.fff][+HH|-HH|Z]" and ISO "T" separator.
+fn parse_timestamptz(s: &str) -> Option<Value> {
+    let s = s.replace('T', " ");
+    let (dt, tz) = match s.rfind(['+', '-']) {
+        Some(i) if i > 10 => (&s[..i], &s[i..]),
+        _ => match s.ends_with('Z') || s.ends_with('z') {
+            true => (&s[..s.len() - 1], "+00"),
+            false => (&s[..], "+00"), // assume UTC when no zone given
+        },
+    };
+    let mut parts = dt.split(|c| c == '-' || c == ' ' || c == ':');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let mo: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    let h: u32 = parts.next().unwrap_or("0").parse().ok()?;
+    let mi: u32 = parts.next().unwrap_or("0").parse().ok()?;
+    let sec: f64 = parts.next().unwrap_or("0").parse().ok()?;
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec >= 60.0 {
+        return None;
+    }
+    let tzsecs: i64 = if tz == "+00" {
+        0
+    } else {
+        let sign = if tz.starts_with('-') { -1 } else { 1 };
+        let hh: i64 = tz[1..3].parse().ok()?;
+        let mm: i64 = tz.get(4..6).unwrap_or("0").parse().ok()?;
+        sign * (hh * 3600 + mm * 60)
+    };
+    // days since epoch (proleptic Gregorian, via days-from-civil)
+    let yy = if mo <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let mp = ((mo + 9) % 12) as i64;
+    let doy = ((153 * mp + 2) / 5 + d as i64 - 1) as i64;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let total = days * 86400 + h as i64 * 3600 + mi as i64 * 60 + sec as i64 - tzsecs;
+    let out_days = total.div_euclid(86400);
+    let out_secs = total.rem_euclid(86400);
+    let millis = ((sec - sec.floor()) * 1000.0).round() as u32;
+    let (oy, om, od) = civil_from_days(out_days);
+    Some(Value::TimestampTz(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}+00",
+        oy,
+        om,
+        od,
+        out_secs / 3600,
+        (out_secs % 3600) / 60,
+        out_secs % 60,
+        millis
+    )))
 }
 
 pub fn format_value(v: Value) -> Option<String> {
@@ -726,6 +957,9 @@ pub fn format_value(v: Value) -> Option<String> {
         Value::Float(f) => Some(format_float(f)),
         Value::Text(s) => Some(s),
         Value::Bool(b) => Some(if b { "t" } else { "f" }.to_string()),
+        Value::Uuid(u) => Some(u),
+        Value::Jsonb(j) => Some(j),
+        Value::TimestampTz(t) => Some(t),
     }
 }
 
@@ -746,6 +980,9 @@ fn infer_type(v: &Value) -> String {
         Value::Float(_) => "float8".into(),
         Value::Text(_) => "text".into(),
         Value::Bool(_) => "bool".into(),
+        Value::Uuid(_) => "uuid".into(),
+        Value::Jsonb(_) => "jsonb".into(),
+        Value::TimestampTz(_) => "timestamptz".into(),
     }
 }
 

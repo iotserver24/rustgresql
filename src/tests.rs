@@ -177,3 +177,65 @@ fn show_params() {
     let tags = td.exec("SHOW server_version;");
     assert_eq!(tags[0], "SET | [[Some(\"18.0 (rustgres)\")]]");
 }
+
+#[test]
+fn new_types_and_defaults() {
+    let mut td = TestDb::new();
+    td.exec(
+        "CREATE TABLE events (id uuid DEFAULT gen_random_uuid(), \
+         meta jsonb DEFAULT '{}'::jsonb, at timestamp with time zone DEFAULT now(), n int);",
+    );
+    let tags = td.exec("INSERT INTO events (n) VALUES (1);");
+    assert_eq!(tags[0], "INSERT 0 1 | []");
+    // defaults filled in; uuid is a valid uuid string, ts is UTC form
+    let tags = td.exec("SELECT id, meta, at FROM events;");
+    assert!(tags[0].contains("Some(\"{}\")"), "{:?}", tags[0]);
+    assert!(tags[0].contains("+00\""), "{:?}", tags[0]);
+    let tags = td.exec("SELECT id FROM events;");
+    let id = tags[0].split('"').nth(1).expect("uuid value");
+    assert_eq!(id.len(), 36);
+    assert!(id.chars().filter(|c| *c == '-').count() == 4);
+}
+
+#[test]
+fn timestamptz_parsing() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE t (at timestamptz);");
+    td.exec("INSERT INTO t VALUES ('2026-12-23 10:30:00+02'), ('2026-12-23T08:30:00Z');");
+    let tags = td.exec("SELECT at FROM t ORDER BY at;");
+    // both normalize to UTC: 08:30 and 08:30... wait: 10:30+02 = 08:30 UTC, 08:30Z = 08:30 UTC — equal
+    assert_eq!(
+        tags[0],
+        "SELECT 2 | [[Some(\"2026-12-23 08:30:00.000+00\")], [Some(\"2026-12-23 08:30:00.000+00\")]]"
+    );
+}
+
+#[test]
+fn alter_table_add_column() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE t (a int);");
+    td.exec("INSERT INTO t VALUES (1), (2);");
+    let tags = td.exec("ALTER TABLE t ADD COLUMN b text DEFAULT 'x' NOT NULL;");
+    assert_eq!(tags[0], "ALTER TABLE | []");
+    let tags = td.exec("SELECT a, b FROM t ORDER BY a;");
+    assert_eq!(
+        tags[0],
+        "SELECT 2 | [[Some(\"1\"), Some(\"x\")], [Some(\"2\"), Some(\"x\")]]"
+    );
+    // new inserts also get the default
+    td.exec("INSERT INTO t (a) VALUES (3);");
+    let tags = td.exec("SELECT b FROM t WHERE a = 3;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"x\")]]");
+}
+
+#[test]
+fn uuid_type_validation() {
+    let mut td = TestDb::new();
+    td.exec("CREATE TABLE t (id uuid);");
+    td.exec("INSERT INTO t VALUES ('550e8400-e29b-41d4-a716-446655440000');");
+    let tags = td.exec("SELECT id FROM t;");
+    assert_eq!(tags[0], "SELECT 1 | [[Some(\"550e8400-e29b-41d4-a716-446655440000\")]]");
+    // invalid uuid rejected
+    let stmts = parser::parse("INSERT INTO t VALUES ('nope');").unwrap();
+    assert!(td.ex.execute(&stmts[0], &td.db).is_err());
+}
