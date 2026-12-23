@@ -437,6 +437,31 @@ impl Parser {
         Ok(ty)
     }
 
+    /// RETURNING item list (same shape as a SELECT list).
+    fn parse_returning(&mut self) -> Result<Vec<SelectItem>, String> {
+        let mut items = Vec::new();
+        loop {
+            if self.eat_symbol('*') {
+                items.push(SelectItem::Wildcard);
+            } else {
+                let expr = self.parse_expr(0)?;
+                let alias = if self.eat_keyword("as") {
+                    Some(self.parse_ident()?)
+                } else if matches!(self.peek(), Token::Ident(s) if !is_reserved(&s)) {
+                    Some(self.parse_ident()?)
+                } else {
+                    None
+                };
+                items.push(SelectItem::Expr { expr, alias });
+            }
+            if self.eat_symbol(',') {
+                continue;
+            }
+            break;
+        }
+        Ok(items)
+    }
+
     fn parse_create(&mut self) -> Result<Statement, String> {
         self.expect_keyword("create")?;
         self.eat_keyword("temp") || self.eat_keyword("temporary");
@@ -1038,12 +1063,19 @@ impl Parser {
         // INSERT INTO t SELECT ... | INSERT INTO t DEFAULT VALUES
         if self.eat_keyword("default") {
             self.expect_keyword("values")?;
-            // no rows
-            self.eat_keyword("returning");
-            while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
-                self.next();
-            }
-            return Ok(Statement::Insert(Insert { table, columns, rows: Vec::new() }));
+            // A zero-column row: every column takes its default.
+            let returning = if self.eat_keyword("returning") {
+                self.parse_returning()?
+            } else {
+                Vec::new()
+            };
+            return Ok(Statement::Insert(Insert {
+                table,
+                columns,
+                rows: vec![Vec::new()],
+                returning,
+                on_conflict_nothing: false,
+            }));
         }
         if !self.eat_keyword("values") {
             // INSERT INTO t SELECT ...: parse the select, execute as subquery.
@@ -1055,14 +1087,31 @@ impl Parser {
                 Statement::Select(s) => s,
                 _ => return Err("expected SELECT after INSERT INTO".into()),
             };
-            self.eat_keyword("returning");
-            while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
-                self.next();
+            let returning = if self.eat_keyword("returning") {
+                self.parse_returning()?
+            } else {
+                Vec::new()
+            };
+            let mut on_conflict_nothing = false;
+            if self.eat_keyword("on") {
+                self.expect_keyword("conflict")?;
+                if self.eat_symbol('(') {
+                    self.skip_parens()?;
+                }
+                if self.eat_keyword("do") {
+                    if self.eat_keyword("nothing") {
+                        on_conflict_nothing = true;
+                    } else if self.eat_keyword("update") {
+                        return Err("ON CONFLICT DO UPDATE is not supported".into());
+                    }
+                }
             }
             return Ok(Statement::InsertSelect(InsertSelect {
                 table,
                 columns,
                 select: Box::new(sel),
+                returning,
+                on_conflict_nothing,
             }));
         }
         let mut rows = Vec::new();
@@ -1083,9 +1132,14 @@ impl Parser {
             }
             break;
         }
-        self.eat_keyword("returning"); // parse and ignore for now
-        // ON CONFLICT (cols) DO NOTHING | DO UPDATE SET ... — accepted; the
-        // conflict target is not enforced until indexes land.
+        let returning = if self.eat_keyword("returning") {
+            self.parse_returning()?
+        } else {
+            Vec::new()
+        };
+        // ON CONFLICT (cols) DO NOTHING skips violating rows; DO UPDATE is
+        // not supported and is rejected rather than silently degraded.
+        let mut on_conflict_nothing = false;
         if self.eat_keyword("on") {
             self.expect_keyword("conflict")?;
             if self.eat_symbol('(') {
@@ -1093,19 +1147,20 @@ impl Parser {
             }
             if self.eat_keyword("do") {
                 if self.eat_keyword("nothing") {
+                    on_conflict_nothing = true;
                 } else if self.eat_keyword("update") {
-                    self.expect_keyword("set")?;
-                    // skip assignments to end of statement
-                    while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
-                        self.next();
-                    }
+                    return Err("ON CONFLICT DO UPDATE is not supported".into());
                 }
             }
         }
-        while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
-            self.next();
-        }
-        Ok(Statement::Insert(Insert { table, columns, rows }))
+        self.eat_symbol(';');
+        Ok(Statement::Insert(Insert {
+            table,
+            columns,
+            rows,
+            returning,
+            on_conflict_nothing,
+        }))
     }
 
     /// WITH [RECURSIVE] name [(cols)] AS (select) [, ...] before a primary

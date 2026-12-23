@@ -535,3 +535,61 @@ SELECT id, (SELECT count(*) FROM co x WHERE x.v > co.v) AS bigger FROM co ORDER 
 
 -- Nested subquery three levels deep
 SELECT v FROM (SELECT v FROM (SELECT v FROM si WHERE v IS NOT NULL) t1 WHERE v > 1) t2 ORDER BY v;
+
+---
+
+-- RETURNING on INSERT: rows come back as if selected
+CREATE TABLE rt (id int, v text);
+INSERT INTO rt VALUES (1, 'a') RETURNING id, v;
+INSERT INTO rt VALUES (2, 'b') RETURNING *;
+SELECT count(*) FROM rt;
+
+---
+
+-- RETURNING with an expression
+CREATE TABLE rx (v int);
+INSERT INTO rx VALUES (10) RETURNING v * 2 AS doubled;
+SELECT v FROM rx;
+
+---
+
+-- INSERT ... SELECT ... RETURNING
+CREATE TABLE is1 (v int);
+CREATE TABLE is2 (v int);
+INSERT INTO is1 VALUES (1), (2);
+INSERT INTO is2 SELECT v * 5 FROM is1 RETURNING v;
+SELECT v FROM is2 ORDER BY v;
+
+---
+
+-- ON CONFLICT DO NOTHING skips duplicates, keeps new rows
+CREATE TABLE oc (id int PRIMARY KEY, v text);
+INSERT INTO oc VALUES (1, 'first');
+INSERT INTO oc VALUES (1, 'dup') ON CONFLICT DO NOTHING;
+INSERT INTO oc VALUES (2, 'second') ON CONFLICT DO NOTHING;
+SELECT id, v FROM oc ORDER BY id;
+
+---
+
+-- ON CONFLICT still lets non-uniqueness violations fail
+CREATE TABLE ock (v int CHECK (v > 0));
+INSERT INTO ock VALUES (5);
+INSERT INTO ock VALUES (-1) ON CONFLICT DO NOTHING;
+SELECT v FROM ock;
+
+---
+
+-- INSERT ... DEFAULT VALUES
+CREATE TABLE dv2 (id int DEFAULT 42, note text DEFAULT 'd');
+INSERT INTO dv2 DEFAULT VALUES;
+SELECT id, note FROM dv2;
+
+---
+
+-- INSERT ... SELECT must enforce declared constraints
+CREATE TABLE isu (v int UNIQUE);
+INSERT INTO isu VALUES (1);
+CREATE TABLE iss (v int);
+INSERT INTO iss VALUES (1), (2);
+INSERT INTO isu SELECT v FROM iss;
+SELECT v FROM isu ORDER BY v;

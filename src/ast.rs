@@ -602,6 +602,11 @@ pub struct Insert {
     pub table: String,
     pub columns: Option<Vec<String>>,
     pub rows: Vec<Vec<Expr>>,
+    /// RETURNING items, projected from each inserted row. Empty = none.
+    pub returning: Vec<SelectItem>,
+    /// ON CONFLICT ... DO NOTHING: a uniqueness violation skips the row
+    /// instead of failing the statement.
+    pub on_conflict_nothing: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -609,6 +614,10 @@ pub struct InsertSelect {
     pub table: String,
     pub columns: Option<Vec<String>>,
     pub select: Box<Select>,
+    /// RETURNING items, projected from each inserted row. Empty = none.
+    pub returning: Vec<SelectItem>,
+    /// ON CONFLICT ... DO NOTHING.
+    pub on_conflict_nothing: bool,
 }
 
 #[derive(Debug, Clone)]

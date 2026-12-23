@@ -40,18 +40,12 @@ $RG -c "CREATE TABLE wf (g text, v int); INSERT INTO wf VALUES ('a',1),('a',2),(
 $PG -c "CREATE TABLE wf (g text, v int); INSERT INTO wf VALUES ('a',1),('a',2),('b',3);" >/dev/null 2>&1
 $RG -c "CREATE TABLE hv (g text, v int); INSERT INTO hv VALUES ('a',1),('a',2),('b',5),('c',1);" >/dev/null 2>&1
 $PG -c "CREATE TABLE hv (g text, v int); INSERT INTO hv VALUES ('a',1),('a',2),('b',5),('c',1);" >/dev/null 2>&1
-$RG -c "CREATE TABLE ua (v int); CREATE TABLE ub (v int);" >/dev/null 2>&1
-$RG -c "INSERT INTO ua VALUES (1),(2),(3); INSERT INTO ub VALUES (2),(3),(4);" >/dev/null 2>&1
-$PG -c "CREATE TABLE ua (v int); CREATE TABLE ub (v int);" >/dev/null 2>&1
-$PG -c "INSERT INTO ua VALUES (1),(2),(3); INSERT INTO ub VALUES (2),(3),(4);" >/dev/null 2>&1
-$RG -c "CREATE TABLE bl (v int); INSERT INTO bl VALUES (1),(NULL),(3);" >/dev/null 2>&1
-$PG -c "CREATE TABLE bl (v int); INSERT INTO bl VALUES (1),(NULL),(3);" >/dev/null 2>&1
-run "SELECT v FROM ua UNION SELECT v FROM ub ORDER BY v"
-run "SELECT v FROM ua INTERSECT SELECT v FROM ub ORDER BY v"
-run "SELECT v FROM ua EXCEPT SELECT v FROM ub ORDER BY v"
-run "SELECT v FROM bl ORDER BY v"
-run "SELECT v FROM bl ORDER BY v DESC"
-run "SELECT CASE v WHEN 1 THEN 'a' WHEN 2 THEN 'b' ELSE 'o' END FROM bl ORDER BY v"
+$RG -c "CREATE TABLE dv2 (id int DEFAULT 42, note text DEFAULT 'd');" >/dev/null 2>&1
+$PG -c "CREATE TABLE dv2 (id int DEFAULT 42, note text DEFAULT 'd');" >/dev/null 2>&1
+run "INSERT INTO dv2 DEFAULT VALUES"
+run "SELECT id, note FROM dv2"
+run "INSERT INTO dv2 (id) VALUES (1)"
+run "SELECT * FROM dv2"
 echo ALL_DONE`;
 await sbx.files.write('/home/user/probe.sh', script);
 await sbx.commands.run('chmod +x /home/user/probe.sh', 15000);

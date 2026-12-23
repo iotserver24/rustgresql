@@ -991,6 +991,12 @@ impl Executor {
             .get_table_mut(&ins.table)
             .ok_or_else(|| format!("relation \"{}\" does not exist", ins.table))?;
         let ncols = table.columns.len();
+        // INSERT ... DEFAULT VALUES arrives as one zero-expression row with no
+        // column list: no column is targeted, so every column takes its
+        // default rather than tripping the arity check.
+        let default_values = ins.columns.is_none()
+            && ins.rows.len() == 1
+            && ins.rows[0].is_empty();
         let target_idx: Vec<usize> = match &ins.columns {
             Some(cols) => cols
                 .iter()
@@ -1000,6 +1006,7 @@ impl Executor {
                         .ok_or_else(|| format!("column \"{c}\" of relation \"{}\" does not exist", ins.table))
                 })
                 .collect::<Result<_, _>>()?,
+            None if default_values => Vec::new(),
             None => (0..ncols).collect(),
         };
         let start_len = table.rows.len();
@@ -1011,7 +1018,9 @@ impl Executor {
         let applied = (|table: &mut Table, inserted: &mut Vec<Vec<Value>>| -> Result<usize, String> {
             let mut count = 0;
             for expr_row in &ins.rows {
-                if expr_row.len() != target_idx.len() {
+                // A zero-expression row is DEFAULT VALUES: every column
+                // takes its default (target_idx is empty in that case).
+                if !(expr_row.is_empty() && target_idx.is_empty()) && expr_row.len() != target_idx.len() {
                     return Err("INSERT has more expressions than target columns".to_string());
                 }
                 let mut values = vec![Value::Null; ncols];
@@ -1052,14 +1061,21 @@ impl Executor {
                 } else {
                     own_rows.clone()
                 };
-                Self::check_constraints(
+                if let Err(e) = Self::check_constraints(
                     &cons,
                     &ins.table,
                     &table_cols,
                     &live_rows,
                     &cons_refs,
                     &values,
-                )?;
+                ) {
+                    // DO NOTHING skips exactly the uniqueness conflicts; any
+                    // other violation (CHECK, FK) still fails the statement.
+                    if ins.on_conflict_nothing && is_unique_violation(&e) {
+                        continue;
+                    }
+                    return Err(e);
+                }
                 inserted.push(values.clone());
                 table.rows.push(Row { xmin: txn, xmax: 0, values });
                 // Visibility fast-path accounting. A row needs a visibility check
@@ -1091,7 +1107,11 @@ impl Executor {
                         db,
                     )?;
                 }
-                Ok(QueryResult::empty(&format!("INSERT 0 {count}")))
+                if ins.returning.is_empty() {
+                    Ok(QueryResult::empty(&format!("INSERT 0 {count}")))
+                } else {
+                    Ok(project_returning(&ins.returning, &table_cols, &inserted))
+                }
             }
             Err(e) => {
                 // Statement-level atomicity (Postgres: a failing INSERT rolls
@@ -1122,6 +1142,37 @@ impl Executor {
         let mut st = crate::storage::lock(db);
         let txn = self.session.txn.unwrap_or_else(|| panic!("no txn"));
         let snap_open = st.open_snapshots() > 0;
+        // INSERT ... SELECT must honour the same integrity rules as VALUES:
+        // skipping them let a SELECT silently import duplicate or orphan rows.
+        // Snapshotted before the mutable borrow, since the checks read other
+        // tables too.
+        let cons: Vec<(String, String, crate::storage::Constraint)> = st
+            .constraints
+            .iter()
+            .map(|(n, (t, c))| (n.clone(), t.clone(), c.clone()))
+            .collect();
+        let mut cons_refs: HashMap<
+            String,
+            (Vec<(String, DataType, Option<Expr>)>, Vec<Vec<Value>>),
+        > = HashMap::new();
+        for (_, _, c) in &cons {
+            if let crate::storage::Constraint::ForeignKey { ref_table, .. } = c {
+                if cons_refs.contains_key(ref_table) {
+                    continue;
+                }
+                if let Some(rt) = st.get_table(ref_table) {
+                    let live = rt
+                        .rows
+                        .iter()
+                        .filter(|r| r.xmax == 0)
+                        .map(|r| r.values.clone())
+                        .collect();
+                    cons_refs.insert(ref_table.clone(), (rt.columns.clone(), live));
+                }
+            }
+        }
+        let nn_cols: std::collections::HashSet<String> =
+            st.not_null.get(&iss.table).cloned().unwrap_or_default();
         let table = st
             .get_table_mut(&iss.table)
             .ok_or_else(|| format!("relation \"{}\" does not exist", iss.table))?;
@@ -1140,7 +1191,20 @@ impl Executor {
         let start_len = table.rows.len();
         let start_dirty = table.dirty_rows;
         let explicit = self.session.explicit_txn;
-        let applied = (|table: &mut Table| -> Result<usize, String> {
+        // INSERT ... DEFAULT VALUES: one row with no expressions takes the
+        // defaults for every column.
+        let src: Vec<Vec<Value>> = if src.len() == 1 && src[0].is_empty() && iss.columns.is_none() {
+            vec![Vec::new()]
+        } else {
+            src
+        };
+        let target_idx: Vec<usize> = if src.len() == 1 && src[0].is_empty() && iss.columns.is_none() {
+            Vec::new()
+        } else {
+            target_idx
+        };
+        let mut inserted: Vec<Vec<Value>> = Vec::new();
+        let applied = (|table: &mut Table, inserted: &mut Vec<Vec<Value>>| -> Result<usize, String> {
             let mut count = 0;
             for vals in &src {
                 let mut row_vals = vec![Value::Null; ncols];
@@ -1155,17 +1219,46 @@ impl Executor {
                     row_vals[*idx] = coerce(v.clone(), &table.columns[*idx].1)?;
                 }
                 table.next_oid += 1;
-                table.rows.push(Row { xmin: txn, xmax: 0, values: row_vals });
+                for (i, (cname, _, _)) in table.columns.iter().enumerate() {
+                    if matches!(row_vals[i], Value::Null) && nn_cols.contains(cname) {
+                        return Err(format!(
+                            "null value in column \"{cname}\" violates not-null constraint"
+                        ));
+                    }
+                }
+                let live_rows: Vec<Row> = table.rows.clone();
+                if let Err(e) = Self::check_constraints(
+                    &cons,
+                    &iss.table,
+                    &table.columns.clone(),
+                    &live_rows,
+                    &cons_refs,
+                    &row_vals,
+                ) {
+                    if iss.on_conflict_nothing && is_unique_violation(&e) {
+                        continue;
+                    }
+                    return Err(e);
+                }
+                table.rows.push(Row { xmin: txn, xmax: 0, values: row_vals.clone() });
                 if explicit || snap_open {
                     table.dirty_rows = table.dirty_rows.saturating_add(1);
                 }
                 Self::index_insert(table, table.rows.len() - 1)?;
+                inserted.push(row_vals);
                 count += 1;
             }
             Ok(count)
-        })(table);
+        })(table, &mut inserted);
         match applied {
-            Ok(count) => Ok(QueryResult::empty(&format!("INSERT 0 {count}"))),
+            Ok(count) => {
+                if iss.returning.is_empty() {
+                    Ok(QueryResult::empty(&format!("INSERT 0 {count}")))
+                } else {
+                    let cols = table.columns.clone();
+                    Ok(project_returning(&iss.returning, &cols, &inserted))
+                }
+            }
             Err(e) => {
                 table.rows.truncate(start_len);
                 table.dirty_rows = start_dirty;
@@ -1291,7 +1384,13 @@ impl Executor {
                     }
                     rows.push(r);
                 }
-                Statement::Insert(Insert { table: ins.table.clone(), columns: ins.columns.clone(), rows })
+                Statement::Insert(Insert {
+                    table: ins.table.clone(),
+                    columns: ins.columns.clone(),
+                    rows,
+                    returning: ins.returning.clone(),
+                    on_conflict_nothing: ins.on_conflict_nothing,
+                })
             }
             other => other.clone(),
         })
@@ -3597,6 +3696,53 @@ impl Value {
 // (the value differs per row), so they are rewritten into references to extra
 // result columns computed per row.
 //
+/// Is this error a uniqueness violation (what ON CONFLICT DO NOTHING skips)?
+fn is_unique_violation(e: &str) -> bool {
+    e.contains("duplicate key value violates unique constraint")
+}
+
+/// Project RETURNING items over inserted rows, in the same shape as a SELECT.
+fn project_returning(
+    items: &[SelectItem],
+    cols: &[(String, DataType, Option<Expr>)],
+    rows: &[Vec<Value>],
+) -> QueryResult {
+    let mut names: Vec<String> = Vec::new();
+    let mut exprs: Vec<Expr> = Vec::new();
+    for item in items {
+        match item {
+            SelectItem::Wildcard => {
+                for (n, _, _) in cols {
+                    names.push(n.clone());
+                    exprs.push(Expr::Column(n.clone()));
+                }
+            }
+            SelectItem::Expr { expr, alias } => {
+                names.push(alias.clone().unwrap_or_else(|| match expr {
+                    Expr::Column(c) => c.rsplit('.').next().unwrap_or(c).to_string(),
+                    _ => "?column?".to_string(),
+                }));
+                exprs.push(expr.clone());
+            }
+        }
+    }
+    let mut out: Vec<Vec<Option<String>>> = Vec::with_capacity(rows.len());
+    for r in rows {
+        let mut row = Vec::with_capacity(exprs.len());
+        for e in &exprs {
+            row.push(format_value(
+                eval(e, Some(cols), Some(r)).unwrap_or(Value::Null),
+            ));
+        }
+        out.push(row);
+    }
+    let columns = names
+        .into_iter()
+        .map(|n| (n, "text".to_string()))
+        .collect();
+    QueryResult { columns, rows: out, tag: format!("INSERT 0 {}", rows.len()) }
+}
+
 /// De-duplicate text rows (compound SELECT results are already rendered).
 fn dedup_opt_rows(mut rows: Vec<Vec<Option<String>>>) -> Vec<Vec<Option<String>>> {
     let mut seen: Vec<Vec<Option<String>>> = Vec::with_capacity(rows.len());
@@ -4425,11 +4571,15 @@ fn subst_row_refs_stmt(
             table: i.table.clone(),
             columns: i.columns.clone(),
             rows: i.rows.iter().map(|r| r.iter().map(sub).collect()).collect(),
+            returning: i.returning.clone(),
+            on_conflict_nothing: i.on_conflict_nothing,
         }),
         Statement::InsertSelect(i) => Statement::InsertSelect(InsertSelect {
             table: i.table.clone(),
             columns: i.columns.clone(),
             select: Box::new(subst_row_refs_select(&i.select, cols, new, old)),
+            returning: i.returning.clone(),
+            on_conflict_nothing: i.on_conflict_nothing,
         }),
         Statement::Update { table, alias, from, assignments, where_clause } => Statement::Update {
             table: table.clone(),
