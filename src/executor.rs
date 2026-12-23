@@ -195,7 +195,12 @@ impl Executor {
             self.session.explicit_txn = false;
             if result.is_ok() {
                 let txn = self.session.txn.take().unwrap();
-                crate::storage::lock(db).commit(txn);
+                let mut st = crate::storage::lock(db);
+                st.commit(txn);
+                // Autocommit: no explicit snapshot can still see the old version.
+                if st.open_snapshots() == 0 {
+                    Self::prune_dead(&mut st);
+                }
             } else {
                 let txn = self.session.txn.take().unwrap();
                 crate::storage::lock(db).rollback(txn);
@@ -252,6 +257,9 @@ impl Executor {
                     } else {
                         t.dirty_rows = t.rows.iter().filter(|r| r.xmax != 0).count() as u32;
                     }
+                }
+                if !snaps_open {
+                    Self::prune_dead(&mut st);
                 }
                 Ok(QueryResult::empty("COMMIT"))
             }
@@ -2237,6 +2245,20 @@ impl Executor {
             }
         }
         Ok(())
+    }
+
+    /// Drop committed-dead row versions once no explicit transaction can see
+    /// them, then rebuild indexes because entries are positions into `rows`.
+    /// Called only when `open_snapshots` is zero.
+    fn prune_dead(st: &mut crate::storage::Storage) {
+        for t in st.tables.values_mut() {
+            if !t.rows.iter().any(|r| r.xmax != 0) {
+                continue;
+            }
+            t.rows.retain(|r| r.xmax == 0);
+            t.dirty_rows = 0;
+            Self::index_rebuild(t);
+        }
     }
 
     /// Rebuild all indexes of a table (positions shift after delete).

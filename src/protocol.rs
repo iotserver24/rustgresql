@@ -8,7 +8,7 @@ use crate::ast::{SelectItem, Statement, Value, Expr};
 use crate::executor::{Executor, QueryResult};
 use crate::parser;
 use crate::storage::Db;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -105,7 +105,11 @@ pub async fn handle_connection(
     writer.write_all(&startup).await.map_err(|e| e.to_string())?;
 
     let mut executor = Executor::new();
+    // Per connection. Identical short SQL reuses a parsed AST, but the map
+    // must not grow for the life of a pg_regress process: unique statements
+    // across hundreds of groups exhausted the address space.
     let mut stmt_cache: HashMap<u64, Vec<Statement>> = HashMap::new();
+    let mut stmt_order: VecDeque<u64> = VecDeque::new();
     loop {
         // --- Read one message: type byte + Int32 length + body.
         let mut hdr = [0u8; 5];
@@ -126,7 +130,7 @@ pub async fn handle_connection(
                 // A panic inside statement handling must close only this
             // connection, never the server: the registry suite showed one
             // panic killing every later group's chance of running.
-            if let Err(e) = run_simple_query(&sql, &mut executor, &db, &mut stmt_cache, wal.as_ref(), &mut writer, &mut reader).await {
+            if let Err(e) = run_simple_query(&sql, &mut executor, &db, &mut stmt_cache, &mut stmt_order, wal.as_ref(), &mut writer, &mut reader).await {
                     send_error(&mut writer, "XX000", &e).await?;
                     let status = if executor.in_txn() { 'E' } else { 'I' };
                     write_msg(&mut writer, b'Z', &[status as u8]).await?;
@@ -400,6 +404,7 @@ async fn run_simple_query(
     executor: &mut Executor,
     db: &Db,
     cache: &mut HashMap<u64, Vec<Statement>>,
+    cache_order: &mut VecDeque<u64>,
     wal: Option<&std::sync::Arc<std::sync::Mutex<crate::wal::Wal>>>,
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
     reader: &mut tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
@@ -413,7 +418,14 @@ async fn run_simple_query(
             cached.clone()
         } else {
             let parsed = parser::parse(sql).map_err(|e| format!("42601: {e}"))?;
+            const STMT_CACHE_CAP: usize = 128;
+            if cache.len() >= STMT_CACHE_CAP {
+                if let Some(old) = cache_order.pop_front() {
+                    cache.remove(&old);
+                }
+            }
             cache.insert(key, parsed.clone());
+            cache_order.push_back(key);
             parsed
         }
     } else {
