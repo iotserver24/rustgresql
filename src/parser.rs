@@ -2915,6 +2915,11 @@ impl Parser {
                                 Some(Token::Ident(k)) if k == "ilike"
                             ),
                         }
+                    } else if matches!(
+                        self.toks.get(self.pos + 1),
+                        Some(Token::Ident(k)) if k == "similar"
+                    ) {
+                        BinOp::Similar { negated: true }
                     } else {
                         // NOT here belongs to the caller (NOT NULL constraint)
                         // — end this expression.
@@ -2925,6 +2930,7 @@ impl Parser {
                 // comparison precedence, like the other predicates.
                 // The operator token is consumed by the generic `self.next()`
                 // further down, so these arms must NOT advance.
+                Token::Ident(kw) if kw == "similar" => BinOp::Similar { negated: false },
                 Token::Ident(kw) if kw == "like" => BinOp::Like { negated: false, ci: false },
                 Token::Ident(kw) if kw == "ilike" => BinOp::Like { negated: false, ci: true },
                 Token::Ident(kw) if kw == "not"
@@ -2970,8 +2976,16 @@ impl Parser {
             if prec < min_prec {
                 break;
             }
-            // NOT LIKE / NOT ILIKE occupy two tokens.
-            if matches!(op, BinOp::Like { negated: true, .. })
+            // NOT LIKE / NOT ILIKE occupy two tokens. SIMILAR TO occupies two
+            // keywords, and NOT SIMILAR TO occupies three.
+            if matches!(op, BinOp::Similar { negated: true }) {
+                self.next(); // not
+                self.next(); // similar
+                self.expect_keyword("to")?;
+            } else if matches!(op, BinOp::Similar { negated: false }) {
+                self.next(); // similar
+                self.expect_keyword("to")?;
+            } else if matches!(op, BinOp::Like { negated: true, .. })
                 && matches!(self.peek(), Token::Ident(k) if k == "not")
             {
                 self.next(); // not
@@ -3607,6 +3621,7 @@ fn precedence(op: BinOp) -> u8 {    match op {
         BinOp::And => 2,
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 3,
         BinOp::Like { .. } => 3,
+        BinOp::Similar { .. } => 3,
         BinOp::RegexMatch { .. } => 3,
         BinOp::Add | BinOp::Sub => 4,
         BinOp::Mul | BinOp::Div | BinOp::Mod => 5,

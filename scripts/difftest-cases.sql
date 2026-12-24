@@ -1028,3 +1028,16 @@ SELECT 1 BETWEEN 2 AND 4 AND 1 = 1;
 SELECT true IS UNKNOWN, false IS UNKNOWN, NULL::boolean IS UNKNOWN;
 SELECT true IS NOT UNKNOWN, false IS NOT UNKNOWN, NULL::boolean IS NOT UNKNOWN;
 SELECT 1 IS UNKNOWN;
+
+---
+
+-- SIMILAR TO: % and _ and alternation. Parentheses are still an error.
+SELECT 'abc' SIMILAR TO 'a%',
+       'abc' SIMILAR TO 'a_c',
+       'ab' SIMILAR TO 'a%',
+       'xyz' SIMILAR TO '%y%',
+       'a' SIMILAR TO 'b|a',
+       'abc' NOT SIMILAR TO 'x%',
+       'a.c' SIMILAR TO 'a.c',
+       'abc' SIMILAR TO 'a.*',
+       NULL SIMILAR TO 'a';

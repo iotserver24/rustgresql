@@ -108,6 +108,20 @@ fn mvcc_rollback_and_commit() {
 }
 
 #[test]
+fn similar_to_literal_dot() {
+    let mut td = TestDb::new();
+    let tags = td.exec(
+        "SELECT 'abc' SIMILAR TO 'a%', 'abc' SIMILAR TO 'a_c', 'ab' SIMILAR TO 'a%', \
+         'xyz' SIMILAR TO '%y%', 'a' SIMILAR TO 'b|a', 'abc' NOT SIMILAR TO 'x%', \
+         'a.c' SIMILAR TO 'a.c', 'abc' SIMILAR TO 'a.*', NULL SIMILAR TO 'a';",
+    );
+    assert_eq!(
+        tags[0],
+        "SELECT 1 | [[Some(\"t\"), Some(\"t\"), Some(\"t\"), Some(\"t\"), Some(\"t\"), Some(\"t\"), Some(\"t\"), Some(\"f\"), None]]"
+    );
+}
+
+#[test]
 fn snapshot_isolation_between_sessions() {
     let mut td = TestDb::new();
     td.exec("CREATE TABLE t (a int);");

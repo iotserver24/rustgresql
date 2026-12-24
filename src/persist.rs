@@ -279,6 +279,9 @@ fn expr_to_sql(e: &Expr) -> String {
                     (true, false) => "NOT LIKE",
                     (true, true) => "NOT ILIKE",
                 },
+                crate::ast::BinOp::Similar { negated } => {
+                    if *negated { "NOT SIMILAR TO" } else { "SIMILAR TO" }
+                }
                 crate::ast::BinOp::And => " AND ",
                 crate::ast::BinOp::Or => " OR ",
                 crate::ast::BinOp::Concat => "||",

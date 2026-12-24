@@ -6895,6 +6895,9 @@ fn eval(
                 BinOp::Like { negated, ci } => {
                     return like_op(l, r, *negated, *ci);
                 }
+                BinOp::Similar { negated } => {
+                    return similar_op(l, r, *negated);
+                }
                 BinOp::RegexMatch { negated } => {
                     return regex_op(l, r, *negated);
                 }
@@ -7188,6 +7191,101 @@ fn as_f64(v: &Value) -> Result<f64, String> {
 /// '*', '+', '?', character classes, '^'/'$' anchors and '|' alternation,
 /// which covers the patterns real schemas use. A pattern outside that subset
 /// is reported rather than silently mismatched.
+fn similar_op(l: Value, r: Value, negated: bool) -> Result<Value, String> {
+    let (text, pat) = match (&l, &r) {
+        (Value::Null, _) | (_, Value::Null) => return Ok(Value::Null),
+        (Value::Text(a), Value::Text(b)) => (a.clone(), b.clone()),
+        (a, b) => (
+            format_value(a.clone()).unwrap_or_default(),
+            format_value(b.clone()).unwrap_or_default(),
+        ),
+    };
+    let mut any = false;
+    for alt in split_similar_alts(&pat) {
+        let re = similar_alt_to_regex(&alt)?;
+        if regex_match(&text, &re)? {
+            any = true;
+            break;
+        }
+    }
+    Ok(Value::Bool(if negated { !any } else { any }))
+}
+
+/// Top-level `|` in a SIMILAR TO pattern. Brackets hide the separator.
+fn split_similar_alts(pat: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_class = false;
+    let chars: Vec<char> = pat.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' if i + 1 < chars.len() => {
+                cur.push('\\');
+                cur.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '|' if !in_class => {
+                out.push(std::mem::take(&mut cur));
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(chars[i]);
+        i += 1;
+    }
+    out.push(cur);
+    out
+}
+
+/// One SIMILAR TO alternative becomes an anchored pattern for the regex engine.
+/// `%` is any string, `_` is one character, and `.` is literal. Parentheses
+/// are grouping in PostgreSQL, so a pattern that uses them is an error here.
+fn similar_alt_to_regex(pat: &str) -> Result<String, String> {
+    let mut out = String::from("^");
+    let chars: Vec<char> = pat.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '(' | ')' | '{' | '}' => {
+                return Err("SIMILAR TO grouping is not supported".into());
+            }
+            '\\' if i + 1 < chars.len() => {
+                let n = chars[i + 1];
+                if matches!(n, '.' | '\\' | '^' | '$' | '*' | '+' | '?' | '[' | ']') {
+                    out.push('\\');
+                }
+                out.push(n);
+                i += 2;
+                continue;
+            }
+            '%' => out.push_str(".*"),
+            '_' => out.push('.'),
+            '.' | '^' | '$' | '\\' => {
+                out.push('\\');
+                out.push(chars[i]);
+            }
+            '[' => {
+                out.push('[');
+                i += 1;
+                while i < chars.len() && chars[i] != ']' {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+                out.push(']');
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    out.push('$');
+    Ok(out)
+}
+
 fn regex_op(l: Value, r: Value, negated: bool) -> Result<Value, String> {
     let (text, pat) = match (&l, &r) {
         (Value::Null, _) | (_, Value::Null) => return Ok(Value::Null),
