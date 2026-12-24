@@ -7146,6 +7146,51 @@ fn eval(
                         None => Value::Null,
                     })
                 }
+                "array_append" | "array_prepend" | "array_cat" => {
+                    let as_arr = |v: &Value, what: &str| match v {
+                        Value::Array(a) => Ok(a.clone()),
+                        Value::Null => Ok(Vec::new()),
+                        o => Err(format!("{name} {what} must be an array, got {o:?}")),
+                    };
+                    match name.as_str() {
+                        "array_append" => {
+                            let mut arr = match vals.first() {
+                                Some(v) => as_arr(v, "target")?,
+                                None => return Err("array_append requires an array".into()),
+                            };
+                            let elem = match vals.get(1) {
+                                Some(v) => v.clone(),
+                                None => return Err("array_append requires an element".into()),
+                            };
+                            arr.push(elem);
+                            Ok(Value::Array(arr))
+                        }
+                        "array_prepend" => {
+                            let elem = match vals.first() {
+                                Some(v) => v.clone(),
+                                None => return Err("array_prepend requires an element".into()),
+                            };
+                            let mut arr = match vals.get(1) {
+                                Some(v) => as_arr(v, "target")?,
+                                None => return Err("array_prepend requires an array".into()),
+                            };
+                            arr.insert(0, elem);
+                            Ok(Value::Array(arr))
+                        }
+                        _ => {
+                            let mut left = match vals.first() {
+                                Some(v) => as_arr(v, "left")?,
+                                None => return Err("array_cat requires two arrays".into()),
+                            };
+                            let right = match vals.get(1) {
+                                Some(v) => as_arr(v, "right")?,
+                                None => return Err("array_cat requires two arrays".into()),
+                            };
+                            left.extend(right);
+                            Ok(Value::Array(left))
+                        }
+                    }
+                }
                 "array_remove" | "array_replace" | "array_position" => {
                     let arr = match vals.first() {
                         Some(Value::Array(a)) => a.clone(),

@@ -1536,3 +1536,16 @@ SELECT date_part('dow', '2020-01-05'::timestamp);
 SELECT date_part(NULL, '2020-01-01'::timestamp);
 SELECT date_part('year', NULL::timestamp);
 SELECT date_part('nope', '2020-01-01'::timestamp);
+
+---
+
+-- array_append, array_prepend, and array_cat
+SELECT array_append(ARRAY[1,2], 3);
+SELECT array_prepend(0, ARRAY[1,2]);
+SELECT array_cat(ARRAY[1,2], ARRAY[3]);
+SELECT array_append(NULL::int[], 1);
+SELECT array_prepend(1, NULL::int[]);
+SELECT array_cat(NULL::int[], ARRAY[1,2]);
+SELECT array_cat(ARRAY[1], NULL::int[]);
+SELECT array_append(ARRAY[1,NULL], NULL);
+SELECT array_cat(ARRAY['a'], ARRAY['b','c']);
