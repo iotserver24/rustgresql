@@ -16,10 +16,17 @@ and are never edited.
 
 | Suite | Result |
 |---|---|
-| PostgreSQL 18 official regression (`src/test/regress`) | **PASS 9 / FAIL 213 / BLOCKED 5 / TIMEOUT 4** (231 groups) |
+| PostgreSQL 18 official regression (`src/test/regress`) | **PASS 9 / FAIL 212 / BLOCKED 5 / TIMEOUT 5** (231 groups) |
 | Differential suite vs live PostgreSQL 18 | **156 / 157 cases match** |
 | Application migrations (real Drizzle schema) | **61 / 61 pass** |
 | Unit tests | **53 / 53 pass** |
+
+**Caveat on FAIL counts.** The suite's own scripts deliberately feed invalid
+input to check error handling, so a ran-to-completion group always contains
+some `ERROR` lines. This harness counts a group as PASS only at zero errors,
+which makes the FAIL count pessimistic: it includes groups whose only errors
+are the expected ones. Splitting expected from unexpected errors per statement
+is the next measurement fix; the PASS figure itself is never inflated.
 
 A group is **PASS** only when it runs to completion with zero server errors.
 Groups needing the C-language support library (`regress.so`) are **BLOCKED**,

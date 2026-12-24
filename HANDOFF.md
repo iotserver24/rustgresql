@@ -106,7 +106,7 @@ runner sets 8 GB because a few groups need it.
 
 | Suite | Result |
 |---|---|
-| PostgreSQL 18 official regression | **PASS 9 / FAIL 213 / BLOCKED 5 / TIMEOUT 4** of 231 groups |
+| PostgreSQL 18 official regression | **PASS 9 / FAIL 212 / BLOCKED 5 / TIMEOUT 5** of 231 groups |
 | Differential vs live PostgreSQL 18 | **156 / 157 case groups match** |
 | Application migrations (real Drizzle schema) | **61 / 61 pass** |
 | Unit tests | **53 / 53 pass** |

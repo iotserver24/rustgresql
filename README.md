@@ -34,7 +34,7 @@ test=> SELECT * FROM users WHERE id >= 2 ORDER BY id DESC;
 
 | Suite | Result | What it means |
 |---|---|---|
-| **PostgreSQL 18 official regression suite** | **PASS 9 / FAIL 213 / BLOCKED 5 / TIMEOUT 4** (231 groups) | PostgreSQL's own tests, run against rustgres by its own runner |
+| **PostgreSQL 18 official regression suite** | **PASS 9 / FAIL 212 / BLOCKED 5 / TIMEOUT 5** (231 groups) | PostgreSQL's own tests, run against rustgres by its own runner |
 | **Differential suite vs live PostgreSQL 18** | **156 / 157 cases match** | Same SQL to both engines on the same machine, comparing output *and* final table state |
 | **Application migrations (real Drizzle schema)** | **61 / 61 pass** | A production application schema |
 | **Unit tests** | **53 / 53 pass** | Engine behaviour |
