@@ -948,3 +948,14 @@ INSERT INTO circ VALUES (5, '<(1,2),-1>');
 INSERT INTO circ VALUES (6, 'nope');
 SELECT c FROM circ ORDER BY id;
 SELECT center(c), radius(c), diameter(c) FROM circ ORDER BY id;
+
+---
+
+-- box input is rewritten to the upper-right and lower-left corners
+CREATE TABLE bx (id int, b box);
+INSERT INTO bx VALUES (1, '(1,3),(4,2)');
+INSERT INTO bx VALUES (2, '(4,2),(1,3)');
+INSERT INTO bx VALUES (3, '1,1,2,2');
+INSERT INTO bx VALUES (4, '(3.5,1),(1,2.5)');
+INSERT INTO bx VALUES (5, 'nope');
+SELECT b FROM bx ORDER BY id;

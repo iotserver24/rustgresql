@@ -872,8 +872,9 @@ impl Parser {
             "macaddr" | "macaddr8" => DataType::Macaddr,
             "point" => DataType::Point,
             "circle" => DataType::Circle,
+            "box" => DataType::Box,
             "inet" | "cidr" | "bit" | "varbit"
-            | "bit varying" | "money" | "line" | "lseg" | "box"
+            | "bit varying" | "money" | "line" | "lseg"
             | "path" | "polygon" | "pg_lsn" | "tsvector" | "tsquery"
             | "xml" | "bytea" | "interval" | "date" | "time" | "timetz"
             | "int4range" | "int8range" | "numrange" | "tsrange" | "tstzrange"

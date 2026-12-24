@@ -7378,7 +7378,35 @@ fn canonical_circle(s: &str) -> Result<String, String> {
 }
 
 fn parse_circle_parts(s: &str) -> Result<(f64, f64, f64), String> {
-    let err = || format!("invalid input syntax for type circle: \"{s}\"");
+    let nums = scan_floats(s, "circle")?;
+    if nums.len() != 3 || nums[2] < 0.0 {
+        return Err(format!("invalid input syntax for type circle: \"{s}\""));
+    }
+    Ok((nums[0], nums[1], nums[2]))
+}
+
+/// Box text is `(max_x,max_y),(min_x,min_y)`, the two opposite corners.
+fn canonical_box(s: &str) -> Result<String, String> {
+    let nums = scan_floats(s, "box")?;
+    if nums.len() != 4 {
+        return Err(format!("invalid input syntax for type box: \"{s}\""));
+    }
+    let (x1, y1, x2, y2) = (nums[0], nums[1], nums[2], nums[3]);
+    let hx = x1.max(x2);
+    let hy = y1.max(y2);
+    let lx = x1.min(x2);
+    let ly = y1.min(y2);
+    Ok(format!(
+        "({},{}),({},{})",
+        fmt_coord(hx),
+        fmt_coord(hy),
+        fmt_coord(lx),
+        fmt_coord(ly)
+    ))
+}
+
+fn scan_floats(s: &str, kind: &str) -> Result<Vec<f64>, String> {
+    let err = || format!("invalid input syntax for type {kind}: \"{s}\"");
     let b = s.as_bytes();
     let mut i = 0;
     let mut depth = 0i32;
@@ -7452,10 +7480,10 @@ fn parse_circle_parts(s: &str) -> Result<(f64, f64, f64), String> {
         }
         nums.push(n);
     }
-    if depth != 0 || angles != 0 || nums.len() != 3 || nums[2] < 0.0 {
+    if depth != 0 || angles != 0 {
         return Err(err());
     }
-    Ok((nums[0], nums[1], nums[2]))
+    Ok(nums)
 }
 
 fn canonical_point(s: &str) -> Result<String, String> {
@@ -7519,6 +7547,7 @@ fn coerce(v: Value, ty: &DataType) -> Result<Value, String> {
         (Value::Text(s), DataType::Macaddr) => Value::Text(canonical_macaddr(&s)?),
         (Value::Text(s), DataType::Point) => Value::Text(canonical_point(&s)?),
         (Value::Text(s), DataType::Circle) => Value::Text(canonical_circle(&s)?),
+        (Value::Text(s), DataType::Box) => Value::Text(canonical_box(&s)?),
         (Value::Int(i), DataType::Text) => Value::Text(i.to_string()),
         (Value::Float(f), DataType::Text) => Value::Text(format_float(f)),
         (Value::Bool(b), DataType::Text) => Value::Text(b.to_string()),
