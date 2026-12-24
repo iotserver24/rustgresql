@@ -7705,6 +7705,7 @@ fn eval(
                     let (hay, needle) = if *reversed { (&r, &l) } else { (&l, &r) };
                     Ok(Value::Bool(json_contains_val(hay, needle)?))
                 }
+                BinOp::JsonDeletePath => json_delete_path(&l, &r),
                 BinOp::Add | BinOp::Sub => {
                     if *op == BinOp::Sub {
                         if let Some(v) = json_delete(&l, &r) {
@@ -9590,6 +9591,7 @@ fn json_path_elems(path: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
+#[derive(Clone)]
 enum JVal {
     Null,
     Bool(bool),
@@ -9639,6 +9641,67 @@ fn json_concat(left: &Value, right: &Value) -> Result<Value, String> {
         _ => return Err("invalid concatenation of jsonb values".into()),
     };
     Ok(Value::Jsonb(jprint(&out)))
+}
+
+fn json_delete_path(left: &Value, right: &Value) -> Result<Value, String> {
+    if *left == Value::Null || *right == Value::Null {
+        return Ok(Value::Null);
+    }
+    let doc = json_src(left)?;
+    let path_txt = match right {
+        Value::Text(s) | Value::Jsonb(s) => s.as_str(),
+        o => return Err(format!("operator #- requires a text path, got {o:?}")),
+    };
+    let path = json_path_elems(path_txt)?;
+    let parsed = jparse(doc)?;
+    Ok(Value::Jsonb(jprint(&jdel_at(parsed, &path))))
+}
+
+fn jdel_at(v: JVal, path: &[String]) -> JVal {
+    if path.is_empty() {
+        return v;
+    }
+    match v {
+        JVal::Obj(xs) => {
+            let key = &path[0];
+            if !xs.iter().any(|(k, _)| k == key) {
+                return JVal::Obj(xs);
+            }
+            if path.len() == 1 {
+                return JVal::Obj(xs.into_iter().filter(|(k, _)| k != key).collect());
+            }
+            JVal::Obj(
+                xs.into_iter()
+                    .map(|(k, child)| {
+                        if &k == key {
+                            (k, jdel_at(child, &path[1..]))
+                        } else {
+                            (k, child)
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        JVal::Arr(mut xs) => {
+            let Ok(idx) = path[0].parse::<i64>() else {
+                return JVal::Arr(xs);
+            };
+            let n = xs.len() as i64;
+            let idx = if idx < 0 { n + idx } else { idx };
+            if idx < 0 || idx >= n {
+                return JVal::Arr(xs);
+            }
+            let i = idx as usize;
+            if path.len() == 1 {
+                xs.remove(i);
+                return JVal::Arr(xs);
+            }
+            let child = xs[i].clone();
+            xs[i] = jdel_at(child, &path[1..]);
+            JVal::Arr(xs)
+        }
+        other => other,
+    }
 }
 
 fn json_delete(left: &Value, right: &Value) -> Option<Result<Value, String>> {

@@ -294,6 +294,7 @@ fn expr_to_sql(e: &Expr) -> String {
                 crate::ast::BinOp::JsonExists { .. } => "?",
                 crate::ast::BinOp::JsonContains { reversed: false } => "@>",
                 crate::ast::BinOp::JsonContains { reversed: true } => "<@",
+                crate::ast::BinOp::JsonDeletePath => "#-",
                 crate::ast::BinOp::BitAnd => "&",
                 crate::ast::BinOp::BitOr => "|",
                 crate::ast::BinOp::BitXor => "#",

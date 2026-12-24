@@ -525,6 +525,8 @@ pub enum BinOp {
     JsonPath { as_text: bool },
     /// jsonb `@>` and `<@`. `reversed` is `<@`.
     JsonContains { reversed: bool },
+    /// jsonb `#-` path deletion. The right side is a text path `{a,b}`.
+    JsonDeletePath,
     /// jsonb `?`, `?|`, and `?&`.
     JsonExists { any: bool, all: bool },
     /// Integer bitwise AND, OR, XOR, and shifts.

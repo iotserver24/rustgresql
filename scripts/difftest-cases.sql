@@ -1390,6 +1390,21 @@ SELECT '{"a":[1,2]}'::jsonb @> '{"a":[1]}';
 
 ---
 
+-- jsonb path deletion #-
+SELECT '{"a":{"b":1,"c":2}}'::jsonb #- '{a,b}';
+SELECT '{"a":1,"b":2}'::jsonb #- '{a}';
+SELECT '{"a":1}'::jsonb #- '{z}';
+SELECT '[10,20,30]'::jsonb #- '{1}';
+SELECT '[10,20,30]'::jsonb #- '{0}';
+SELECT '[10,20,30]'::jsonb #- '{5}';
+SELECT '{"a":[1,2,3]}'::jsonb #- '{a,1}';
+SELECT NULL::jsonb #- '{a}';
+SELECT '{"a":1}'::jsonb #- NULL;
+SELECT '[10,20,30]'::jsonb #- '{-1}';
+SELECT '{"a":1}'::jsonb #- '{}';
+
+---
+
 -- jsonb path operators #> and #>>
 SELECT '{"a":{"b":1}}'::jsonb #> '{a,b}';
 SELECT '{"a":{"b":1}}'::jsonb #>> '{a,b}';

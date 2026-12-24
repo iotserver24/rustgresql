@@ -3107,6 +3107,7 @@ impl Parser {
                         as_text: self.toks.get(self.pos + 2) == Some(&Token::Symbol('>')),
                     }
                 }
+                Token::Symbol('#') if self.peek_nth(1) == Token::Symbol('-') => BinOp::JsonDeletePath,
                 Token::Symbol('#') => BinOp::BitXor,
                 Token::Symbol('?') => BinOp::JsonExists {
                     any: self.toks.get(self.pos + 1) == Some(&Token::Symbol('|')),
@@ -3190,6 +3191,10 @@ impl Parser {
                         return Err("expected > after #>".into());
                     }
                     BinOp::JsonPath { as_text }
+                }
+                (BinOp::JsonDeletePath, Token::Symbol('-')) => {
+                    self.next();
+                    BinOp::JsonDeletePath
                 }
                 (o, _) => o,
             };
@@ -3822,6 +3827,7 @@ fn precedence(op: BinOp) -> u8 {    match op {
         BinOp::RegexMatch { .. } => 3,
         BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => 4,
         BinOp::JsonGet { .. } | BinOp::JsonPath { .. } | BinOp::JsonExists { .. } => 4,
+        BinOp::JsonDeletePath => 4,
         BinOp::JsonContains { .. } => 3,
         BinOp::Add | BinOp::Sub => 5,
         BinOp::Mul | BinOp::Div | BinOp::Mod => 6,
