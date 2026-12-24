@@ -7435,6 +7435,34 @@ fn eval(
                     }
                     Ok(Value::Jsonb(jprint(&JVal::Obj(xs))))
                 }
+                "jsonb_extract_path" | "jsonb_extract_path_text" => {
+                    if vals.len() < 2 {
+                        return Err(format!("{name}(from_json, VARIADIC path_elems)"));
+                    }
+                    if vals.iter().any(|v| matches!(v, Value::Null)) {
+                        return Ok(Value::Null);
+                    }
+                    let root = jparse(json_src(&vals[0])?)?;
+                    let mut steps = Vec::new();
+                    for v in &vals[1..] {
+                        steps.push(match v {
+                            Value::Text(s) => s.clone(),
+                            Value::Int(i) => i.to_string(),
+                            o => return Err(format!("json path element must be text, got {o:?}")),
+                        });
+                    }
+                    let Some(found) = jwalk(&root, &steps) else {
+                        return Ok(Value::Null);
+                    };
+                    if name == "jsonb_extract_path_text" {
+                        return Ok(match found {
+                            JVal::Null => Value::Null,
+                            JVal::Str(s) => Value::Text(s.clone()),
+                            other => Value::Text(jprint(other)),
+                        });
+                    }
+                    Ok(Value::Jsonb(jprint(found)))
+                }
                 "jsonb_build_array" => {
                     let mut xs = Vec::new();
                     for v in vals {
@@ -9709,6 +9737,21 @@ enum JVal {
     Str(String),
     Arr(Vec<JVal>),
     Obj(Vec<(String, JVal)>),
+}
+
+fn jwalk<'a>(node: &'a JVal, steps: &[String]) -> Option<&'a JVal> {
+    let mut cur = node;
+    for step in steps {
+        cur = match cur {
+            JVal::Obj(xs) => &xs.iter().find(|(k, _)| k == step)?.1,
+            JVal::Arr(xs) => {
+                let i: usize = step.parse().ok()?;
+                xs.get(i)?
+            }
+            _ => return None,
+        };
+    }
+    Some(cur)
 }
 
 fn value_to_j(v: &Value) -> Result<JVal, String> {

@@ -1411,6 +1411,17 @@ SELECT jsonb_build_array('x', 2);
 
 ---
 
+-- jsonb_extract_path and jsonb_extract_path_text
+SELECT jsonb_extract_path('{"a":{"b":1}}'::jsonb, 'a', 'b');
+SELECT jsonb_extract_path('{"a":{"b":1}}'::jsonb, 'a');
+SELECT jsonb_extract_path_text('{"a":{"b":"hi"}}'::jsonb, 'a', 'b');
+SELECT jsonb_extract_path('[10,20]'::jsonb, '1');
+SELECT jsonb_extract_path('{"a":1}'::jsonb, 'z');
+SELECT jsonb_extract_path_text('{"a":null}'::jsonb, 'a');
+SELECT jsonb_extract_path('{"a":1}'::jsonb, 'a');
+
+---
+
 -- jsonb_strip_nulls
 SELECT jsonb_strip_nulls('{"a":null,"b":1,"c":{"d":null,"e":2}}'::jsonb);
 SELECT jsonb_strip_nulls('[1,null,{"a":null}]'::jsonb);
