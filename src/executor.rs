@@ -7694,6 +7694,7 @@ fn eval(
                 }
                 BinOp::JsonGet { as_text } => json_arrow(&l, &r, *as_text),
                 BinOp::JsonPath { as_text } => json_path(&l, &r, *as_text),
+                BinOp::JsonExists { any, all } => json_exists(&l, &r, *any, *all),
                 BinOp::Add | BinOp::Sub => match date_shift(&l, &r, *op) {
                     Some(v) => v,
                     None => arith(l, r, *op),
@@ -9570,6 +9571,78 @@ fn json_path_elems(path: &str) -> Result<Vec<String>, String> {
         .split(',')
         .map(|p| p.trim().trim_matches('"').to_string())
         .collect())
+}
+
+fn json_exists(left: &Value, right: &Value, any: bool, all: bool) -> Result<Value, String> {
+    if *left == Value::Null || *right == Value::Null {
+        return Ok(Value::Null);
+    }
+    let doc = match left {
+        Value::Jsonb(s) | Value::Text(s) => s.as_str(),
+        o => return Err(format!("operator ? requires jsonb, got {o:?}")),
+    };
+    let keys: Vec<String> = if any || all {
+        match right {
+            Value::Array(items) => {
+                let mut keys = Vec::new();
+                for v in items {
+                    match v {
+                        Value::Text(s) => keys.push(s.clone()),
+                        Value::Null => {}
+                        o => return Err(format!("?| and ?& require text, got {o:?}")),
+                    }
+                }
+                keys
+            }
+            o => return Err(format!("?| and ?& require a text array, got {o:?}")),
+        }
+    } else {
+        match right {
+            Value::Text(s) => vec![s.clone()],
+            o => return Err(format!("? requires text, got {o:?}")),
+        }
+    };
+    let mut hits = Vec::with_capacity(keys.len());
+    for k in &keys {
+        hits.push(json_has(doc, k)?);
+    }
+    let ok = if all {
+        hits.iter().all(|b| *b)
+    } else {
+        hits.iter().any(|b| *b)
+    };
+    Ok(Value::Bool(ok))
+}
+
+fn json_has(doc: &str, key: &str) -> Result<bool, String> {
+    let b = doc.as_bytes();
+    let mut i = 0usize;
+    json_skip_ws(b, &mut i);
+    if i < b.len() && b[i] == b'{' {
+        return Ok(json_object_get(doc, key)?.is_some());
+    }
+    if i >= b.len() || b[i] != b'[' {
+        return Ok(false);
+    }
+    i += 1;
+    loop {
+        json_skip_ws(b, &mut i);
+        if i < b.len() && b[i] == b']' {
+            return Ok(false);
+        }
+        let end = json_value_end(b, i)?;
+        let elem = doc[i..end].trim();
+        if elem.starts_with('"') && json_unescape(elem)? == key {
+            return Ok(true);
+        }
+        i = end;
+        json_skip_ws(b, &mut i);
+        if i < b.len() && b[i] == b',' {
+            i += 1;
+            continue;
+        }
+        return Ok(false);
+    }
 }
 
 fn json_arrow(left: &Value, right: &Value, as_text: bool) -> Result<Value, String> {

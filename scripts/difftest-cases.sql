@@ -1349,6 +1349,19 @@ SELECT '["x"]'::jsonb -> 1;
 
 ---
 
+-- jsonb ?, ?|, and ?&
+SELECT '{"a":1,"b":2}'::jsonb ? 'a';
+SELECT '{"a":1}'::jsonb ? 'z';
+SELECT '["a","b"]'::jsonb ? 'a';
+SELECT '[1,2]'::jsonb ? '1';
+SELECT '{"a":1,"b":2}'::jsonb ?| ARRAY['z','b'];
+SELECT '{"a":1,"b":2}'::jsonb ?| ARRAY['z','y'];
+SELECT '{"a":1,"b":2}'::jsonb ?& ARRAY['a','b'];
+SELECT '{"a":1,"b":2}'::jsonb ?& ARRAY['a','z'];
+SELECT '["x"]'::jsonb ?| ARRAY['x','y'];
+
+---
+
 -- jsonb path operators #> and #>>
 SELECT '{"a":{"b":1}}'::jsonb #> '{a,b}';
 SELECT '{"a":{"b":1}}'::jsonb #>> '{a,b}';
