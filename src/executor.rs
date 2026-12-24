@@ -7024,7 +7024,7 @@ fn eval(
                     Ok(Value::Text(s.replace(&from, &to)))
                 }
                 "string_to_array" => {
-                    if vals.first() == Some(&Value::Null) || vals.get(1) == Some(&Value::Null) {
+                    if vals.first() == Some(&Value::Null) {
                         return Ok(Value::Null);
                     }
                     let text = match vals.first() {
@@ -7032,24 +7032,37 @@ fn eval(
                         o => return Err(format!("string_to_array requires text, got {o:?}")),
                     };
                     let delim = match vals.get(1) {
-                        Some(Value::Text(s)) => s.clone(),
-                        o => return Err(format!("string_to_array delimiter must be text, got {o:?}")),
+                        Some(Value::Null) | None => None,
+                        Some(Value::Text(s)) => Some(s.clone()),
+                        Some(o) => {
+                            return Err(format!("string_to_array delimiter must be text, got {o:?}"))
+                        }
                     };
                     let null_str = match vals.get(2) {
-                        Some(Value::Text(s)) => Some(s.as_str()),
+                        Some(Value::Text(s)) => Some(s.clone()),
                         Some(Value::Null) | None => None,
-                        o => return Err(format!("string_to_array null string must be text, got {o:?}")),
+                        Some(o) => {
+                            return Err(format!("string_to_array null string must be text, got {o:?}"))
+                        }
                     };
-                    if delim.is_empty() {
-                        return Err("string_to_array delimiter must not be empty".into());
-                    }
-                    let items = text
-                        .split(&delim)
+                    let parts: Vec<String> = match delim.as_deref() {
+                        None => text.chars().map(|c| c.to_string()).collect(),
+                        Some("") => {
+                            if text.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![text]
+                            }
+                        }
+                        Some(d) => text.split(d).map(|p| p.to_string()).collect(),
+                    };
+                    let items = parts
+                        .into_iter()
                         .map(|part| {
-                            if null_str == Some(part) {
+                            if null_str.as_deref() == Some(part.as_str()) {
                                 Value::Null
                             } else {
-                                Value::Text(part.to_string())
+                                Value::Text(part)
                             }
                         })
                         .collect();

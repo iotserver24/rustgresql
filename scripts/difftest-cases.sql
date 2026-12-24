@@ -1101,6 +1101,18 @@ SELECT string_to_array(NULL, ',');
 
 ---
 
+-- string_to_array null and empty delimiters
+SELECT string_to_array('abc', '');
+SELECT string_to_array('abc', NULL);
+SELECT string_to_array('', NULL);
+SELECT string_to_array('', '');
+SELECT string_to_array(NULL, NULL);
+SELECT string_to_array('aba', NULL, 'a');
+SELECT string_to_array('a,b,', ',');
+SELECT string_to_array('héllo', NULL);
+
+---
+
 -- concat skips nulls; concat_ws also skips nulls but keeps the separator
 SELECT concat('a', NULL, 'b'), concat(1, 'x', 2);
 SELECT concat_ws(',', 'a', NULL, 'b'), concat_ws(',', NULL, NULL), concat_ws(NULL, 'a', 'b');
