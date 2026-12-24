@@ -17,6 +17,8 @@ pub enum DataType {
     Macaddr,
     /// Geometric point, stored as `(x,y)`.
     Point,
+    /// Circle, stored as `<(x,y),r>`.
+    Circle,
     /// Array of another type: `int[]`, `text[]`, ...
     Array(Box<DataType>),
 }
@@ -36,6 +38,7 @@ impl DataType {
             DataType::Numeric => "numeric",
             DataType::Macaddr => "macaddr",
             DataType::Point => "point",
+            DataType::Circle => "circle",
             DataType::Array(_) => "array",
         }
     }

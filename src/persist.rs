@@ -51,6 +51,7 @@ fn type_name(t: &DataType) -> String {
         DataType::Numeric => "numeric".into(),
         DataType::Macaddr => "macaddr".into(),
         DataType::Point => "point".into(),
+        DataType::Circle => "circle".into(),
         DataType::Array(inner) => format!("{}[]", type_name(inner)),
     }
 }

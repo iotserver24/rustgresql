@@ -935,3 +935,16 @@ INSERT INTO pt VALUES ('(10.0, 10.0)');
 INSERT INTO pt VALUES ('(1,2)');
 INSERT INTO pt VALUES ('asdf');
 SELECT p.* FROM pt p;
+
+---
+
+-- circle input and center/radius/diameter
+CREATE TABLE circ (id int, c circle);
+INSERT INTO circ VALUES (1, '<(5,1),3>');
+INSERT INTO circ VALUES (2, '((1,2),100)');
+INSERT INTO circ VALUES (3, '1,3,5');
+INSERT INTO circ VALUES (4, ' ( ( 1 , 2 ) , 3 ) ');
+INSERT INTO circ VALUES (5, '<(1,2),-1>');
+INSERT INTO circ VALUES (6, 'nope');
+SELECT c FROM circ ORDER BY id;
+SELECT center(c), radius(c), diameter(c) FROM circ ORDER BY id;

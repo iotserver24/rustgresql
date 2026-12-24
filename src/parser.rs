@@ -871,9 +871,10 @@ impl Parser {
             "bigserial" | "serial8" => DataType::BigInt,
             "macaddr" | "macaddr8" => DataType::Macaddr,
             "point" => DataType::Point,
+            "circle" => DataType::Circle,
             "inet" | "cidr" | "bit" | "varbit"
-            | "bit varying" | "money" | "point" | "line" | "lseg" | "box"
-            | "path" | "polygon" | "circle" | "pg_lsn" | "tsvector" | "tsquery"
+            | "bit varying" | "money" | "line" | "lseg" | "box"
+            | "path" | "polygon" | "pg_lsn" | "tsvector" | "tsquery"
             | "xml" | "bytea" | "interval" | "date" | "time" | "timetz"
             | "int4range" | "int8range" | "numrange" | "tsrange" | "tstzrange"
             | "daterange" | "int4multirange" | "int8multirange"

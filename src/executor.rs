@@ -6230,6 +6230,20 @@ fn eval(
                 "pg_relation_size" | "pg_table_size" | "pg_indexes_size" | "pg_total_relation_size" => {
                     Ok(Value::Int(0))
                 }
+                "center" | "radius" | "diameter" => {
+                    let Value::Text(s) = &v else {
+                        if v == Value::Null {
+                            return Ok(Value::Null);
+                        }
+                        return Err(format!("function {name} requires a circle"));
+                    };
+                    let (x, y, r) = parse_circle_parts(s)?;
+                    Ok(match name.as_str() {
+                        "center" => Value::Text(format!("({},{})", fmt_coord(x), fmt_coord(y))),
+                        "diameter" => Value::Float(r * 2.0),
+                        _ => Value::Float(r),
+                    })
+                }
                 _ => Err(format!("function {name} does not exist")),
             }
         }
@@ -7348,6 +7362,102 @@ pub fn cmp_values(a: Value, b: Value) -> std::cmp::Ordering {
 
 /// Canonical PostgreSQL macaddr text: six lowercase octets separated by colons.
 /// Canonical point text. PostgreSQL prints integral coordinates without a decimal.
+fn fmt_coord(n: f64) -> String {
+    if n.fract() == 0.0 && n.abs() < 1e15 {
+        format!("{}", n as i64)
+    } else {
+        format_float(n)
+    }
+}
+
+/// Circle text is `<(x,y),r>`. Input accepts `< >` or parentheses around a
+/// center and a radius, or three numbers. A negative radius is rejected.
+fn canonical_circle(s: &str) -> Result<String, String> {
+    let (x, y, r) = parse_circle_parts(s)?;
+    Ok(format!("<({},{}),{}>", fmt_coord(x), fmt_coord(y), fmt_coord(r)))
+}
+
+fn parse_circle_parts(s: &str) -> Result<(f64, f64, f64), String> {
+    let err = || format!("invalid input syntax for type circle: \"{s}\"");
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut depth = 0i32;
+    let mut angles = 0i32;
+    let mut nums = Vec::with_capacity(3);
+    while i < b.len() {
+        let c = b[i] as char;
+        if c.is_whitespace() || c == ',' || c == '(' || c == ')' {
+            if c == '(' {
+                depth += 1;
+            }
+            if c == ')' {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(err());
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if c == '<' {
+            angles += 1;
+            i += 1;
+            continue;
+        }
+        if c == '>' {
+            angles -= 1;
+            if angles < 0 {
+                return Err(err());
+            }
+            i += 1;
+            continue;
+        }
+        let start = i;
+        if c == '+' || c == '-' {
+            i += 1;
+        }
+        let mut saw_digit = false;
+        let mut saw_dot = false;
+        while i < b.len() {
+            let d = b[i] as char;
+            if d.is_ascii_digit() {
+                saw_digit = true;
+                i += 1;
+            } else if d == '.' && !saw_dot {
+                saw_dot = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+            i += 1;
+            if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+                i += 1;
+            }
+            let exp_start = i;
+            while i < b.len() && (b[i] as char).is_ascii_digit() {
+                i += 1;
+            }
+            if i == exp_start {
+                return Err(err());
+            }
+        }
+        if !saw_digit || (i < b.len() && (b[i] as char).is_ascii_alphabetic()) {
+            return Err(err());
+        }
+        let n: f64 = s[start..i].parse().map_err(|_| err())?;
+        if !n.is_finite() {
+            return Err(err());
+        }
+        nums.push(n);
+    }
+    if depth != 0 || angles != 0 || nums.len() != 3 || nums[2] < 0.0 {
+        return Err(err());
+    }
+    Ok((nums[0], nums[1], nums[2]))
+}
+
 fn canonical_point(s: &str) -> Result<String, String> {
     let t = s.trim();
     if !t.starts_with('(') || !t.ends_with(')') || t.len() < 5 {
@@ -7408,6 +7518,7 @@ fn coerce(v: Value, ty: &DataType) -> Result<Value, String> {
         (Value::Text(s), DataType::Text) => Value::Text(s),
         (Value::Text(s), DataType::Macaddr) => Value::Text(canonical_macaddr(&s)?),
         (Value::Text(s), DataType::Point) => Value::Text(canonical_point(&s)?),
+        (Value::Text(s), DataType::Circle) => Value::Text(canonical_circle(&s)?),
         (Value::Int(i), DataType::Text) => Value::Text(i.to_string()),
         (Value::Float(f), DataType::Text) => Value::Text(format_float(f)),
         (Value::Bool(b), DataType::Text) => Value::Text(b.to_string()),
