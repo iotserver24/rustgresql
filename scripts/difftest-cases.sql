@@ -1075,3 +1075,9 @@ SELECT overlay('Txxxxas' placing 'hom' from 2 for 4);
 SELECT overlay('abcdef' placing 'XX' from 3);
 SELECT overlay('abcdef' placing 'X' from 2 for 3);
 SELECT overlay('abcdef' placing 'XYZ' from 8);
+
+---
+
+-- right() and trim against a character set
+SELECT right('abcde', 2), right('abcde', 0), right('abcde', 9), right('abcde', -2), right(NULL, 1);
+SELECT btrim('xyxtrimxyx', 'xy'), ltrim('xyxtrimxyx', 'xy'), rtrim('xyxtrimxyx', 'xy');

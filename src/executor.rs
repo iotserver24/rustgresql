@@ -6746,6 +6746,110 @@ fn eval(
                         Ok(Value::Null)
                     }
                 }
+                // right(text, n): last n characters. A negative n drops that
+                // many characters from the front.
+                "right" => {
+                    if vals.len() != 2 {
+                        return Err("function right(text, integer) does not exist".into());
+                    }
+                    if vals.iter().any(|v| v == &Value::Null) {
+                        return Ok(Value::Null);
+                    }
+                    let s = match &vals[0] {
+                        Value::Text(s) => s.clone(),
+                        o => return Err(format!("function right requires text, got {o:?}")),
+                    };
+                    let n = match &vals[1] {
+                        Value::Int(i) => *i,
+                        o => return Err(format!("function right length must be an integer, got {o:?}")),
+                    };
+                    let chars: Vec<char> = s.chars().collect();
+                    let out: String = if n >= 0 {
+                        let n = n as usize;
+                        if n >= chars.len() {
+                            chars.into_iter().collect()
+                        } else {
+                            chars[chars.len() - n..].iter().collect()
+                        }
+                    } else {
+                        chars.into_iter().skip(n.unsigned_abs() as usize).collect()
+                    };
+                    Ok(Value::Text(out))
+                }
+                // btrim/ltrim/rtrim(text, set) remove characters in set from
+                // both ends, the left, or the right. A missing set is spaces.
+                "btrim" | "ltrim" | "rtrim" => {
+                    if vals.len() > 2 {
+                        return Err(format!("function {name} does not exist"));
+                    }
+                    if vals.iter().any(|v| v == &Value::Null) {
+                        return Ok(Value::Null);
+                    }
+                    let s = match vals.first() {
+                        Some(Value::Text(s)) => s.clone(),
+                        o => return Err(format!("function {name} requires text, got {o:?}")),
+                    };
+                    let set = match vals.get(1) {
+                        Some(Value::Text(c)) => c.clone(),
+                        None => " ".to_string(),
+                        Some(o) => {
+                            return Err(format!("function {name} characters must be text, got {o:?}"))
+                        }
+                    };
+                    let dropset: Vec<char> = set.chars().collect();
+                    let chars: Vec<char> = s.chars().collect();
+                    let mut lo = 0usize;
+                    let mut hi = chars.len();
+                    if name != "rtrim" {
+                        while lo < hi && dropset.contains(&chars[lo]) {
+                            lo += 1;
+                        }
+                    }
+                    if name != "ltrim" {
+                        while hi > lo && dropset.contains(&chars[hi - 1]) {
+                            hi -= 1;
+                        }
+                    }
+                    Ok(Value::Text(chars[lo..hi].iter().collect()))
+                }
+                "right" => match (vals.first(), vals.get(1)) {
+                    (Some(Value::Null), _) | (_, Some(Value::Null)) | (None, _) => Ok(Value::Null),
+                    (Some(Value::Text(s)), Some(Value::Int(n))) => {
+                        let chars: Vec<char> = s.chars().collect();
+                        let out: String = if *n >= 0 {
+                            let n = *n as usize;
+                            chars.iter().skip(chars.len().saturating_sub(n)).collect()
+                        } else {
+                            chars.iter().skip((-*n) as usize).collect()
+                        };
+                        Ok(Value::Text(out))
+                    }
+                    _ => Err("function right(text, integer) does not exist".into()),
+                },
+                "btrim" | "ltrim" | "rtrim" | "trim" if vals.len() == 2 => {
+                    if vals.iter().any(|v| v == &Value::Null) {
+                        return Ok(Value::Null);
+                    }
+                    let (text, set) = match (&vals[0], &vals[1]) {
+                        (Value::Text(a), Value::Text(b)) => (a.as_str(), b.as_str()),
+                        (o, _) => return Err(format!("function {name} requires text, got {o:?}")),
+                    };
+                    let chars: Vec<char> = text.chars().collect();
+                    let set: Vec<char> = set.chars().collect();
+                    let mut lo = 0usize;
+                    let mut hi = chars.len();
+                    if name != "rtrim" {
+                        while lo < hi && set.contains(&chars[lo]) {
+                            lo += 1;
+                        }
+                    }
+                    if name != "ltrim" {
+                        while hi > lo && set.contains(&chars[hi - 1]) {
+                            hi -= 1;
+                        }
+                    }
+                    Ok(Value::Text(chars[lo..hi].iter().collect()))
+                }
                 "char_length" | "character_length" => Ok(match vals.first() {
                     Some(Value::Text(s)) => Value::Int(s.chars().count() as i64),
                     _ => Value::Null,
