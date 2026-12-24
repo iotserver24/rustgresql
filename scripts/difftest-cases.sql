@@ -1561,3 +1561,18 @@ SELECT array_cat(NULL::int[], ARRAY[1,2]);
 SELECT array_cat(ARRAY[1], NULL::int[]);
 SELECT array_append(ARRAY[1,NULL], NULL);
 SELECT array_cat(ARRAY['a'], ARRAY['b','c']);
+
+---
+
+-- numeric scale, min_scale, and trim_scale
+SELECT scale(1.20);
+SELECT scale(1.2);
+SELECT scale(10::numeric);
+SELECT scale(1.2300);
+SELECT min_scale(1.2300);
+SELECT min_scale(1.20);
+SELECT trim_scale(1.2300);
+SELECT trim_scale(1.20);
+SELECT trim_scale(8.4100);
+SELECT scale(NULL::numeric);
+SELECT trim_scale(NULL::numeric);

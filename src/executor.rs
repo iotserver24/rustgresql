@@ -6253,6 +6253,37 @@ fn eval(
                     Value::Int(i) => Value::Int(!i),
                     o => return Err(format!("bitwise NOT requires an integer, got {o:?}")),
                 }),
+                "scale" | "min_scale" => {
+                    let scale_of = |d: Decimal, min: bool| {
+                        let mut scale = d.scale;
+                        let mut digits = d.digits;
+                        if min {
+                            while scale > 0 && digits % 10 == 0 {
+                                digits /= 10;
+                                scale -= 1;
+                            }
+                        }
+                        Value::Int(scale as i64)
+                    };
+                    Ok(match v {
+                        Value::Null => Value::Null,
+                        Value::Int(_) => Value::Int(0),
+                        Value::Numeric(d) => scale_of(d, name == "min_scale"),
+                        o => return Err(format!("function {name} requires a numeric, got {o:?}")),
+                    })
+                }
+                "trim_scale" => Ok(match v {
+                    Value::Null => Value::Null,
+                    Value::Int(i) => Value::Int(i),
+                    Value::Numeric(mut d) => {
+                        while d.scale > 0 && d.digits % 10 == 0 {
+                            d.digits /= 10;
+                            d.scale -= 1;
+                        }
+                        Value::Numeric(d)
+                    }
+                    o => return Err(format!("function trim_scale requires a numeric, got {o:?}")),
+                }),
                 "abs" => Ok(match v {
                     Value::Int(i) => Value::Int(i.abs()),
                     Value::Float(f) => Value::Float(f.abs()),
