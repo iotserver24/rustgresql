@@ -1265,3 +1265,15 @@ SELECT 2 BETWEEN SYMMETRIC 1 AND NULL;
 SELECT NULL BETWEEN SYMMETRIC 3 AND 1;
 SELECT 5 BETWEEN SYMMETRIC NULL AND NULL;
 SELECT 2 BETWEEN SYMMETRIC 2 AND 5;
+
+---
+
+-- setseed makes random() repeatable; the seed must stay in [-1, 1]
+SELECT setseed(0);
+SELECT random(), random(), random();
+SELECT setseed(0.5);
+SELECT random();
+SELECT setseed(-1);
+SELECT random();
+SELECT setseed(1.1);
+SELECT setseed(NULL);

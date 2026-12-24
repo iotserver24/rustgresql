@@ -6130,6 +6130,10 @@ fn eval(
                     "getdatabaseencoding" => Ok(Value::Text("UTF8".into())),
                     "pg_numa_available" => Ok(Value::Bool(false)),
                     "pi" => Ok(Value::Float(std::f64::consts::PI)),
+                    "random" => {
+                        let mut st = rng_state().lock().unwrap_or_else(|e| e.into_inner());
+                        Ok(Value::Float(prng_double(&mut st)))
+                    }
                     o => Err(format!("function {o} does not exist")),
                 };
             }
@@ -6145,6 +6149,7 @@ fn eval(
             }
             let v = eval(arg, cols, row)?;
             match name.as_str() {
+                "setseed" => apply_setseed(&v),
                 "upper" => Ok(match v {
                     Value::Text(s) => Value::Text(s.to_uppercase()),
                     Value::Null => Value::Null,
@@ -7135,6 +7140,12 @@ fn eval(
                     }
                 }
                 // mod(a, b)
+                "setseed" => {
+                    if vals.len() != 1 {
+                        return Err("function setseed(double precision) does not exist".into());
+                    }
+                    apply_setseed(&vals[0])
+                }
                 "mod" => match (vals.first(), vals.get(1)) {
                     (Some(Value::Int(a)), Some(Value::Int(b))) => {
                         if *b == 0 {
@@ -9446,6 +9457,64 @@ pub fn format_array_text(items: &[Value]) -> String {
         })
         .collect();
     format!("{{{}}}", parts.join(","))
+}
+
+/// Session PRNG. PostgreSQL keeps this per backend; one process-wide
+/// state matches a single connection, which is how the suite calls it.
+fn apply_setseed(v: &Value) -> Result<Value, String> {
+    let f = match v {
+        Value::Null => return Ok(Value::Null),
+        Value::Float(f) => *f,
+        Value::Int(i) => *i as f64,
+        Value::Numeric(d) => d.to_f64(),
+        o => return Err(format!("function setseed requires a number, got {o:?}")),
+    };
+    if !(-1.0..=1.0).contains(&f) || f.is_nan() {
+        return Err(format!(
+            "setseed parameter {} is out of allowed range [-1,1]",
+            format_float(f)
+        ));
+    }
+    *rng_state().lock().unwrap_or_else(|e| e.into_inner()) = prng_fseed(f);
+    Ok(Value::Null)
+}
+
+fn rng_state() -> &'static std::sync::Mutex<(u64, u64)> {
+    static R: std::sync::OnceLock<std::sync::Mutex<(u64, u64)>> = std::sync::OnceLock::new();
+    R.get_or_init(|| std::sync::Mutex::new(prng_fseed(0.0)))
+}
+
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E3779B97F4A7C15);
+    let mut val = *state;
+    val = (val ^ (val >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    val = (val ^ (val >> 27)).wrapping_mul(0x94D049BB133111EB);
+    val ^ (val >> 31)
+}
+
+fn prng_seed(mut seed: u64) -> (u64, u64) {
+    let s0 = splitmix64(&mut seed);
+    let s1 = splitmix64(&mut seed);
+    if s0 == 0 && s1 == 0 {
+        (0x5851F42D4C957F2D, 0x14057B7EF767814F)
+    } else {
+        (s0, s1)
+    }
+}
+
+/// `setseed` maps a double in [-1, 1] onto the xoroshiro128** state.
+fn prng_fseed(fseed: f64) -> (u64, u64) {
+    let seed = (((1u64 << 52) - 1) as f64) * fseed;
+    prng_seed(seed as i64 as u64)
+}
+
+fn prng_double(state: &mut (u64, u64)) -> f64 {
+    let s0 = state.0;
+    let sx = state.1 ^ s0;
+    let val = s0.wrapping_mul(5).rotate_left(7).wrapping_mul(9);
+    state.0 = s0.rotate_left(24) ^ sx ^ sx.wrapping_shl(16);
+    state.1 = sx.rotate_left(37);
+    ((val >> (64 - 52)) as f64) * (-52f64).exp2()
 }
 
 /// Format floats the way Postgres does: shortest round-trip repr, no
