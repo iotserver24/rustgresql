@@ -2645,6 +2645,22 @@ impl Parser {
                             name: "position".into(),
                             args: vec![needle, hay],
                         });
+                    } else if name == "overlay" {
+                        // overlay(base PLACING new FROM start [FOR count])
+                        let base = self.parse_expr(0)?;
+                        self.expect_keyword("placing")?;
+                        let news = self.parse_expr(0)?;
+                        self.expect_keyword("from")?;
+                        let start = self.parse_expr(0)?;
+                        let mut args = vec![base, news, start];
+                        if self.eat_keyword("for") {
+                            args.push(self.parse_expr(0)?);
+                        }
+                        self.expect_symbol(')')?;
+                        return Ok(Expr::FunctionN {
+                            name: "overlay".into(),
+                            args,
+                        });
                     } else if name == "substring" || name == "substr" {
                         // Two accepted shapes, disambiguated after the first
                         // operand: SQL-standard `substring(x FROM a [FOR b])`

@@ -1063,3 +1063,15 @@ SELECT translate('12345', '143', 'ax'),
        octet_length('a'),
        octet_length('é'),
        char_length('é');
+
+---
+
+-- starts_with and overlay
+SELECT starts_with('abc', 'ab'),
+       starts_with('abc', 'b'),
+       starts_with('', ''),
+       starts_with(NULL, 'a');
+SELECT overlay('Txxxxas' placing 'hom' from 2 for 4);
+SELECT overlay('abcdef' placing 'XX' from 3);
+SELECT overlay('abcdef' placing 'X' from 2 for 3);
+SELECT overlay('abcdef' placing 'XYZ' from 8);

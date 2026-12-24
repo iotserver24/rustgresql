@@ -6495,6 +6495,57 @@ fn eval(
                     };
                     Ok(Value::Text(taken))
                 }
+                "starts_with" => {
+                    if vals.len() != 2 {
+                        return Err("function starts_with(text, text) does not exist".into());
+                    }
+                    if vals.iter().any(|v| v == &Value::Null) {
+                        return Ok(Value::Null);
+                    }
+                    let (text, prefix) = match (&vals[0], &vals[1]) {
+                        (Value::Text(a), Value::Text(b)) => (a.as_str(), b.as_str()),
+                        (o, _) => return Err(format!("function starts_with requires text, got {o:?}")),
+                    };
+                    Ok(Value::Bool(text.starts_with(prefix)))
+                }
+                "overlay" => {
+                    if vals.iter().any(|v| v == &Value::Null) {
+                        return Ok(Value::Null);
+                    }
+                    if vals.len() < 3 {
+                        return Err("function overlay(text, text, int) does not exist".into());
+                    }
+                    let base: Vec<char> = match &vals[0] {
+                        Value::Text(s) => s.chars().collect(),
+                        o => return Err(format!("function overlay requires text, got {o:?}")),
+                    };
+                    let news: Vec<char> = match &vals[1] {
+                        Value::Text(s) => s.chars().collect(),
+                        o => return Err(format!("function overlay requires text, got {o:?}")),
+                    };
+                    let start = match &vals[2] {
+                        Value::Int(i) => *i,
+                        o => return Err(format!("function overlay start must be an integer, got {o:?}")),
+                    };
+                    if start < 1 {
+                        return Err("negative substring length not allowed".into());
+                    }
+                    let count = match vals.get(3) {
+                        Some(Value::Int(n)) => *n,
+                        Some(Value::Null) => return Ok(Value::Null),
+                        Some(_) => return Err("function overlay count must be an integer".into()),
+                        None => news.len() as i64,
+                    };
+                    if count < 0 {
+                        return Err("negative substring length not allowed".into());
+                    }
+                    let begin = (start - 1) as usize;
+                    let prefix: String = base.iter().take(begin).collect();
+                    let rest_from = begin.saturating_add(count as usize);
+                    let suffix: String = base.iter().skip(rest_from).collect();
+                    let mid: String = news.iter().collect();
+                    Ok(Value::Text(format!("{prefix}{mid}{suffix}")))
+                }
                 "translate" => {
                     if vals.len() != 3 {
                         return Err("function translate(text, text, text) does not exist".into());
