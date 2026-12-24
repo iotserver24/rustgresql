@@ -1411,6 +1411,16 @@ SELECT jsonb_strip_nulls('[null,{"b":null,"c":[null,1]}]'::jsonb, true);
 
 ---
 
+-- jsonb_pretty
+SELECT jsonb_pretty('{"z":1,"a":{"d":2,"c":[true,null,"x"]}}'::jsonb);
+SELECT jsonb_pretty('{"b":[],"a":{}}'::jsonb);
+SELECT jsonb_pretty('[]'::jsonb);
+SELECT jsonb_pretty('1'::jsonb);
+SELECT jsonb_pretty('"a\\b\"c"'::jsonb);
+SELECT jsonb_pretty(NULL::jsonb);
+
+---
+
 -- jsonb containment @> and <@
 SELECT '{"a":1,"b":2}'::jsonb @> '{"a":1}';
 SELECT '{"a":1}'::jsonb @> '{"a":1,"b":2}';

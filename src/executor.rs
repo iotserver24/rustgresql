@@ -6156,6 +6156,13 @@ fn eval(
                     let root = jparse(json_src(&v)?)?;
                     Ok(Value::Jsonb(jprint(&jstrip(root, false))))
                 }
+                "jsonb_pretty" => {
+                    if v == Value::Null {
+                        return Ok(Value::Null);
+                    }
+                    let root = jparse(json_src(&v)?)?;
+                    Ok(Value::Text(jpretty(&root, 0)))
+                }
                 "setseed" => apply_setseed(&v),
                 "upper" => Ok(match v {
                     Value::Text(s) => Value::Text(s.to_uppercase()),
@@ -10059,6 +10066,47 @@ impl<'a> JParse<'a> {
             }
             return Err("invalid jsonb object".into());
         }
+    }
+}
+
+fn jpretty(v: &JVal, indent: usize) -> String {
+    let pad = " ".repeat(indent);
+    let pad_in = " ".repeat(indent + 4);
+    match v {
+        JVal::Arr(xs) if xs.is_empty() => format!("[\n{pad}]"),
+        JVal::Arr(xs) => {
+            let body = xs
+                .iter()
+                .map(|el| match el {
+                    JVal::Arr(_) | JVal::Obj(_) => format!("{pad_in}{}", jpretty(el, indent + 4)),
+                    other => format!("{pad_in}{}", jprint(other)),
+                })
+                .collect::<Vec<_>>()
+                .join(",\n");
+            format!("[\n{body}\n{pad}]")
+        }
+        JVal::Obj(xs) if xs.is_empty() => format!("{{\n{pad}}}"),
+        JVal::Obj(xs) => {
+            let mut xs = xs.clone();
+            xs.sort_by(|a, b| a.0.cmp(&b.0));
+            let body = xs
+                .iter()
+                .map(|(k, val)| {
+                    let key = format!(
+                        "\"{}\"",
+                        k.replace('\\', "\\\\").replace('"', "\\\"")
+                    );
+                    let rendered = match val {
+                        JVal::Arr(_) | JVal::Obj(_) => jpretty(val, indent + 4),
+                        other => jprint(other),
+                    };
+                    format!("{pad_in}{key}: {rendered}")
+                })
+                .collect::<Vec<_>>()
+                .join(",\n");
+            format!("{{\n{body}\n{pad}}}")
+        }
+        other => jprint(other),
     }
 }
 
