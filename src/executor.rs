@@ -6492,6 +6492,27 @@ fn eval(
                         None => 0,
                     }))
                 }
+                "concat" => {
+                    let mut out = String::new();
+                    for v in vals {
+                        if let Some(s) = format_value(v) {
+                            out.push_str(&s);
+                        }
+                    }
+                    Ok(Value::Text(out))
+                }
+                "concat_ws" => {
+                    let sep = match vals.first() {
+                        Some(Value::Null) | None => return Ok(Value::Null),
+                        Some(v) => format_value(v.clone()).unwrap_or_default(),
+                    };
+                    let parts: Vec<String> = vals
+                        .into_iter()
+                        .skip(1)
+                        .filter_map(format_value)
+                        .collect();
+                    Ok(Value::Text(parts.join(&sep)))
+                }
                 "coalesce" => Ok(vals
                     .into_iter()
                     .find(|v| v != &Value::Null)

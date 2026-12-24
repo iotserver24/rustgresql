@@ -1098,3 +1098,10 @@ SELECT string_to_array('xx~^~yy~^~zz', '~^~', 'yy');
 SELECT array_to_string(ARRAY['a','b',NULL], ',');
 SELECT array_to_string(ARRAY['a','b',NULL], ',', '*');
 SELECT string_to_array(NULL, ',');
+
+---
+
+-- concat skips nulls; concat_ws also skips nulls but keeps the separator
+SELECT concat('a', NULL, 'b'), concat(1, 'x', 2);
+SELECT concat_ws(',', 'a', NULL, 'b'), concat_ws(',', NULL, NULL), concat_ws(NULL, 'a', 'b');
+SELECT concat_ws(' ', 'hello', 'world');
