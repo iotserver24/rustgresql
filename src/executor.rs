@@ -6636,6 +6636,69 @@ fn eval(
                     };
                     Ok(Value::Text(s.replace(&from, &to)))
                 }
+                "string_to_array" => {
+                    if vals.first() == Some(&Value::Null) || vals.get(1) == Some(&Value::Null) {
+                        return Ok(Value::Null);
+                    }
+                    let text = match vals.first() {
+                        Some(Value::Text(s)) => s.clone(),
+                        o => return Err(format!("string_to_array requires text, got {o:?}")),
+                    };
+                    let delim = match vals.get(1) {
+                        Some(Value::Text(s)) => s.clone(),
+                        o => return Err(format!("string_to_array delimiter must be text, got {o:?}")),
+                    };
+                    let null_str = match vals.get(2) {
+                        Some(Value::Text(s)) => Some(s.as_str()),
+                        Some(Value::Null) | None => None,
+                        o => return Err(format!("string_to_array null string must be text, got {o:?}")),
+                    };
+                    if delim.is_empty() {
+                        return Err("string_to_array delimiter must not be empty".into());
+                    }
+                    let items = text
+                        .split(&delim)
+                        .map(|part| {
+                            if null_str == Some(part) {
+                                Value::Null
+                            } else {
+                                Value::Text(part.to_string())
+                            }
+                        })
+                        .collect();
+                    Ok(Value::Array(items))
+                }
+                "array_to_string" => {
+                    if vals.first() == Some(&Value::Null) || vals.get(1) == Some(&Value::Null) {
+                        return Ok(Value::Null);
+                    }
+                    let items = match vals.first() {
+                        Some(Value::Array(a)) => a.clone(),
+                        o => return Err(format!("array_to_string requires an array, got {o:?}")),
+                    };
+                    let delim = match vals.get(1) {
+                        Some(Value::Text(s)) => s.clone(),
+                        o => return Err(format!("array_to_string delimiter must be text, got {o:?}")),
+                    };
+                    let null_str = match vals.get(2) {
+                        Some(Value::Text(s)) => Some(s.clone()),
+                        Some(Value::Null) | None => None,
+                        o => return Err(format!("array_to_string null string must be text, got {o:?}")),
+                    };
+                    let mut parts = Vec::new();
+                    for item in items {
+                        match item {
+                            Value::Null => {
+                                if let Some(n) = &null_str {
+                                    parts.push(n.clone());
+                                }
+                            }
+                            Value::Text(s) => parts.push(s),
+                            other => parts.push(format_value(other).unwrap_or_default()),
+                        }
+                    }
+                    Ok(Value::Text(parts.join(&delim)))
+                }
                 // split_part(string, delimiter, n) — 1-based, negative counts
                 // from the end.
                 "split_part" => {

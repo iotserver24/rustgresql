@@ -1088,3 +1088,13 @@ SELECT btrim('xyxtrimxyx', 'xy'), ltrim('xyxtrimxyx', 'xy'), rtrim('xyxtrimxyx',
 SELECT quote_ident('foo'), quote_ident('Foo'), quote_ident('foo bar'), quote_ident('a"b');
 SELECT quote_literal('a'), quote_literal('a''b'), quote_literal(NULL);
 SELECT quote_nullable('a'), quote_nullable(NULL);
+
+---
+
+-- string_to_array and array_to_string
+SELECT string_to_array('a,b,c', ',');
+SELECT string_to_array('a,,c', ',');
+SELECT string_to_array('xx~^~yy~^~zz', '~^~', 'yy');
+SELECT array_to_string(ARRAY['a','b',NULL], ',');
+SELECT array_to_string(ARRAY['a','b',NULL], ',', '*');
+SELECT string_to_array(NULL, ',');
