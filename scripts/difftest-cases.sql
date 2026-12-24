@@ -1188,3 +1188,11 @@ SELECT sign(-4), sign(0), sign(4), sign(-1.5), sign(NULL);
 SELECT sqrt(9), cbrt(8), ln(1);
 SELECT factorial(5), factorial(0);
 SELECT width_bucket(5, 0, 10, 5), width_bucket(0, 0, 10, 5), width_bucket(10, 0, 10, 5);
+
+---
+
+-- pi, degrees, radians, base-10 log, pg_typeof
+SELECT pi();
+SELECT degrees(0), radians(0), degrees(pi());
+SELECT log(100), log(10), log(1000);
+SELECT pg_typeof(1), pg_typeof(1.5), pg_typeof(true), pg_typeof(NULL);

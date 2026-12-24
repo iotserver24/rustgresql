@@ -6115,6 +6115,7 @@ fn eval(
                     "pg_backend_pid" => Ok(Value::Int(std::process::id() as i64)),
                     "getdatabaseencoding" => Ok(Value::Text("UTF8".into())),
                     "pg_numa_available" => Ok(Value::Bool(false)),
+                    "pi" => Ok(Value::Float(std::f64::consts::PI)),
                     o => Err(format!("function {o} does not exist")),
                 };
             }
@@ -6275,6 +6276,35 @@ fn eval(
                         _ => f.ln(),
                     }))
                 }
+                "degrees" | "radians" | "log" => {
+                    let f = match &v {
+                        Value::Null => return Ok(Value::Null),
+                        Value::Int(i) => *i as f64,
+                        Value::Float(f) => *f,
+                        Value::Numeric(d) => d.to_f64(),
+                        o => return Err(format!("function {name} requires a number, got {o:?}")),
+                    };
+                    if name == "log" && f <= 0.0 {
+                        return Err("cannot take logarithm of a non-positive number".into());
+                    }
+                    Ok(Value::Float(match name.as_str() {
+                        "degrees" => f.to_degrees(),
+                        "radians" => f.to_radians(),
+                        _ => f.log10(),
+                    }))
+                }
+                "pg_typeof" => Ok(Value::Text(match v {
+                    Value::Null => "unknown".into(),
+                    Value::Int(_) => "integer".into(),
+                    Value::Numeric(_) => "numeric".into(),
+                    Value::Float(_) => "double precision".into(),
+                    Value::Text(_) => "text".into(),
+                    Value::Bool(_) => "boolean".into(),
+                    Value::Uuid(_) => "uuid".into(),
+                    Value::Jsonb(_) => "jsonb".into(),
+                    Value::TimestampTz(_) => "timestamp with time zone".into(),
+                    Value::Array(_) => "array".into(),
+                })),
                 "factorial" => match v {
                     Value::Null => Ok(Value::Null),
                     Value::Int(n) if n < 0 => Err("factorial of a negative number does not exist".into()),
