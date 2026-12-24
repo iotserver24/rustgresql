@@ -909,3 +909,8 @@ SELECT getdatabaseencoding();
 CREATE TABLE own_t (own_id int);
 ALTER TABLE own_t OWNER TO postgres;
 SELECT attstorage FROM pg_attribute WHERE attname = 'own_id';
+
+---
+
+-- generate_series and ORDER BY ... USING
+SELECT g FROM generate_series(1, 4) AS s(g) ORDER BY g USING <;

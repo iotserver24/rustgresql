@@ -1,7 +1,7 @@
 // Restart rustgres in the sandbox with the fresh binary (poll-file pattern).
 import { Sandbox } from 'e2b';
 
-const sbx = await Sandbox.connect('il8h1i26odo1k4v4werel', { timeoutMs: 3_600_000 });
+const sbx = await Sandbox.connect('i9kttimyqgofwo0uijk6m', { timeoutMs: 3_600_000 });
 const script = [
   '#!/bin/bash',
   'pkill -x rustgres; sleep 0.5',

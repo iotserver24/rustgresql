@@ -11,7 +11,7 @@ Compatibility first. Optimization is the user's later job. Do not stop between s
 
 ## Where tests run
 
-All builds and suites run in e2b sandbox `il8h1i26odo1k4v4werel` (16 GB). Never compile the suite on the laptop. The local scripts copy the tree in.
+All builds and suites run in e2b sandbox `i9kttimyqgofwo0uijk6m` (16 GB). The previous sandbox `il8h1i26odo1k4v4werel` is gone. This one has PostgreSQL 18.7 from apt and a Rust toolchain. It does not yet have the PostgreSQL source tree, so the official regression suite cannot run until that tree is installed. Never compile the suite on the laptop. The local scripts copy the tree in.
 
 | Path in the sandbox | What |
 |---|---|

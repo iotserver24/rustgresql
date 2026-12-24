@@ -5,7 +5,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join, relative } from 'node:path';
 
 const cmd = process.argv[2];
-const id = process.argv[3] || 'il8h1i26odo1k4v4werel';
+const id = process.argv[3] || 'i9kttimyqgofwo0uijk6m';
 const sbx = await Sandbox.connect(id, { timeoutMs: 3_600_000 });
 
 function walk(dir, out = []) {

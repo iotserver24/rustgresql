@@ -1991,7 +1991,16 @@ impl Parser {
                 // ORDER BY accepts any expression: a column, lower(c), a
                 // positional reference, or arithmetic.
                 let col = self.parse_expr(0)?;
-                let asc = if self.eat_keyword("desc") {
+                let asc = if self.eat_keyword("using") {
+                    // ORDER BY expr USING <op>. `<` sorts ascending, `>` descending.
+                    if self.eat_symbol('>') {
+                        false
+                    } else {
+                        self.eat_symbol('<');
+                        let _ = self.eat_keyword("operator");
+                        true
+                    }
+                } else if self.eat_keyword("desc") {
                     false
                 } else {
                     self.eat_keyword("asc");
@@ -2194,12 +2203,23 @@ impl Parser {
         Ok(name)
     }
 
-    fn parse_from_item(&mut self) -> Result<FromItem, String> {
-        let mut left = if self.eat_symbol('(') {
-            let item = self.parse_from_paren_item()?;
-            item
-        } else {
-            let name = self.parse_table_name()?;
+    /// A FROM entry that is either a table or `generate_series(start, stop [, step])`
+    /// with constant integer bounds, expanded to a VALUES list.
+    fn parse_rel_or_series(&mut self) -> Result<FromItem, String> {
+        let name = self.parse_table_name()?;
+        if name == "generate_series" && self.peek() == Token::Symbol('(') {
+            self.next();
+            let mut args = Vec::new();
+            if self.peek() != Token::Symbol(')') {
+                loop {
+                    args.push(self.parse_expr(0)?);
+                    if self.eat_symbol(',') {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            self.expect_symbol(')')?;
             let alias = if self.eat_keyword("as") {
                 Some(self.parse_ident()?)
             } else if matches!(self.peek(), Token::Ident(s) if !is_reserved(&s)) {
@@ -2207,22 +2227,66 @@ impl Parser {
             } else {
                 None
             };
-            FromItem::Table(name, alias)
+            // AS alias(column) names the output column.
+            let mut col_override: Option<String> = None;
+            if self.eat_symbol('(') {
+                col_override = Some(self.parse_ident()?);
+                self.expect_symbol(')')?;
+            }
+            let lit = |e: &Expr| -> Result<i64, String> {
+                match e {
+                    Expr::Literal(Value::Int(n)) => Ok(*n),
+                    _ => Err("generate_series bounds must be integer constants".into()),
+                }
+            };
+            let start = lit(args.first().ok_or("generate_series needs a start")?)?;
+            let stop = lit(args.get(1).ok_or("generate_series needs a stop")?)?;
+            let step = match args.get(2) {
+                Some(e) => lit(e)?,
+                None => 1,
+            };
+            if step == 0 {
+                return Err("generate_series step must not be zero".into());
+            }
+            let mut rows = Vec::new();
+            let mut n = start;
+            let mut guard = 0;
+            while if step > 0 { n <= stop } else { n >= stop } {
+                rows.push(vec![Expr::Literal(Value::Int(n))]);
+                n = n.saturating_add(step);
+                guard += 1;
+                if guard > 100_000 {
+                    return Err("generate_series result is too large".into());
+                }
+            }
+            let col = col_override
+                .or_else(|| alias.clone())
+                .unwrap_or_else(|| "generate_series".into());
+            return Ok(FromItem::Values(rows, alias, vec![col]));
+        }
+        let alias = if self.eat_keyword("as") {
+            Some(self.parse_ident()?)
+        } else if matches!(self.peek(), Token::Ident(s) if !is_reserved(&s)) {
+            Some(self.parse_ident()?)
+        } else {
+            None
+        };
+        Ok(FromItem::Table(name, alias))
+    }
+
+    fn parse_from_item(&mut self) -> Result<FromItem, String> {
+        let mut left = if self.eat_symbol('(') {
+            let item = self.parse_from_paren_item()?;
+            item
+        } else {
+            self.parse_rel_or_series()?
         };
         // Old-style comma join: `FROM a, b` is an INNER JOIN with ON true.
         while self.eat_symbol(',') {
             let right = if self.eat_symbol('(') {
                 self.parse_from_paren_item()?
             } else {
-                let name = self.parse_table_name()?;
-                let alias = if self.eat_keyword("as") {
-                    Some(self.parse_ident()?)
-                } else if matches!(self.peek(), Token::Ident(s) if !is_reserved(&s)) {
-                    Some(self.parse_ident()?)
-                } else {
-                    None
-                };
-                FromItem::Table(name, alias)
+                self.parse_rel_or_series()?
             };
             left = FromItem::Join {
                 left: Box::new(left),
@@ -2266,15 +2330,7 @@ impl Parser {
                 let inner = self.parse_from_paren_item()?;
                 inner
             } else {
-                let name = self.parse_table_name()?;
-                let alias = if self.eat_keyword("as") {
-                    Some(self.parse_ident()?)
-                } else if matches!(self.peek(), Token::Ident(s) if !is_reserved(&s)) {
-                    Some(self.parse_ident()?)
-                } else {
-                    None
-                };
-                FromItem::Table(name, alias)
+                self.parse_rel_or_series()?
             };
             self.expect_keyword("on")?;
             let on = self.parse_expr(0)?;

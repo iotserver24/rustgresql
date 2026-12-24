@@ -3,7 +3,7 @@
 // commands.run for slow work).
 import { Sandbox } from 'e2b';
 
-const sbx = await Sandbox.connect('il8h1i26odo1k4v4werel', { timeoutMs: 3_600_000 });
+const sbx = await Sandbox.connect('i9kttimyqgofwo0uijk6m', { timeoutMs: 3_600_000 });
 
 const script = [
   '#!/bin/bash',
@@ -20,7 +20,7 @@ const script = [
   'cd rustgres && nohup ./target/release/rustgres 5433 > /tmp/rg.log 2>&1 &',
   'sleep 1',
   'cd /home/user',
-  'node /home/user/rustgres/scripts/idxbench.mjs il8h1i26odo1k4v4werel > /home/user/idx.result 2>&1 || node /home/user/idxbench.mjs > /home/user/idx.result 2>&1 || true',
+  'node /home/user/rustgres/scripts/idxbench.mjs i9kttimyqgofwo0uijk6m > /home/user/idx.result 2>&1 || node /home/user/idxbench.mjs > /home/user/idx.result 2>&1 || true',
   'grep -E "_MS=|_ERRS=|RSS" /home/user/idx.result 2>/dev/null || cat /home/user/idx.result 2>/dev/null | tail -20',
   'echo VERIFY_DONE',
 ].join('\n');
