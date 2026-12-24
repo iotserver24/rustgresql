@@ -69,9 +69,14 @@ fi
 if [ "$#" -gt 0 ]; then
   TESTS="$*"
 else
+  # test_setup must run first: it creates the fixture tables the rest read.
   TESTS=$(grep -v '^#' "$REGRESSDIR/parallel_schedule" \
           | tr ' ' '\n' | grep -E '^[a-z0-9_]+$' | awk '!seen[$0]++')
+  case " $TESTS " in
+    *" test_setup "*) TESTS="test_setup $(echo "$TESTS" | tr ' ' '\n' | grep -v '^test_setup$' | paste -sd' ' -)";;
+  esac
 fi
+: > "$WORK/fixtures.txt"
 
 PASS=0; FAIL=0; BLOCKED=0; TIMEOUT=0; TOTAL=0; SERVEDEAD=0
 : > "$WORK/failures.txt"
@@ -87,17 +92,29 @@ for t in $TESTS; do
   src="$REGRESSDIR/sql/$t.sql"
   [ -f "$src" ] || continue
   TOTAL=$((TOTAL+1))
-  # Every group starts from a clean schema: one group's leftovers must not
-  # change another group's result.
-  "$PGBIN/psql" -X -q "$CONN" -v ON_ERROR_STOP=0 \
-    -c "DO \$\$ DECLARE r record; BEGIN FOR r IN SELECT tablename FROM pg_tables WHERE schemaname='public' LOOP EXECUTE 'DROP TABLE IF EXISTS \"'||r.tablename||'\" CASCADE'; END LOOP; END \$\$;" \
-    >/dev/null 2>&1
+  # pg_regress runs every group in one database and leaves test_setup.sql's
+  # fixture tables (tenk1, onek, ...) in place, because most groups read them.
+  # A blanket drop would delete those and make unrelated groups fail on a
+  # missing relation, so only tables the group itself created are removed.
+  if [ -s "$WORK/fixtures.txt" ]; then
+    keep=$(sed "s/.*/'&'/" "$WORK/fixtures.txt" | paste -sd, -)
+    "$PGBIN/psql" -X -q "$CONN" -v ON_ERROR_STOP=0 \
+      -c "DO \$\$ DECLARE r record; BEGIN FOR r IN SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename NOT IN ($keep) LOOP EXECUTE 'DROP TABLE IF EXISTS \"'||r.tablename||'\" CASCADE'; END LOOP; END \$\$;" \
+      >/dev/null 2>&1
+  fi
   out="$WORK/results/$t.out"
   mkdir -p "$WORK/results"
   # pg_regress feeds the script through psql with these exact flags.
   timeout -k 5s 60s "$PGBIN/psql" -X -a -q "$CONN" -v ON_ERROR_STOP=0 \
     -f "$src" > "$out" 2>&1
   rc=$?
+  # The fixture tables test_setup.sql leaves behind are what later groups
+  # read; capture the list once so the per-group reset can preserve them.
+  if [ "$t" = "test_setup" ] && [ ! -s "$WORK/fixtures.txt" ]; then
+    "$PGBIN/psql" -X -q -A -t "$CONN" \
+      -c "SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY 1" \
+      > "$WORK/fixtures.txt" 2>/dev/null
+  fi
   if [ $rc -eq 124 ] || [ $rc -eq 137 ]; then
     echo "TIMEOUT $t"
     echo "TIMEOUT $t" >> "$WORK/failures.txt"
@@ -112,9 +129,12 @@ for t in $TESTS; do
   if grep -qE 'connection to server|could not connect|server closed the connection|terminating connection' "$out" \
      || ! pgrep -x rustgres >/dev/null 2>&1; then
     if start_server; then
-      "$PGBIN/psql" -X -q "$CONN" -v ON_ERROR_STOP=0 \
-        -c "DO \$\$ DECLARE r record; BEGIN FOR r IN SELECT tablename FROM pg_tables WHERE schemaname='public' LOOP EXECUTE 'DROP TABLE IF EXISTS \"'||r.tablename||'\" CASCADE'; END LOOP; END \$\$;" \
-        >/dev/null 2>&1
+      # After a restart the fixture tables are gone with the data directory,
+      # so re-run test_setup first when this is any other group.
+      if [ "$t" != "test_setup" ] && [ -f "$REGRESSDIR/sql/test_setup.sql" ]; then
+        timeout -k 5s 120s "$PGBIN/psql" -X -a -q "$CONN" -v ON_ERROR_STOP=0 \
+          -f "$REGRESSDIR/sql/test_setup.sql" >/dev/null 2>&1
+      fi
       timeout -k 5s 60s "$PGBIN/psql" -X -a -q "$CONN" -v ON_ERROR_STOP=0 \
         -f "$src" > "$out" 2>&1
       rc=$?

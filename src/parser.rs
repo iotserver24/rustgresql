@@ -2642,6 +2642,17 @@ impl Parser {
                 let e = self.parse_expr(5)?;
                 Expr::Function { name: "bitnot".into(), arg: Box::new(e) }
             }
+            // Unary plus is a no-op on numbers and an identity function on
+            // any other operand, as in PostgreSQL.
+            Token::Symbol('+') => {
+                let e = self.parse_expr(9)?;
+                match e {
+                    Expr::Literal(Value::Int(_))
+                    | Expr::Literal(Value::Float(_))
+                    | Expr::Literal(Value::Numeric(_)) => e,
+                    other => other,
+                }
+            }
             Token::Symbol('-') => {
                 let e = self.parse_expr(9)?;
                 match e {
