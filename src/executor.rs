@@ -6690,6 +6690,32 @@ fn eval(
                     };
                     Ok(Value::Text(s.repeat(n)))
                 }
+                "regexp_replace" => {
+                    if vals.iter().take(3).any(|v| matches!(v, Value::Null)) || vals.len() < 3 {
+                        return Ok(Value::Null);
+                    }
+                    if vals.get(3).is_some_and(|v| matches!(v, Value::Null)) {
+                        return Ok(Value::Null);
+                    }
+                    let text = match &vals[0] {
+                        Value::Text(s) => s.clone(),
+                        other => format_value(other.clone()).unwrap_or_default(),
+                    };
+                    let pat = match &vals[1] {
+                        Value::Text(s) => s.clone(),
+                        other => format_value(other.clone()).unwrap_or_default(),
+                    };
+                    let repl = match &vals[2] {
+                        Value::Text(s) => s.clone(),
+                        other => format_value(other.clone()).unwrap_or_default(),
+                    };
+                    let flags = match vals.get(3) {
+                        Some(Value::Text(s)) => s.clone(),
+                        Some(other) => format_value(other.clone()).unwrap_or_default(),
+                        None => String::new(),
+                    };
+                    Ok(Value::Text(regexp_replace(&text, &pat, &repl, &flags)?))
+                }
                 // replace(string, from, to)
                 "replace" => {
                     let (s, from, to) = match (vals.first(), vals.get(1), vals.get(2)) {
@@ -7933,6 +7959,162 @@ fn similar_ends(pat: &SimilarPat, text: &[char], i: usize) -> Vec<usize> {
             all.dedup();
             all
         }
+    }
+}
+
+fn regexp_replace(text: &str, pat: &str, repl: &str, flags: &str) -> Result<String, String> {
+    let mut global = false;
+    let mut ci = false;
+    for c in flags.chars() {
+        match c {
+            'g' => global = true,
+            'i' => ci = true,
+            other => return Err(format!("invalid regexp_replace flag '{other}'")),
+        }
+    }
+    if pat.chars().any(|c| matches!(c, '(' | ')' | '{' | '}')) {
+        return Err("regexp_replace does not support groups or counted repeats".into());
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    loop {
+        let found = find_regex(&chars[i..], pat, ci)?;
+        let Some((s, e)) = found else {
+            out.extend(chars[i..].iter());
+            break;
+        };
+        out.extend(chars[i..i + s].iter());
+        out.push_str(repl);
+        let next = if e == s { i + s + 1 } else { i + e };
+        i = next.min(chars.len());
+        if !global || i >= chars.len() {
+            out.extend(chars[i..].iter());
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Leftmost-longest match of the supported pattern subset. Indices are in
+/// `text`.
+fn find_regex(text: &[char], pat: &str, ci: bool) -> Result<Option<(usize, usize)>, String> {
+    let mut best: Option<(usize, usize)> = None;
+    for start in 0..=text.len() {
+        let mut longest: Option<usize> = None;
+        for alt in split_alternation(pat) {
+            let p: Vec<char> = alt.chars().collect();
+            let (body, from) = if p.first() == Some(&'^') {
+                if start != 0 {
+                    continue;
+                }
+                (&p[1..], 0)
+            } else {
+                (p.as_slice(), start)
+            };
+            if let Some(end) = match_end(body, text, 0, from, ci) {
+                if body.last() == Some(&'$') && end != text.len() {
+                    continue;
+                }
+                // '$' is consumed inside match_end.
+                if longest.is_none_or(|e| end > e) {
+                    longest = Some(end);
+                }
+            }
+        }
+        if let Some(end) = longest {
+            best = Some((start, end));
+            break;
+        }
+    }
+    Ok(best)
+}
+
+fn match_end(p: &[char], t: &[char], pi: usize, ti: usize, ci: bool) -> Option<usize> {
+    if pi >= p.len() {
+        return Some(ti);
+    }
+    if p[pi] == '$' && pi + 1 == p.len() {
+        return if ti == t.len() { Some(ti) } else { None };
+    }
+    if ti > t.len() {
+        return None;
+    }
+    let (matches_one, atom_len) = if ti < t.len() {
+        atom_match(p, pi, t[ti], ci)
+    } else {
+        (false, atom_len_only(p, pi))
+    };
+    let quant = p.get(pi + atom_len).copied();
+    match quant {
+        Some('*') | Some('+') => {
+            let min = if quant == Some('+') { 1 } else { 0 };
+            let mut n = 0usize;
+            let mut i = ti;
+            while i < t.len() && atom_match(p, pi, t[i], ci).0 {
+                i += 1;
+                n += 1;
+            }
+            if n < min {
+                return None;
+            }
+            let mut k = n;
+            loop {
+                if let Some(end) = match_end(p, t, pi + atom_len + 1, ti + k, ci) {
+                    return Some(end);
+                }
+                if k == min {
+                    return None;
+                }
+                k -= 1;
+            }
+        }
+        Some('?') => {
+            if matches_one {
+                if let Some(end) = match_end(p, t, pi + atom_len + 1, ti + 1, ci) {
+                    return Some(end);
+                }
+            }
+            match_end(p, t, pi + atom_len + 1, ti, ci)
+        }
+        _ => {
+            if matches_one {
+                match_end(p, t, pi + atom_len, ti + 1, ci)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn atom_len_only(p: &[char], pi: usize) -> usize {
+    match p.get(pi) {
+        Some('\\') if pi + 1 < p.len() => 2,
+        Some('[') => {
+            let mut end = pi + 1;
+            while end < p.len() && p[end] != ']' {
+                end += 1;
+            }
+            end - pi + 1
+        }
+        _ => 1,
+    }
+}
+
+fn atom_match(p: &[char], pi: usize, ch: char, ci: bool) -> (bool, usize) {
+    let eq = |a: char, b: char| if ci { a.eq_ignore_ascii_case(&b) } else { a == b };
+    match p[pi] {
+        '.' => (true, 1),
+        '\\' if pi + 1 < p.len() => (eq(ch, p[pi + 1]), 2),
+        '[' => {
+            let mut end = pi + 1;
+            while end < p.len() && p[end] != ']' {
+                end += 1;
+            }
+            let class = &p[pi + 1..end.min(p.len())];
+            (class_contains(class, ch), end - pi + 1)
+        }
+        c => (eq(ch, c), 1),
     }
 }
 

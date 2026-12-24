@@ -1157,3 +1157,15 @@ SELECT 'a%b' LIKE 'a!%b' ESCAPE '!',
        NULL LIKE 'a' ESCAPE '!',
        'a' LIKE 'a' ESCAPE NULL;
 SELECT 'a' LIKE 'a' ESCAPE '!!';
+
+---
+
+-- regexp_replace: first match, global, case-insensitive, classes
+SELECT regexp_replace('foo bar foo', 'foo', 'X');
+SELECT regexp_replace('foo bar foo', 'foo', 'X', 'g');
+SELECT regexp_replace('abc123def456', '[0-9]+', '#', 'g');
+SELECT regexp_replace('AbC', 'b', 'x', 'i');
+SELECT regexp_replace('abc', 'x', 'y');
+SELECT regexp_replace(NULL, 'a', 'b');
+SELECT regexp_replace('a.b', 'a.b', 'Z');
+SELECT regexp_replace('axb', '^a.*b$', 'Z');
