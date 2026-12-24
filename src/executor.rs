@@ -7661,6 +7661,9 @@ fn eval(
                     return regex_op(l, r, *negated);
                 }
                 BinOp::Concat => {
+                    if matches!(l, Value::Jsonb(_)) || matches!(r, Value::Jsonb(_)) {
+                        return json_concat(&l, &r);
+                    }
                     if l == Value::Null || r == Value::Null {
                         return Ok(Value::Null);
                     }
@@ -7702,10 +7705,17 @@ fn eval(
                     let (hay, needle) = if *reversed { (&r, &l) } else { (&l, &r) };
                     Ok(Value::Bool(json_contains_val(hay, needle)?))
                 }
-                BinOp::Add | BinOp::Sub => match date_shift(&l, &r, *op) {
-                    Some(v) => v,
-                    None => arith(l, r, *op),
-                },
+                BinOp::Add | BinOp::Sub => {
+                    if *op == BinOp::Sub {
+                        if let Some(v) = json_delete(&l, &r) {
+                            return v;
+                        }
+                    }
+                    match date_shift(&l, &r, *op) {
+                        Some(v) => v,
+                        None => arith(l, r, *op),
+                    }
+                }
                 BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow => arith(l, r, *op),
                 BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
                     if l == Value::Null || r == Value::Null {
@@ -9578,6 +9588,231 @@ fn json_path_elems(path: &str) -> Result<Vec<String>, String> {
         .split(',')
         .map(|p| p.trim().trim_matches('"').to_string())
         .collect())
+}
+
+enum JVal {
+    Null,
+    Bool(bool),
+    Num(String),
+    Str(String),
+    Arr(Vec<JVal>),
+    Obj(Vec<(String, JVal)>),
+}
+
+fn json_src(v: &Value) -> Result<&str, String> {
+    match v {
+        Value::Null => Err("null".into()),
+        Value::Jsonb(s) | Value::Text(s) => Ok(s.as_str()),
+        o => Err(format!("expected jsonb, got {o:?}")),
+    }
+}
+
+fn json_concat(left: &Value, right: &Value) -> Result<Value, String> {
+    if *left == Value::Null || *right == Value::Null {
+        return Ok(Value::Null);
+    }
+    let a = jparse(json_src(left)?)?;
+    let b = jparse(json_src(right)?)?;
+    let out = match (a, b) {
+        (JVal::Obj(mut xs), JVal::Obj(ys)) => {
+            for (k, v) in ys {
+                if let Some(slot) = xs.iter_mut().find(|(ek, _)| ek == &k) {
+                    slot.1 = v;
+                } else {
+                    xs.push((k, v));
+                }
+            }
+            JVal::Obj(xs)
+        }
+        (JVal::Arr(mut xs), JVal::Arr(ys)) => {
+            xs.extend(ys);
+            JVal::Arr(xs)
+        }
+        (JVal::Arr(mut xs), other) => {
+            xs.push(other);
+            JVal::Arr(xs)
+        }
+        (other, JVal::Arr(mut ys)) => {
+            ys.insert(0, other);
+            JVal::Arr(ys)
+        }
+        _ => return Err("invalid concatenation of jsonb values".into()),
+    };
+    Ok(Value::Jsonb(jprint(&out)))
+}
+
+fn json_delete(left: &Value, right: &Value) -> Option<Result<Value, String>> {
+    let Value::Jsonb(s) = left else {
+        return None;
+    };
+    if *right == Value::Null {
+        return Some(Ok(Value::Null));
+    }
+    let parsed = match jparse(s) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    match (parsed, right) {
+        (JVal::Obj(xs), Value::Text(k)) => {
+            let xs: Vec<_> = xs.into_iter().filter(|(ek, _)| ek != k).collect();
+            Some(Ok(Value::Jsonb(jprint(&JVal::Obj(xs)))))
+        }
+        (JVal::Arr(mut xs), Value::Int(i)) if *i >= 0 => {
+            let i = *i as usize;
+            if i < xs.len() {
+                xs.remove(i);
+            }
+            Some(Ok(Value::Jsonb(jprint(&JVal::Arr(xs)))))
+        }
+        _ => None,
+    }
+}
+
+struct JParse<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+fn jparse(s: &str) -> Result<JVal, String> {
+    let mut p = JParse { b: s.as_bytes(), i: 0 };
+    let v = p.val()?;
+    p.skip();
+    if p.i != p.b.len() {
+        return Err("invalid jsonb value".into());
+    }
+    Ok(v)
+}
+
+impl<'a> JParse<'a> {
+    fn skip(&mut self) {
+        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
+            self.i += 1;
+        }
+    }
+    fn val(&mut self) -> Result<JVal, String> {
+        self.skip();
+        if self.i >= self.b.len() {
+            return Err("invalid jsonb value".into());
+        }
+        match self.b[self.i] {
+            b'n' => self.lit("null", JVal::Null),
+            b't' => self.lit("true", JVal::Bool(true)),
+            b'f' => self.lit("false", JVal::Bool(false)),
+            b'"' => Ok(JVal::Str(self.string()?)),
+            b'{' => self.obj(),
+            b'[' => self.arr(),
+            b'-' | b'0'..=b'9' => self.num(),
+            _ => Err("invalid jsonb value".into()),
+        }
+    }
+    fn lit(&mut self, s: &str, v: JVal) -> Result<JVal, String> {
+        let end = self.i + s.len();
+        if self.b.get(self.i..end).map(|x| x == s.as_bytes()).unwrap_or(false) {
+            self.i = end;
+            Ok(v)
+        } else {
+            Err("invalid jsonb value".into())
+        }
+    }
+    fn string(&mut self) -> Result<String, String> {
+        let start = self.i;
+        let end = json_value_end(self.b, start)?;
+        self.i = end;
+        json_unescape(&self.text()[start..end])
+    }
+    fn text(&self) -> &str {
+        std::str::from_utf8(self.b).unwrap_or("")
+    }
+    fn num(&mut self) -> Result<JVal, String> {
+        let start = self.i;
+        if self.b[self.i] == b'-' {
+            self.i += 1;
+        }
+        while self.i < self.b.len() && matches!(self.b[self.i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') {
+            self.i += 1;
+        }
+        let s = self.text()[start..self.i].to_string();
+        if s == "-" {
+            return Err("invalid jsonb number".into());
+        }
+        Ok(JVal::Num(s))
+    }
+    fn arr(&mut self) -> Result<JVal, String> {
+        self.i += 1;
+        let mut xs = Vec::new();
+        self.skip();
+        if self.i < self.b.len() && self.b[self.i] == b']' {
+            self.i += 1;
+            return Ok(JVal::Arr(xs));
+        }
+        loop {
+            xs.push(self.val()?);
+            self.skip();
+            if self.i < self.b.len() && self.b[self.i] == b',' {
+                self.i += 1;
+                continue;
+            }
+            if self.i < self.b.len() && self.b[self.i] == b']' {
+                self.i += 1;
+                return Ok(JVal::Arr(xs));
+            }
+            return Err("invalid jsonb array".into());
+        }
+    }
+    fn obj(&mut self) -> Result<JVal, String> {
+        self.i += 1;
+        let mut xs = Vec::new();
+        self.skip();
+        if self.i < self.b.len() && self.b[self.i] == b'}' {
+            self.i += 1;
+            return Ok(JVal::Obj(xs));
+        }
+        loop {
+            self.skip();
+            if self.i >= self.b.len() || self.b[self.i] != b'"' {
+                return Err("invalid jsonb object".into());
+            }
+            let k = self.string()?;
+            self.skip();
+            if self.i >= self.b.len() || self.b[self.i] != b':' {
+                return Err("invalid jsonb object".into());
+            }
+            self.i += 1;
+            xs.push((k, self.val()?));
+            self.skip();
+            if self.i < self.b.len() && self.b[self.i] == b',' {
+                self.i += 1;
+                continue;
+            }
+            if self.i < self.b.len() && self.b[self.i] == b'}' {
+                self.i += 1;
+                return Ok(JVal::Obj(xs));
+            }
+            return Err("invalid jsonb object".into());
+        }
+    }
+}
+
+fn jprint(v: &JVal) -> String {
+    match v {
+        JVal::Null => "null".into(),
+        JVal::Bool(true) => "true".into(),
+        JVal::Bool(false) => "false".into(),
+        JVal::Num(s) => s.clone(),
+        JVal::Str(s) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
+        JVal::Arr(xs) => {
+            let body = xs.iter().map(jprint).collect::<Vec<_>>().join(", ");
+            format!("[{body}]")
+        }
+        JVal::Obj(xs) => {
+            let body = xs
+                .iter()
+                .map(|(k, v)| format!("\"{}\": {}", k.replace('\\', "\\\\").replace('"', "\\\""), jprint(v)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{{{body}}}")
+        }
+    }
 }
 
 fn json_exists(left: &Value, right: &Value, any: bool, all: bool) -> Result<Value, String> {

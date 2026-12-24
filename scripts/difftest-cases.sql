@@ -1362,6 +1362,20 @@ SELECT '["x"]'::jsonb ?| ARRAY['x','y'];
 
 ---
 
+-- jsonb concatenation and deletion
+SELECT '{"a":1}'::jsonb || '{"b":2}'::jsonb;
+SELECT '{"a":1,"c":3}'::jsonb || '{"a":9}'::jsonb;
+SELECT '[1]'::jsonb || '[2,3]'::jsonb;
+SELECT '[1]'::jsonb || '2'::jsonb;
+SELECT '1'::jsonb || '[2]'::jsonb;
+SELECT '{"a":1,"b":2}'::jsonb - 'a';
+SELECT '{"a":1}'::jsonb - 'z';
+SELECT '[10,20,30]'::jsonb - 1;
+SELECT '[10,20,30]'::jsonb - 0;
+SELECT '[10,20,30]'::jsonb - 5;
+
+---
+
 -- jsonb containment @> and <@
 SELECT '{"a":1,"b":2}'::jsonb @> '{"a":1}';
 SELECT '{"a":1}'::jsonb @> '{"a":1,"b":2}';
