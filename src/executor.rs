@@ -6180,6 +6180,10 @@ fn eval(
                     };
                     jsonb_object_pairs(items)
                 }
+                "num_nulls" | "num_nonnulls" => {
+                    let nulls = if v == Value::Null { 1 } else { 0 };
+                    Ok(Value::Int(if name == "num_nulls" { nulls } else { 1 - nulls }))
+                }
                 "setseed" => apply_setseed(&v),
                 "upper" => Ok(match v {
                     Value::Text(s) => Value::Text(s.to_uppercase()),
@@ -7693,6 +7697,15 @@ fn eval(
                         let newv = jparse(json_src(&vals[2])?)?;
                         Ok(Value::Jsonb(jprint(&jset(root, &path, newv, create))))
                     }
+                }
+                "num_nulls" | "num_nonnulls" => {
+                    let nulls = vals.iter().filter(|v| matches!(v, Value::Null)).count() as i64;
+                    let n = if name == "num_nulls" {
+                        nulls
+                    } else {
+                        vals.len() as i64 - nulls
+                    };
+                    Ok(Value::Int(n))
                 }
                 "jsonb_insert" => {
                     if vals.len() < 3 || vals.len() > 4 {

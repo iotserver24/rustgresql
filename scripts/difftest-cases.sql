@@ -1411,6 +1411,17 @@ SELECT jsonb_set_lax('{"a":1}'::jsonb, '{a}', NULL, true, 'raise_exception');
 
 ---
 
+-- num_nulls and num_nonnulls
+SELECT num_nulls(1, NULL, 2, NULL);
+SELECT num_nonnulls(1, NULL, 2);
+SELECT num_nulls(NULL);
+SELECT num_nonnulls('a', NULL, 'b');
+SELECT num_nulls(NULL, NULL);
+SELECT num_nulls();
+SELECT num_nonnulls();
+
+---
+
 -- jsonb_build_object and jsonb_build_array
 SELECT jsonb_build_object('a', 1, 'b', 2);
 SELECT jsonb_build_object('a', NULL);
