@@ -870,6 +870,7 @@ impl Parser {
             "serial" | "serial4" => DataType::Int,
             "bigserial" | "serial8" => DataType::BigInt,
             "macaddr" | "macaddr8" => DataType::Macaddr,
+            "point" => DataType::Point,
             "inet" | "cidr" | "bit" | "varbit"
             | "bit varying" | "money" | "point" | "line" | "lseg" | "box"
             | "path" | "polygon" | "circle" | "pg_lsn" | "tsvector" | "tsquery"
@@ -1941,6 +1942,16 @@ impl Parser {
         }
         let mut items = Vec::new();        loop {
             if self.eat_symbol('*') {
+                items.push(SelectItem::Wildcard);
+            } else if matches!(self.peek(), Token::Ident(_))
+                && self.peek_nth(1) == Token::Symbol('.')
+                && self.peek_nth(2) == Token::Symbol('*')
+            {
+                // SELECT alias.* — every column of that range. One-table
+                // queries project the same columns as SELECT *.
+                self.next();
+                self.next();
+                self.next();
                 items.push(SelectItem::Wildcard);
             } else {
                 let expr = self.parse_expr(0)?;

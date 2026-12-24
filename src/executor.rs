@@ -7347,6 +7347,35 @@ pub fn cmp_values(a: Value, b: Value) -> std::cmp::Ordering {
 }
 
 /// Canonical PostgreSQL macaddr text: six lowercase octets separated by colons.
+/// Canonical point text. PostgreSQL prints integral coordinates without a decimal.
+fn canonical_point(s: &str) -> Result<String, String> {
+    let t = s.trim();
+    if !t.starts_with('(') || !t.ends_with(')') || t.len() < 5 {
+        return Err(format!("invalid input syntax for type point: \"{s}\""));
+    }
+    let inner = t[1..t.len() - 1].trim();
+    let parts: Vec<&str> = if inner.contains(',') {
+        inner.split(',').map(str::trim).filter(|p| !p.is_empty()).collect()
+    } else {
+        inner.split_whitespace().collect()
+    };
+    if parts.len() != 2 {
+        return Err(format!("invalid input syntax for type point: \"{s}\""));
+    }
+    let fmt = |p: &str| -> Result<String, String> {
+        let n: f64 = p.parse().map_err(|_| format!("invalid input syntax for type point: \"{s}\""))?;
+        if !n.is_finite() {
+            return Err(format!("invalid input syntax for type point: \"{s}\""));
+        }
+        if n.fract() == 0.0 && n.abs() < 1e15 {
+            Ok(format!("{}", n as i64))
+        } else {
+            Ok(format_float(n))
+        }
+    };
+    Ok(format!("({},{})", fmt(parts[0])?, fmt(parts[1])?))
+}
+
 fn canonical_macaddr(s: &str) -> Result<String, String> {
     let hex: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
     let grouped = s.chars().filter(|c| *c == ':' || *c == '-' || *c == '.').count();
@@ -7378,6 +7407,7 @@ fn coerce(v: Value, ty: &DataType) -> Result<Value, String> {
         (Value::Int(i), DataType::BigInt) => Value::Int(i),
         (Value::Text(s), DataType::Text) => Value::Text(s),
         (Value::Text(s), DataType::Macaddr) => Value::Text(canonical_macaddr(&s)?),
+        (Value::Text(s), DataType::Point) => Value::Text(canonical_point(&s)?),
         (Value::Int(i), DataType::Text) => Value::Text(i.to_string()),
         (Value::Float(f), DataType::Text) => Value::Text(format_float(f)),
         (Value::Bool(b), DataType::Text) => Value::Text(b.to_string()),

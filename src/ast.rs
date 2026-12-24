@@ -15,6 +15,8 @@ pub enum DataType {
     Numeric,
     /// MAC address, stored in canonical `08:00:2b:01:02:03` form.
     Macaddr,
+    /// Geometric point, stored as `(x,y)`.
+    Point,
     /// Array of another type: `int[]`, `text[]`, ...
     Array(Box<DataType>),
 }
@@ -33,6 +35,7 @@ impl DataType {
             DataType::TimestampTz => "timestamptz",
             DataType::Numeric => "numeric",
             DataType::Macaddr => "macaddr",
+            DataType::Point => "point",
             DataType::Array(_) => "array",
         }
     }

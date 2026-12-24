@@ -926,3 +926,12 @@ INSERT INTO mac_t VALUES (8, '0800:2b01:0203');
 SELECT a, b FROM mac_t ORDER BY a;
 SELECT trunc(b) FROM mac_t WHERE a = 1;
 SELECT b < '08:00:2b:01:02:04' FROM mac_t WHERE a = 1;
+
+---
+
+-- point input and SELECT alias.*
+CREATE TABLE pt (f1 point);
+INSERT INTO pt VALUES ('(10.0, 10.0)');
+INSERT INTO pt VALUES ('(1,2)');
+INSERT INTO pt VALUES ('asdf');
+SELECT p.* FROM pt p;

@@ -395,7 +395,7 @@ impl Storage {
                             Value::Text(match cty {
                                 DataType::Int | DataType::BigInt | DataType::Real
                                 | DataType::Double | DataType::Bool | DataType::Numeric
-                                | DataType::Macaddr => "p".into(),
+                                | DataType::Macaddr | DataType::Point => "p".into(),
                                 _ => "x".into(),
                             }),
                         ]);
@@ -610,6 +610,7 @@ fn type_oid(ty: &DataType) -> i64 {
         DataType::Jsonb => 3802,
         DataType::TimestampTz => 1184,
         DataType::Macaddr => 829,
+        DataType::Point => 600,
         DataType::Array(inner) => match &**inner {
             DataType::Bool => 1000,
             DataType::Int => 1007,
@@ -622,6 +623,7 @@ fn type_oid(ty: &DataType) -> i64 {
             DataType::Jsonb => 3807,
             DataType::TimestampTz => 1185,
             DataType::Macaddr => 1040,
+            DataType::Point => 1017,
             DataType::Array(_) => 1007,
         },
     }
@@ -643,6 +645,7 @@ fn pg_type_names(ty: &DataType) -> (String, String, Option<i64>) {
             ("timestamp with time zone".into(), "timestamptz".into(), None)
         }
         DataType::Macaddr => ("macaddr".into(), "macaddr".into(), None),
+        DataType::Point => ("point".into(), "point".into(), None),
         // PostgreSQL reports ARRAY in data_type and the element name with a
         // leading underscore in udt_name.
         DataType::Array(inner) => {

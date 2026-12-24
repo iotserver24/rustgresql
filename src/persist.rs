@@ -50,6 +50,7 @@ fn type_name(t: &DataType) -> String {
         DataType::TimestampTz => "timestamptz".into(),
         DataType::Numeric => "numeric".into(),
         DataType::Macaddr => "macaddr".into(),
+        DataType::Point => "point".into(),
         DataType::Array(inner) => format!("{}[]", type_name(inner)),
     }
 }
