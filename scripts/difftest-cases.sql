@@ -1399,6 +1399,18 @@ SELECT jsonb_insert('{"a":1}'::jsonb, '{a}', '9');
 
 ---
 
+-- jsonb_set_lax
+SELECT jsonb_set_lax('{"a":1}'::jsonb, '{a}', NULL);
+SELECT jsonb_set_lax('{"a":1}'::jsonb, '{a}', NULL, true, 'delete_key');
+SELECT jsonb_set_lax('{"a":1}'::jsonb, '{a}', NULL, true, 'return_target');
+SELECT jsonb_set_lax('{"a":1}'::jsonb, '{a}', NULL, true, 'use_json_null');
+SELECT jsonb_set_lax('{"a":1}'::jsonb, '{b}', '2');
+SELECT jsonb_set_lax('{"a":1}'::jsonb, '{a}', '9', false);
+SELECT jsonb_set_lax(NULL::jsonb, '{a}', '1');
+SELECT jsonb_set_lax('{"a":1}'::jsonb, '{a}', NULL, true, 'raise_exception');
+
+---
+
 -- jsonb_build_object and jsonb_build_array
 SELECT jsonb_build_object('a', 1, 'b', 2);
 SELECT jsonb_build_object('a', NULL);

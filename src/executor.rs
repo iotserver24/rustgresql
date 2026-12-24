@@ -7616,6 +7616,53 @@ fn eval(
                     let root = jparse(json_src(&vals[0])?)?;
                     Ok(Value::Jsonb(jprint(&jset(root, &path, newv, create))))
                 }
+                "jsonb_set_lax" => {
+                    if vals.len() < 3 || vals.len() > 5 {
+                        return Err(
+                            "jsonb_set_lax(target, path, new_value[, create_missing[, null_value_treatment]])"
+                                .into(),
+                        );
+                    }
+                    if matches!(vals[0], Value::Null) || matches!(vals[1], Value::Null) {
+                        return Ok(Value::Null);
+                    }
+                    let create = match vals.get(3) {
+                        None | Some(Value::Null) => true,
+                        Some(Value::Bool(b)) => *b,
+                        Some(o) => {
+                            return Err(format!(
+                                "jsonb_set_lax create_missing must be boolean, got {o:?}"
+                            ))
+                        }
+                    };
+                    let treatment = match vals.get(4) {
+                        None | Some(Value::Null) => "use_json_null".to_string(),
+                        Some(Value::Text(s)) => s.clone(),
+                        Some(o) => {
+                            return Err(format!(
+                                "jsonb_set_lax null_value_treatment must be text, got {o:?}"
+                            ))
+                        }
+                    };
+                    let path = json_path_steps(&vals[1])?;
+                    let root = jparse(json_src(&vals[0])?)?;
+                    if matches!(vals[2], Value::Null) {
+                        match treatment.as_str() {
+                            "use_json_null" => {
+                                Ok(Value::Jsonb(jprint(&jset(root, &path, JVal::Null, create))))
+                            }
+                            "delete_key" => Ok(Value::Jsonb(jprint(&jdel_at(root, &path)))),
+                            "return_target" => Ok(Value::Jsonb(jprint(&root))),
+                            "raise_exception" => Err("JSON value must not be null".into()),
+                            _ => Err(format!(
+                                "jsonb_set_lax null_value_treatment must be one of raise_exception, use_json_null, delete_key, return_target, got {treatment}"
+                            )),
+                        }
+                    } else {
+                        let newv = jparse(json_src(&vals[2])?)?;
+                        Ok(Value::Jsonb(jprint(&jset(root, &path, newv, create))))
+                    }
+                }
                 "jsonb_insert" => {
                     if vals.len() < 3 || vals.len() > 4 {
                         return Err("jsonb_insert(target, path, new_value[, insert_after])".into());
