@@ -7424,7 +7424,7 @@ fn eval(
             };
             return like_op(l, r, *negated, *ci, esc_char);
         }
-        Expr::Between { expr, low, high, negated } => {
+        Expr::Between { expr, low, high, negated, symmetric } => {
             let x = eval(expr, cols, row)?;
             let lo = eval(low, cols, row)?;
             let hi = eval(high, cols, row)?;
@@ -7455,10 +7455,18 @@ fn eval(
                     _ => Value::Null,
                 }
             };
+            let mut positive = combine(cmp(&x, &lo, "ge"), cmp(&x, &hi, "le"), false);
+            if *symmetric {
+                let swapped = combine(cmp(&x, &hi, "ge"), cmp(&x, &lo, "le"), false);
+                positive = combine(positive, swapped, true);
+            }
             if *negated {
-                Ok(combine(cmp(&x, &lo, "lt"), cmp(&x, &hi, "gt"), true))
+                Ok(match positive {
+                    Value::Bool(b) => Value::Bool(!b),
+                    other => other,
+                })
             } else {
-                Ok(combine(cmp(&x, &lo, "ge"), cmp(&x, &hi, "le"), false))
+                Ok(positive)
             }
         }
         Expr::IsUnknown { expr, negated } => {

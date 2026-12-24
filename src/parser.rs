@@ -2899,6 +2899,7 @@ impl Parser {
                         self.next();
                     }
                     self.next();
+                    let symmetric = self.eat_keyword("symmetric");
                     let low = self.parse_expr(4)?;
                     self.expect_keyword("and")?;
                     let high = self.parse_expr(4)?;
@@ -2907,6 +2908,7 @@ impl Parser {
                         low: Box::new(low),
                         high: Box::new(high),
                         negated: not_between,
+                        symmetric,
                     };
                     continue;
                 }
