@@ -4690,7 +4690,10 @@ fn expr_has_aggregate(e: &Expr) -> bool {
                 stack.push(right);
             }
             Expr::FunctionN { args, .. } => stack.extend(args.iter()),
-            Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } => {
+            Expr::Cast { expr, .. }
+            | Expr::IsNull { expr, .. }
+            | Expr::IsBool { expr, .. }
+            | Expr::IsUnknown { expr, .. } => {
                 stack.push(expr)
             }
             Expr::IsDistinct { left, right, .. } => {
@@ -4781,7 +4784,9 @@ fn expr_needs_correlation(e: &Expr, prefixes: &[String]) -> bool {
                 || expr_needs_correlation(low, prefixes)
                 || expr_needs_correlation(high, prefixes)
         }
-        Expr::IsBool { expr, .. } => expr_needs_correlation(expr, prefixes),
+        Expr::IsBool { expr, .. } | Expr::IsUnknown { expr, .. } => {
+            expr_needs_correlation(expr, prefixes)
+        }
         Expr::FunctionN { args, .. } => args.iter().any(|a| expr_needs_correlation(a, prefixes)),
         Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => expr_needs_correlation(expr, prefixes),
         Expr::Extract { source, .. } | Expr::DateTrunc { source, .. } => {
@@ -4846,7 +4851,7 @@ fn for_each_column(e: &Expr, f: &mut impl FnMut(&str)) {
             for_each_column(low, f);
             for_each_column(high, f);
         }
-        Expr::IsBool { expr, .. } => for_each_column(expr, f),
+        Expr::IsBool { expr, .. } | Expr::IsUnknown { expr, .. } => for_each_column(expr, f),
         Expr::FunctionN { args, .. } => args.iter().for_each(|a| for_each_column(a, f)),
         Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => for_each_column(expr, f),
         Expr::Extract { source, .. } | Expr::DateTrunc { source, .. } => {
@@ -6838,6 +6843,20 @@ fn eval(
                 Ok(combine(cmp(&x, &lo, "lt"), cmp(&x, &hi, "gt"), true))
             } else {
                 Ok(combine(cmp(&x, &lo, "ge"), cmp(&x, &hi, "le"), false))
+            }
+        }
+        Expr::IsUnknown { expr, negated } => {
+            let v = eval(expr, cols, row)?;
+            match &v {
+                Value::Null => Ok(Value::Bool(!negated)),
+                Value::Bool(_) => Ok(Value::Bool(*negated)),
+                other => Err(format!(
+                    "argument of IS UNKNOWN must be type boolean, not {}",
+                    match other {
+                        Value::Int(_) => "integer",
+                        _ => "text",
+                    }
+                )),
             }
         }
         // a IS [NOT] DISTINCT FROM b — NULL-safe comparison: two NULLs are

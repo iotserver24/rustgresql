@@ -2832,6 +2832,13 @@ impl Parser {
                     }
                     // IS [NOT] TRUE / FALSE: a boolean test that never yields
                     // NULL, unlike `x = TRUE`.
+                    if self.eat_keyword("unknown") {
+                        left = Expr::IsUnknown {
+                            expr: Box::new(left),
+                            negated,
+                        };
+                        continue;
+                    }
                     if self.eat_keyword("true") || self.eat_keyword("false") {
                         let want = matches!(
                             self.toks.get(self.pos - 1),

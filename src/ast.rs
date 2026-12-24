@@ -554,6 +554,8 @@ pub enum Expr {
     IsNull { expr: Box<Expr>, negated: bool },
     /// a IS [NOT] TRUE|FALSE — never NULL, unlike a boolean comparison.
     IsBool { expr: Box<Expr>, want: bool, negated: bool },
+    /// a IS [NOT] UNKNOWN — true only when `a` is NULL. Operand must be boolean.
+    IsUnknown { expr: Box<Expr>, negated: bool },
     /// a IS [NOT] DISTINCT FROM b — NULL-safe comparison.
     IsDistinct {
         left: Box<Expr>,
