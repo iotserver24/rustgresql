@@ -1124,3 +1124,12 @@ SELECT initcap('hi THERE'), initcap('hello-world');
 SELECT reverse('abcé'), reverse('');
 SELECT repeat('ab', 3), repeat('ab', 0), repeat('ab', -1);
 SELECT left('abcde', -2), left('abcde', 2), left('ab', -5);
+
+---
+
+-- bit_length, to_hex, div, gcd, lcm, num_nulls
+SELECT bit_length('é'), bit_length('ab'), bit_length('');
+SELECT to_hex(255), to_hex(0), to_hex(4095);
+SELECT div(9, 4), div(-9, 4), div(9, -4);
+SELECT gcd(12, 18), lcm(6, 8), gcd(0, 5);
+SELECT num_nonnulls(1, NULL, 2), num_nulls(1, NULL, NULL);

@@ -6124,6 +6124,20 @@ fn eval(
                     Value::Null => Value::Null,
                     o => return Err(format!("function octet_length requires text, got {o:?}")),
                 }),
+                "bit_length" => Ok(match v {
+                    Value::Text(s) => Value::Int((s.len() as i64).saturating_mul(8)),
+                    Value::Null => Value::Null,
+                    o => return Err(format!("function bit_length requires text, got {o:?}")),
+                }),
+                "to_hex" => match v {
+                    Value::Null => Ok(Value::Null),
+                    Value::Int(i) => Ok(Value::Text(if i >= 0 {
+                        format!("{i:x}")
+                    } else {
+                        format!("{i:016x}")
+                    })),
+                    o => Err(format!("function to_hex requires an integer, got {o:?}")),
+                },
                 "ascii" => Ok(match v {
                     Value::Text(s) => Value::Int(s.chars().next().map(|c| c as i64).unwrap_or(0)),
                     Value::Null => Value::Null,
@@ -6705,6 +6719,46 @@ fn eval(
                         }
                     }
                     Ok(Value::Text(parts.join(&delim)))
+                }
+                "div" => {
+                    let a = match vals.first() {
+                        Some(Value::Int(i)) => *i,
+                        Some(Value::Null) | None => return Ok(Value::Null),
+                        o => return Err(format!("div requires integers, got {o:?}")),
+                    };
+                    let b = match vals.get(1) {
+                        Some(Value::Int(i)) => *i,
+                        Some(Value::Null) => return Ok(Value::Null),
+                        o => return Err(format!("div requires integers, got {o:?}")),
+                    };
+                    if b == 0 {
+                        return Err("division by zero".into());
+                    }
+                    Ok(Value::Int(a / b))
+                }
+                "gcd" | "lcm" => {
+                    let a = match vals.first() {
+                        Some(Value::Int(i)) => *i,
+                        Some(Value::Null) | None => return Ok(Value::Null),
+                        o => return Err(format!("function {name} requires integers, got {o:?}")),
+                    };
+                    let b = match vals.get(1) {
+                        Some(Value::Int(i)) => *i,
+                        Some(Value::Null) => return Ok(Value::Null),
+                        o => return Err(format!("function {name} requires integers, got {o:?}")),
+                    };
+                    let g = int_gcd(a, b);
+                    if name == "gcd" {
+                        Ok(Value::Int(g))
+                    } else if a == 0 || b == 0 {
+                        Ok(Value::Int(0))
+                    } else {
+                        Ok(Value::Int(a.abs() / g * b.abs()))
+                    }
+                }
+                "num_nulls" | "num_nonnulls" => {
+                    let n = vals.iter().filter(|v| (*v == &Value::Null) == (name == "num_nulls")).count();
+                    Ok(Value::Int(n as i64))
                 }
                 // split_part(string, delimiter, n) — 1-based, negative counts
                 // from the end.
@@ -7446,6 +7500,17 @@ fn initcap_text(s: &str) -> String {
         }
     }
     out
+}
+
+fn int_gcd(a: i64, b: i64) -> i64 {
+    let mut a = a.abs();
+    let mut b = b.abs();
+    while b != 0 {
+        let t = b;
+        b = a % b;
+        a = t;
+    }
+    a
 }
 
 fn quote_ident_text(s: &str) -> String {
