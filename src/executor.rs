@@ -7455,6 +7455,43 @@ fn canonical_polygon(s: &str) -> Result<String, String> {
     Ok(format!("({})", pts.join(",")))
 }
 
+/// `{A,B,C}` is stored as written. Two distinct points become `{m,-1,y-m*x}`,
+/// or `{-1,0,x}` when the line is vertical.
+fn canonical_line(s: &str) -> Result<String, String> {
+    let err = || format!("invalid input syntax for type line: \"{s}\"");
+    let t = s.trim_start();
+    if t.starts_with('{') {
+        let nums = scan_floats(s, "line")?;
+        if nums.len() != 3 {
+            return Err(err());
+        }
+        if nums[0] == 0.0 && nums[1] == 0.0 {
+            return Err("invalid line specification: A and B cannot both be zero".into());
+        }
+        return Ok(format!(
+            "{{{},{},{}}}",
+            fmt_coord(nums[0]),
+            fmt_coord(nums[1]),
+            fmt_coord(nums[2])
+        ));
+    }
+    let nums = scan_floats(s, "line")?;
+    if nums.len() != 4 {
+        return Err(err());
+    }
+    let (x1, y1, x2, y2) = (nums[0], nums[1], nums[2], nums[3]);
+    if x1 == x2 && y1 == y2 {
+        return Err("invalid line specification: must be two distinct points".into());
+    }
+    let (a, b, c) = if x1 == x2 {
+        (-1.0, 0.0, x1)
+    } else {
+        let m = (y2 - y1) / (x2 - x1);
+        (m, -1.0, y1 - m * x1)
+    };
+    Ok(format!("{{{},{},{}}}", fmt_coord(a), fmt_coord(b), fmt_coord(c)))
+}
+
 fn scan_floats(s: &str, kind: &str) -> Result<Vec<f64>, String> {
     let err = || format!("invalid input syntax for type {kind}: \"{s}\"");
     let b = s.as_bytes();
@@ -7464,7 +7501,15 @@ fn scan_floats(s: &str, kind: &str) -> Result<Vec<f64>, String> {
     let mut nums = Vec::with_capacity(3);
     while i < b.len() {
         let c = b[i] as char;
-        if c.is_whitespace() || c == ',' || c == '(' || c == ')' || c == '[' || c == ']' {
+        if c.is_whitespace()
+            || c == ','
+            || c == '('
+            || c == ')'
+            || c == '['
+            || c == ']'
+            || c == '{'
+            || c == '}'
+        {
             if c == '(' {
                 depth += 1;
             }
@@ -7601,6 +7646,7 @@ fn coerce(v: Value, ty: &DataType) -> Result<Value, String> {
         (Value::Text(s), DataType::Lseg) => Value::Text(canonical_lseg(&s)?),
         (Value::Text(s), DataType::Path) => Value::Text(canonical_path(&s)?),
         (Value::Text(s), DataType::Polygon) => Value::Text(canonical_polygon(&s)?),
+        (Value::Text(s), DataType::Line) => Value::Text(canonical_line(&s)?),
         (Value::Int(i), DataType::Text) => Value::Text(i.to_string()),
         (Value::Float(f), DataType::Text) => Value::Text(format_float(f)),
         (Value::Bool(b), DataType::Text) => Value::Text(b.to_string()),

@@ -876,8 +876,9 @@ impl Parser {
             "lseg" => DataType::Lseg,
             "path" => DataType::Path,
             "polygon" => DataType::Polygon,
+            "line" => DataType::Line,
             "inet" | "cidr" | "bit" | "varbit"
-            | "bit varying" | "money" | "line"
+            | "bit varying" | "money"
             | "pg_lsn" | "tsvector" | "tsquery"
             | "xml" | "bytea" | "interval" | "date" | "time" | "timetz"
             | "int4range" | "int8range" | "numrange" | "tsrange" | "tstzrange"

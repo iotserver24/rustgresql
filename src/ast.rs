@@ -27,6 +27,8 @@ pub enum DataType {
     Path,
     /// Polygon, stored as `((x,y),...)`. Square brackets are rejected.
     Polygon,
+    /// Infinite line `{A,B,C}` for `Ax + By + C = 0`.
+    Line,
     /// Array of another type: `int[]`, `text[]`, ...
     Array(Box<DataType>),
 }
@@ -51,6 +53,7 @@ impl DataType {
             DataType::Lseg => "lseg",
             DataType::Path => "path",
             DataType::Polygon => "polygon",
+            DataType::Line => "line",
             DataType::Array(_) => "array",
         }
     }

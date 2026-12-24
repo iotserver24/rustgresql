@@ -996,3 +996,16 @@ INSERT INTO py VALUES (4, '((1,2))');
 INSERT INTO py VALUES (5, '[(1,2),(3,4),(5,6)]');
 INSERT INTO py VALUES (6, 'nope');
 SELECT p FROM py ORDER BY id;
+
+---
+
+-- line: {A,B,C} or two distinct points
+CREATE TABLE ln (id int, l line);
+INSERT INTO ln VALUES (1, '{1,-1,0}');
+INSERT INTO ln VALUES (2, '{2,-2,2}');
+INSERT INTO ln VALUES (3, '(1,2),(3,4)');
+INSERT INTO ln VALUES (4, '[(0,0),(0,5)]');
+INSERT INTO ln VALUES (5, '[(0,0),(5,0)]');
+INSERT INTO ln VALUES (6, '{0,0,1}');
+INSERT INTO ln VALUES (7, '1,2,3');
+SELECT l FROM ln ORDER BY id;
