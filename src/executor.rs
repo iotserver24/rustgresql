@@ -6269,6 +6269,17 @@ fn eval(
                     Value::Null => Value::Null,
                     o => return Err(format!("function floor requires a number, got {o:?}")),
                 }),
+                "isfinite" => match &v {
+                    Value::Null => Ok(Value::Null),
+                    Value::TimestampTz(s) => {
+                        let t = s.trim();
+                        Ok(Value::Bool(t != "infinity" && t != "-infinity"))
+                    }
+                    Value::Float(_) | Value::Int(_) | Value::Numeric(_) => {
+                        Err("function isfinite(double precision) does not exist".into())
+                    }
+                    o => Err(format!("function isfinite does not exist for {o:?}")),
+                },
                 "sign" => Ok(match v {
                     Value::Null => Value::Null,
                     Value::Int(i) => Value::Int(i.signum()),
@@ -9147,6 +9158,13 @@ fn is_valid_uuid(s: &str) -> bool {
 /// Parse a timestamp with time zone into canonical UTC text.
 /// Accepts "YYYY-MM-DD HH:MM:SS[.fff][+HH|-HH|Z]" and ISO "T" separator.
 fn parse_timestamptz(s: &str) -> Option<Value> {
+    let trimmed = s.trim();
+    if trimmed.eq_ignore_ascii_case("infinity") {
+        return Some(Value::TimestampTz("infinity".into()));
+    }
+    if trimmed.eq_ignore_ascii_case("-infinity") {
+        return Some(Value::TimestampTz("-infinity".into()));
+    }
     let s = s.replace('T', " ");
     let (dt, tz) = match s.rfind(['+', '-']) {
         Some(i) if i > 10 => (&s[..i], &s[i..]),

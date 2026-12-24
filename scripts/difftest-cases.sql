@@ -1312,3 +1312,11 @@ SELECT make_date(2019, 2, 29);
 SELECT make_date(2020, 13, 1);
 SELECT make_date(2020, 1, 0);
 SELECT make_date(NULL, 1, 1);
+
+---
+
+-- isfinite is false only for infinite timestamps
+SELECT isfinite('2020-01-01'::timestamp),
+       isfinite('infinity'::timestamp),
+       isfinite('-infinity'::timestamp),
+       isfinite(NULL::timestamp);
