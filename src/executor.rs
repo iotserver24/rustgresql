@@ -7415,6 +7415,25 @@ fn eval(
                     let root = jparse(json_src(&vals[0])?)?;
                     Ok(Value::Jsonb(jprint(&jset(root, &path, newv, create))))
                 }
+                "jsonb_insert" => {
+                    if vals.len() < 3 || vals.len() > 4 {
+                        return Err("jsonb_insert(target, path, new_value[, insert_after])".into());
+                    }
+                    if vals.iter().take(3).any(|v| matches!(v, Value::Null)) {
+                        return Ok(Value::Null);
+                    }
+                    let after = match vals.get(3) {
+                        None | Some(Value::Null) => false,
+                        Some(Value::Bool(b)) => *b,
+                        Some(o) => {
+                            return Err(format!("jsonb_insert insert_after must be boolean, got {o:?}"))
+                        }
+                    };
+                    let path = json_path_steps(&vals[1])?;
+                    let newv = jparse(json_src(&vals[2])?)?;
+                    let root = jparse(json_src(&vals[0])?)?;
+                    Ok(Value::Jsonb(jprint(&jinsert(root, &path, newv, after)?)))
+                }
                 "jsonb_strip_nulls" => {
                     if vals.is_empty() || vals.len() > 2 {
                         return Err("jsonb_strip_nulls(target[, strip_in_arrays])".into());
@@ -9651,6 +9670,48 @@ fn json_src(v: &Value) -> Result<&str, String> {
         Value::Null => Err("null".into()),
         Value::Jsonb(s) | Value::Text(s) => Ok(s.as_str()),
         o => Err(format!("expected jsonb, got {o:?}")),
+    }
+}
+
+fn jinsert(node: JVal, path: &[String], newv: JVal, after: bool) -> Result<JVal, String> {
+    let Some((head, rest)) = path.split_first() else {
+        return Ok(node);
+    };
+    match node {
+        JVal::Obj(mut xs) => {
+            if rest.is_empty() {
+                if xs.iter().any(|(k, _)| k == head) {
+                    return Err("cannot replace existing key".into());
+                }
+                xs.push((head.clone(), newv));
+                return Ok(JVal::Obj(xs));
+            }
+            if let Some(idx) = xs.iter().position(|(k, _)| k == head) {
+                let child = std::mem::replace(&mut xs[idx].1, JVal::Null);
+                xs[idx].1 = jinsert(child, rest, newv, after)?;
+            }
+            Ok(JVal::Obj(xs))
+        }
+        JVal::Arr(mut xs) => {
+            let Ok(i) = head.parse::<usize>() else {
+                return Ok(JVal::Arr(xs));
+            };
+            if !rest.is_empty() {
+                if i < xs.len() {
+                    let child = std::mem::replace(&mut xs[i], JVal::Null);
+                    xs[i] = jinsert(child, rest, newv, after)?;
+                }
+                return Ok(JVal::Arr(xs));
+            }
+            let at = if after { i.saturating_add(1) } else { i };
+            if at >= xs.len() {
+                xs.push(newv);
+            } else {
+                xs.insert(at, newv);
+            }
+            Ok(JVal::Arr(xs))
+        }
+        other => Ok(other),
     }
 }
 

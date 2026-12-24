@@ -1388,6 +1388,17 @@ SELECT jsonb_set('{"a":1}'::jsonb, '{}', '9');
 
 ---
 
+-- jsonb_insert
+SELECT jsonb_insert('{"a":1}'::jsonb, '{b}', '2');
+SELECT jsonb_insert('[10,20,30]'::jsonb, '{1}', '15');
+SELECT jsonb_insert('[10,20,30]'::jsonb, '{1}', '15', true);
+SELECT jsonb_insert('{"a":{"b":1}}'::jsonb, '{a,c}', '3');
+SELECT jsonb_insert('[10]'::jsonb, '{5}', '9');
+SELECT jsonb_insert('{"a":1}'::jsonb, '{b}', '"x"');
+SELECT jsonb_insert('{"a":1}'::jsonb, '{a}', '9');
+
+---
+
 -- jsonb_strip_nulls
 SELECT jsonb_strip_nulls('{"a":null,"b":1,"c":{"d":null,"e":2}}'::jsonb);
 SELECT jsonb_strip_nulls('[1,null,{"a":null}]'::jsonb);
