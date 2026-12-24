@@ -914,3 +914,15 @@ SELECT attstorage FROM pg_attribute WHERE attname = 'own_id';
 
 -- generate_series and ORDER BY ... USING
 SELECT g FROM generate_series(1, 4) AS s(g) ORDER BY g USING <;
+
+---
+
+-- macaddr input forms and trunc
+CREATE TABLE mac_t (a int, b macaddr);
+INSERT INTO mac_t VALUES (1, '08:00:2b:01:02:03');
+INSERT INTO mac_t VALUES (2, '08-00-2b-01-02-03');
+INSERT INTO mac_t VALUES (3, '08002b010203');
+INSERT INTO mac_t VALUES (8, '0800:2b01:0203');
+SELECT a, b FROM mac_t ORDER BY a;
+SELECT trunc(b) FROM mac_t WHERE a = 1;
+SELECT b < '08:00:2b:01:02:04' FROM mac_t WHERE a = 1;

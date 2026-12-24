@@ -49,6 +49,7 @@ fn type_name(t: &DataType) -> String {
         DataType::Jsonb => "jsonb".into(),
         DataType::TimestampTz => "timestamptz".into(),
         DataType::Numeric => "numeric".into(),
+        DataType::Macaddr => "macaddr".into(),
         DataType::Array(inner) => format!("{}[]", type_name(inner)),
     }
 }

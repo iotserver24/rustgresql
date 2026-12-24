@@ -869,7 +869,8 @@ impl Parser {
             "smallserial" | "serial2" => DataType::Int,
             "serial" | "serial4" => DataType::Int,
             "bigserial" | "serial8" => DataType::BigInt,
-            "inet" | "cidr" | "macaddr" | "macaddr8" | "bit" | "varbit"
+            "macaddr" | "macaddr8" => DataType::Macaddr,
+            "inet" | "cidr" | "bit" | "varbit"
             | "bit varying" | "money" | "point" | "line" | "lseg" | "box"
             | "path" | "polygon" | "circle" | "pg_lsn" | "tsvector" | "tsquery"
             | "xml" | "bytea" | "interval" | "date" | "time" | "timetz"

@@ -6088,6 +6088,30 @@ fn eval(
                 // Single-argument forms of the trim family: Postgres accepts
                 // trim(s) as well as trim(s, chars).
                 // Numeric helpers whose single-argument form is common.
+                "trunc" => {
+                    if let Value::Text(s) = &v {
+                        if canonical_macaddr(s).is_ok() {
+                            let c = canonical_macaddr(s)?;
+                            let mut parts: Vec<String> = c.split(':').map(|p| p.to_string()).collect();
+                            if parts.len() == 6 {
+                                parts[3] = "00".into();
+                                parts[4] = "00".into();
+                                parts[5] = "00".into();
+                            }
+                            return Ok(Value::Text(parts.join(":")));
+                        }
+                    }
+                    let f = match &v {
+                        Value::Null => return Ok(Value::Null),
+                        Value::Int(i) => *i as f64,
+                        Value::Float(f) => *f,
+                        Value::Numeric(d) => d.to_f64(),
+                        o => return Err(format!("function trunc requires a number, got {o:?}")),
+                    };
+                    Ok(Value::Numeric(
+                        Decimal::parse(&format_float(f.trunc())).unwrap_or(Decimal { digits: 0, scale: 0 }),
+                    ))
+                }
                 "ceil" | "ceiling" => Ok(match v {
                     Value::Int(i) => Value::Int(i),
                     Value::Float(f) => Value::Float(f.ceil()),
@@ -6558,6 +6582,16 @@ fn eval(
                 // trunc(x[, n])
                 "trunc" => match vals.first() {
                     Some(Value::Null) | None => Ok(Value::Null),
+                    Some(Value::Text(s)) if canonical_macaddr(s).is_ok() => {
+                        let c = canonical_macaddr(s)?;
+                        let mut parts: Vec<&str> = c.split(':').collect();
+                        if parts.len() == 6 {
+                            parts[3] = "00";
+                            parts[4] = "00";
+                            parts[5] = "00";
+                        }
+                        Ok(Value::Text(parts.join(":")))
+                    }
                     Some(Value::Numeric(d)) => {
                         let n = match vals.get(1) {
                             Some(Value::Int(i)) => *i,
@@ -7312,6 +7346,26 @@ pub fn cmp_values(a: Value, b: Value) -> std::cmp::Ordering {
     }
 }
 
+/// Canonical PostgreSQL macaddr text: six lowercase octets separated by colons.
+fn canonical_macaddr(s: &str) -> Result<String, String> {
+    let hex: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    let grouped = s.chars().filter(|c| *c == ':' || *c == '-' || *c == '.').count();
+    // 12 hex digits, and not the illegal 2-4-6 grouping with colons (0800:2b01:0203).
+    let bad_group = s.matches(':').count() == 2 && s.split(':').any(|p| p.len() == 4);
+    if hex.len() != 12 || bad_group || (grouped == 0 && s.chars().any(|c| !c.is_ascii_hexdigit())) {
+        return Err(format!("invalid input syntax for type macaddr: \"{s}\""));
+    }
+    let lower = hex.to_ascii_lowercase();
+    let mut out = String::with_capacity(17);
+    for (i, c) in lower.chars().enumerate() {
+        if i > 0 && i % 2 == 0 {
+            out.push(':');
+        }
+        out.push(c);
+    }
+    Ok(out)
+}
+
 fn coerce(v: Value, ty: &DataType) -> Result<Value, String> {
     Ok(match (v, ty) {
         (Value::Null, _) => Value::Null,
@@ -7323,6 +7377,7 @@ fn coerce(v: Value, ty: &DataType) -> Result<Value, String> {
         }
         (Value::Int(i), DataType::BigInt) => Value::Int(i),
         (Value::Text(s), DataType::Text) => Value::Text(s),
+        (Value::Text(s), DataType::Macaddr) => Value::Text(canonical_macaddr(&s)?),
         (Value::Int(i), DataType::Text) => Value::Text(i.to_string()),
         (Value::Float(f), DataType::Text) => Value::Text(format_float(f)),
         (Value::Bool(b), DataType::Text) => Value::Text(b.to_string()),

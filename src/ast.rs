@@ -13,6 +13,8 @@ pub enum DataType {
     TimestampTz,
     /// Exact decimal; scale comes from the value's own precision.
     Numeric,
+    /// MAC address, stored in canonical `08:00:2b:01:02:03` form.
+    Macaddr,
     /// Array of another type: `int[]`, `text[]`, ...
     Array(Box<DataType>),
 }
@@ -30,6 +32,7 @@ impl DataType {
             DataType::Jsonb => "jsonb",
             DataType::TimestampTz => "timestamptz",
             DataType::Numeric => "numeric",
+            DataType::Macaddr => "macaddr",
             DataType::Array(_) => "array",
         }
     }
