@@ -1231,3 +1231,11 @@ SELECT cot(0);
 SELECT sinh(0), cosh(0), tanh(0);
 SELECT atan2(0, 1), atan2(1, 0), atan2(1, 1);
 SELECT asinh(0), acosh(1), atanh(0);
+
+---
+
+-- regexp_count, regexp_like, regexp_substr, regexp_instr
+SELECT regexp_count('abcabc', 'ab'), regexp_count('aaa', 'a');
+SELECT regexp_like('abc', 'a.c'), regexp_like('abc', '^d');
+SELECT regexp_substr('xx123yy', '[0-9]+'), regexp_substr('none', '[0-9]+');
+SELECT regexp_instr('abcabc', 'b'), regexp_instr('abc', 'z');

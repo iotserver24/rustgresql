@@ -6836,6 +6836,61 @@ fn eval(
                     };
                     Ok(Value::Text(s.repeat(n)))
                 }
+                "regexp_count" | "regexp_like" | "regexp_substr" | "regexp_instr" => {
+                    if vals.len() != 2 {
+                        return Err(format!(
+                            "{name} with flags or a start position is not supported"
+                        ));
+                    }
+                    if vals.iter().any(|v| v == &Value::Null) {
+                        return Ok(Value::Null);
+                    }
+                    let text = match &vals[0] {
+                        Value::Text(s) => s.clone(),
+                        other => format_value(other.clone()).unwrap_or_default(),
+                    };
+                    let pat = match &vals[1] {
+                        Value::Text(s) => s.clone(),
+                        other => format_value(other.clone()).unwrap_or_default(),
+                    };
+                    if pat.chars().any(|c| matches!(c, '(' | ')' | '{' | '}')) {
+                        return Err(
+                            "regexp functions do not support groups or counted repeats".into(),
+                        );
+                    }
+                    let chars: Vec<char> = text.chars().collect();
+                    if name == "regexp_count" {
+                        let mut i = 0usize;
+                        let mut n: i64 = 0;
+                        while i <= chars.len() {
+                            let Some((s, e)) = find_regex(&chars[i..], &pat, false)? else {
+                                break;
+                            };
+                            n += 1;
+                            let abs_s = i + s;
+                            let abs_e = i + e;
+                            let next = if abs_e == abs_s { abs_s + 1 } else { abs_e };
+                            if next <= i {
+                                break;
+                            }
+                            i = next;
+                        }
+                        Ok(Value::Int(n))
+                    } else {
+                        match find_regex(&chars, &pat, false)? {
+                            None if name == "regexp_like" => Ok(Value::Bool(false)),
+                            None if name == "regexp_instr" => Ok(Value::Int(0)),
+                            None => Ok(Value::Null),
+                            Some(_) if name == "regexp_like" => Ok(Value::Bool(true)),
+                            Some((s, _)) if name == "regexp_instr" => {
+                                Ok(Value::Int((s + 1) as i64))
+                            }
+                            Some((s, e)) => {
+                                Ok(Value::Text(chars[s..e].iter().collect()))
+                            }
+                        }
+                    }
+                }
                 "regexp_replace" => {
                     if vals.iter().take(3).any(|v| matches!(v, Value::Null)) || vals.len() < 3 {
                         return Ok(Value::Null);
