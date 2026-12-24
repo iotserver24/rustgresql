@@ -1216,3 +1216,11 @@ SELECT g FROM generate_series(1, 5) s(g) ORDER BY g FETCH FIRST 2 ROWS ONLY;
 SELECT g FROM generate_series(1, 5) s(g) ORDER BY g OFFSET 1 ROW FETCH NEXT 2 ROWS ONLY;
 SELECT g FROM generate_series(1, 5) s(g) ORDER BY g OFFSET 2 ROWS;
 SELECT g FROM generate_series(1, 5) s(g) ORDER BY g FETCH FIRST 1 ROW ONLY;
+
+---
+
+-- sin, cos, tan, exp, inverse trig, cot
+SELECT sin(0), cos(0), tan(0), exp(0);
+SELECT exp(1);
+SELECT atan(0), asin(0), acos(1);
+SELECT cot(0);

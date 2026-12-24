@@ -6290,6 +6290,29 @@ fn eval(
                         _ => f.ln(),
                     }))
                 }
+                "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "cot" | "exp" => {
+                    let f = match &v {
+                        Value::Null => return Ok(Value::Null),
+                        Value::Int(i) => *i as f64,
+                        Value::Float(f) => *f,
+                        Value::Numeric(d) => d.to_f64(),
+                        o => return Err(format!("function {name} requires a number, got {o:?}")),
+                    };
+                    let y = match name.as_str() {
+                        "sin" => f.sin(),
+                        "cos" => f.cos(),
+                        "tan" => f.tan(),
+                        "asin" => f.asin(),
+                        "acos" => f.acos(),
+                        "atan" => f.atan(),
+                        "cot" => f.cos() / f.sin(),
+                        _ => f.exp(),
+                    };
+                    if y.is_nan() {
+                        return Err(format!("{name} of {f} is out of range"));
+                    }
+                    Ok(Value::Float(y))
+                }
                 "degrees" | "radians" | "log" => {
                     let f = match &v {
                         Value::Null => return Ok(Value::Null),
