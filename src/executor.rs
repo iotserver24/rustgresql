@@ -6149,6 +6149,13 @@ fn eval(
             }
             let v = eval(arg, cols, row)?;
             match name.as_str() {
+                "jsonb_strip_nulls" => {
+                    if v == Value::Null {
+                        return Ok(Value::Null);
+                    }
+                    let root = jparse(json_src(&v)?)?;
+                    Ok(Value::Jsonb(jprint(&jstrip(root, false))))
+                }
                 "setseed" => apply_setseed(&v),
                 "upper" => Ok(match v {
                     Value::Text(s) => Value::Text(s.to_uppercase()),
@@ -7407,6 +7414,25 @@ fn eval(
                     let newv = jparse(json_src(&vals[2])?)?;
                     let root = jparse(json_src(&vals[0])?)?;
                     Ok(Value::Jsonb(jprint(&jset(root, &path, newv, create))))
+                }
+                "jsonb_strip_nulls" => {
+                    if vals.is_empty() || vals.len() > 2 {
+                        return Err("jsonb_strip_nulls(target[, strip_in_arrays])".into());
+                    }
+                    if vals.iter().any(|v| matches!(v, Value::Null)) {
+                        return Ok(Value::Null);
+                    }
+                    let arrays = match vals.get(1) {
+                        None => false,
+                        Some(Value::Bool(b)) => *b,
+                        Some(o) => {
+                            return Err(format!(
+                                "jsonb_strip_nulls strip_in_arrays must be boolean, got {o:?}"
+                            ))
+                        }
+                    };
+                    let root = jparse(json_src(&vals[0])?)?;
+                    Ok(Value::Jsonb(jprint(&jstrip(root, arrays))))
                 }
                 "jsonb_typeof" => Ok(vals
                     .first()
@@ -9654,6 +9680,34 @@ fn json_path_steps(v: &Value) -> Result<Vec<String>, String> {
                 .collect())
         }
         o => Err(format!("jsonb path must be a text array, got {o:?}")),
+    }
+}
+
+fn jstrip(node: JVal, arrays: bool) -> JVal {
+    match node {
+        JVal::Obj(xs) => {
+            let xs = xs
+                .into_iter()
+                .filter_map(|(k, v)| {
+                    if matches!(v, JVal::Null) {
+                        None
+                    } else {
+                        Some((k, jstrip(v, arrays)))
+                    }
+                })
+                .collect();
+            JVal::Obj(xs)
+        }
+        JVal::Arr(xs) if arrays => {
+            let xs = xs
+                .into_iter()
+                .filter(|v| !matches!(v, JVal::Null))
+                .map(|v| jstrip(v, true))
+                .collect();
+            JVal::Arr(xs)
+        }
+        JVal::Arr(xs) => JVal::Arr(xs.into_iter().map(|v| jstrip(v, false)).collect()),
+        other => other,
     }
 }
 

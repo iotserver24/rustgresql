@@ -1388,6 +1388,18 @@ SELECT jsonb_set('{"a":1}'::jsonb, '{}', '9');
 
 ---
 
+-- jsonb_strip_nulls
+SELECT jsonb_strip_nulls('{"a":null,"b":1,"c":{"d":null,"e":2}}'::jsonb);
+SELECT jsonb_strip_nulls('[1,null,{"a":null}]'::jsonb);
+SELECT jsonb_strip_nulls('[1,null]'::jsonb, true);
+SELECT jsonb_strip_nulls('[1,null]'::jsonb, false);
+SELECT jsonb_strip_nulls(NULL::jsonb);
+SELECT jsonb_strip_nulls('null'::jsonb);
+SELECT jsonb_strip_nulls('{"a":null}'::jsonb);
+SELECT jsonb_strip_nulls('[null,{"b":null,"c":[null,1]}]'::jsonb, true);
+
+---
+
 -- jsonb containment @> and <@
 SELECT '{"a":1,"b":2}'::jsonb @> '{"a":1}';
 SELECT '{"a":1}'::jsonb @> '{"a":1,"b":2}';
