@@ -1587,3 +1587,15 @@ SELECT trim_scale(1.20);
 SELECT trim_scale(8.4100);
 SELECT scale(NULL::numeric);
 SELECT trim_scale(NULL::numeric);
+
+---
+
+-- array_fill and array_dims
+SELECT array_fill(7, ARRAY[3]);
+SELECT array_fill(NULL::int, ARRAY[2]);
+SELECT array_fill('a'::text, ARRAY[2]);
+SELECT array_fill(1, ARRAY[0]);
+SELECT array_dims(ARRAY[1,2,3]);
+SELECT array_dims(ARRAY[]::int[]);
+SELECT array_dims(NULL::int[]);
+SELECT array_fill(1, ARRAY[-1]);

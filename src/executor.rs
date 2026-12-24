@@ -6464,6 +6464,12 @@ fn eval(
                 }),
                 // Single-argument array functions (the multi-arg forms are in
                 // the FunctionN table).
+                "array_dims" => Ok(match v {
+                    Value::Null => Value::Null,
+                    Value::Array(a) if a.is_empty() => Value::Null,
+                    Value::Array(a) => Value::Text(format!("[1:{}]", a.len())),
+                    o => return Err(format!("array_dims requires an array, got {o:?}")),
+                }),
                 "cardinality" | "array_length" | "array_upper" | "array_lower"
                 | "array_ndims" => Ok(match v {
                     Value::Null => Value::Null,
@@ -7180,6 +7186,32 @@ fn eval(
                         Some(p) => Value::Text((*p).to_string()),
                         None => Value::Null,
                     })
+                }
+                "array_fill" => {
+                    let elem = match vals.first() {
+                        Some(v) => v.clone(),
+                        None => return Err("array_fill requires a value and dimensions".into()),
+                    };
+                    let dims = match vals.get(1) {
+                        Some(Value::Null) => return Ok(Value::Null),
+                        Some(Value::Array(a)) => a,
+                        Some(o) => {
+                            return Err(format!("array_fill dimensions must be an integer array, got {o:?}"))
+                        }
+                        None => return Err("array_fill requires dimensions".into()),
+                    };
+                    if dims.len() != 1 {
+                        return Err("array_fill supports one dimension".into());
+                    }
+                    let n = match &dims[0] {
+                        Value::Null => return Ok(Value::Null),
+                        Value::Int(i) => *i,
+                        o => return Err(format!("array_fill dimension must be an integer, got {o:?}")),
+                    };
+                    if n < 0 {
+                        return Err("array size exceeds the maximum allowed (134217727)".into());
+                    }
+                    Ok(Value::Array(vec![elem; n as usize]))
                 }
                 "array_append" | "array_prepend" | "array_cat" => {
                     let as_arr = |v: &Value, what: &str| match v {
