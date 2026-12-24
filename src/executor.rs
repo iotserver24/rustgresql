@@ -6165,6 +6165,12 @@ fn eval(
                     let root = jparse(json_src(&v)?)?;
                     Ok(Value::Text(jpretty(&root, 0)))
                 }
+                "to_jsonb" => {
+                    if v == Value::Null {
+                        return Ok(Value::Null);
+                    }
+                    Ok(Value::Jsonb(jprint(&value_to_jval(&v)?)))
+                }
                 "setseed" => apply_setseed(&v),
                 "upper" => Ok(match v {
                     Value::Text(s) => Value::Text(s.to_uppercase()),
@@ -10113,6 +10119,25 @@ impl<'a> JParse<'a> {
             return Err("invalid jsonb object".into());
         }
     }
+}
+
+fn value_to_jval(v: &Value) -> Result<JVal, String> {
+    Ok(match v {
+        Value::Null => JVal::Null,
+        Value::Int(i) => JVal::Num(i.to_string()),
+        Value::Float(f) => JVal::Num(format_float(*f)),
+        Value::Numeric(d) => JVal::Num(d.to_string()),
+        Value::Bool(b) => JVal::Bool(*b),
+        Value::Text(s) | Value::Uuid(s) | Value::TimestampTz(s) => JVal::Str(s.clone()),
+        Value::Jsonb(s) => jparse(s)?,
+        Value::Array(xs) => {
+            let mut out = Vec::with_capacity(xs.len());
+            for el in xs {
+                out.push(value_to_jval(el)?);
+            }
+            JVal::Arr(out)
+        }
+    })
 }
 
 fn jpretty(v: &JVal, indent: usize) -> String {

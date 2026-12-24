@@ -1433,6 +1433,20 @@ SELECT jsonb_pretty(NULL::jsonb);
 
 ---
 
+-- to_jsonb
+SELECT to_jsonb(1);
+SELECT to_jsonb(1.5::float8);
+SELECT to_jsonb('hi'::text);
+SELECT to_jsonb('a"b'::text);
+SELECT to_jsonb(true);
+SELECT to_jsonb(false);
+SELECT to_jsonb(NULL::int);
+SELECT to_jsonb('{"a":1}'::jsonb);
+SELECT to_jsonb(ARRAY[1,2,NULL]);
+SELECT to_jsonb(1.20::numeric);
+
+---
+
 -- jsonb containment @> and <@
 SELECT '{"a":1,"b":2}'::jsonb @> '{"a":1}';
 SELECT '{"a":1}'::jsonb @> '{"a":1,"b":2}';
