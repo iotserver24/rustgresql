@@ -7674,8 +7674,11 @@ fn eval(
                     };
                     Ok(Value::Bool(b))
                 }
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
-                | BinOp::Pow => arith(l, r, *op),
+                BinOp::Add | BinOp::Sub => match date_shift(&l, &r, *op) {
+                    Some(v) => v,
+                    None => arith(l, r, *op),
+                },
+                BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow => arith(l, r, *op),
                 BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
                     if l == Value::Null || r == Value::Null {
                         return Ok(Value::Null);
@@ -9422,6 +9425,70 @@ fn clock_seconds(v: &Value) -> Result<(i64, Option<String>), String> {
             }
         }
         o => Err(format!("time field seconds must be a number, got {o:?}")),
+    }
+}
+
+fn parse_iso_date(s: &str) -> Option<(i64, u32, u32)> {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let y: i64 = s[0..4].parse().ok()?;
+    let m: u32 = s[5..7].parse().ok()?;
+    let d: u32 = s[8..10].parse().ok()?;
+    let dim = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap(y) => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if d < 1 || d > dim {
+        return None;
+    }
+    Some((y, m, d))
+}
+
+fn date_text(y: i64, m: u32, d: u32) -> Value {
+    Value::Text(format!("{y:04}-{m:02}-{d:02}"))
+}
+
+/// Date plus or minus an integer number of days, and the day count between
+/// two dates. Returns None when the values are not that pair.
+fn date_shift(l: &Value, r: &Value, op: BinOp) -> Option<Result<Value, String>> {
+    let as_int = |v: &Value| match v {
+        Value::Int(i) => Some(*i),
+        _ => None,
+    };
+    let as_date = |v: &Value| match v {
+        Value::Text(s) => parse_iso_date(s),
+        _ => None,
+    };
+    let plus = |y, m, d, n: i64| {
+        let (y, m, d) = add_days_civil(y, m, d, n);
+        date_text(y, m, d)
+    };
+    match op {
+        BinOp::Add => {
+            if let (Some((y, m, d)), Some(n)) = (as_date(l), as_int(r)) {
+                return Some(Ok(plus(y, m, d, n)));
+            }
+            if let (Some(n), Some((y, m, d))) = (as_int(l), as_date(r)) {
+                return Some(Ok(plus(y, m, d, n)));
+            }
+            None
+        }
+        BinOp::Sub => {
+            if let (Some(a), Some(b)) = (as_date(l), as_date(r)) {
+                let days = days_from_civil(a.0, a.1, a.2) - days_from_civil(b.0, b.1, b.2);
+                return Some(Ok(Value::Int(days)));
+            }
+            if let (Some((y, m, d)), Some(n)) = (as_date(l), as_int(r)) {
+                return Some(Ok(plus(y, m, d, -n)));
+            }
+            None
+        }
+        _ => None,
     }
 }
 

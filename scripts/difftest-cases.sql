@@ -1320,3 +1320,15 @@ SELECT isfinite('2020-01-01'::timestamp),
        isfinite('infinity'::timestamp),
        isfinite('-infinity'::timestamp),
        isfinite(NULL::timestamp);
+
+---
+
+-- date plus an integer, and the number of days between two dates
+SELECT '2020-01-31'::date + 1;
+SELECT '2020-02-28'::date + 1;
+SELECT '2020-02-28'::date + 2;
+SELECT '2020-01-01'::date - 1;
+SELECT '2020-03-01'::date - '2020-02-28'::date;
+SELECT '2019-03-01'::date - '2019-02-28'::date;
+SELECT 1 + '2020-01-31'::date;
+SELECT NULL::date + 1;
