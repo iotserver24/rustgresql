@@ -1376,6 +1376,18 @@ SELECT '[10,20,30]'::jsonb - 5;
 
 ---
 
+-- jsonb_set
+SELECT jsonb_set('{"a":1}'::jsonb, '{a}', '9');
+SELECT jsonb_set('{"a":{"b":1}}'::jsonb, '{a,b}', '2');
+SELECT jsonb_set('{"a":1}'::jsonb, '{b}', '2');
+SELECT jsonb_set('[10,20,30]'::jsonb, '{1}', '9');
+SELECT jsonb_set('{"a":1}'::jsonb, '{b}', '2', false);
+SELECT jsonb_set('{"a":1}'::jsonb, '{a,b}', '2');
+SELECT jsonb_set('{"a":1}'::jsonb, '{a}', '"hi"');
+SELECT jsonb_set('{"a":1}'::jsonb, '{}', '9');
+
+---
+
 -- jsonb containment @> and <@
 SELECT '{"a":1,"b":2}'::jsonb @> '{"a":1}';
 SELECT '{"a":1}'::jsonb @> '{"a":1,"b":2}';

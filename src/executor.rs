@@ -7389,6 +7389,25 @@ fn eval(
                     Some(Value::Text(s)) => Value::Text(s.trim().to_string()),
                     _ => Value::Null,
                 }),
+                "jsonb_set" => {
+                    if vals.len() < 3 || vals.len() > 4 {
+                        return Err("jsonb_set(target, path, new_value[, create_missing])".into());
+                    }
+                    if vals.iter().take(3).any(|v| matches!(v, Value::Null)) {
+                        return Ok(Value::Null);
+                    }
+                    let create = match vals.get(3) {
+                        None | Some(Value::Null) => true,
+                        Some(Value::Bool(b)) => *b,
+                        Some(o) => {
+                            return Err(format!("jsonb_set create_missing must be boolean, got {o:?}"))
+                        }
+                    };
+                    let path = json_path_steps(&vals[1])?;
+                    let newv = jparse(json_src(&vals[2])?)?;
+                    let root = jparse(json_src(&vals[0])?)?;
+                    Ok(Value::Jsonb(jprint(&jset(root, &path, newv, create))))
+                }
                 "jsonb_typeof" => Ok(vals
                     .first()
                     .and_then(|v| match v {
@@ -9606,6 +9625,78 @@ fn json_src(v: &Value) -> Result<&str, String> {
         Value::Null => Err("null".into()),
         Value::Jsonb(s) | Value::Text(s) => Ok(s.as_str()),
         o => Err(format!("expected jsonb, got {o:?}")),
+    }
+}
+
+fn json_path_steps(v: &Value) -> Result<Vec<String>, String> {
+    match v {
+        Value::Array(items) => items
+            .iter()
+            .map(|it| match it {
+                Value::Text(s) => Ok(s.clone()),
+                Value::Int(i) => Ok(i.to_string()),
+                Value::Null => Ok(String::new()),
+                o => Err(format!("json path element must be text, got {o:?}")),
+            })
+            .collect(),
+        Value::Text(s) => {
+            let t = s.trim();
+            if !(t.starts_with('{') && t.ends_with('}')) {
+                return Err("jsonb path must be a text array".into());
+            }
+            let inner = &t[1..t.len() - 1];
+            if inner.is_empty() {
+                return Ok(Vec::new());
+            }
+            Ok(inner
+                .split(',')
+                .map(|p| p.trim().trim_matches('"').to_string())
+                .collect())
+        }
+        o => Err(format!("jsonb path must be a text array, got {o:?}")),
+    }
+}
+
+fn jset(node: JVal, path: &[String], newv: JVal, create: bool) -> JVal {
+    let Some((head, rest)) = path.split_first() else {
+        return node;
+    };
+    match node {
+        JVal::Obj(mut xs) => {
+            if let Some(idx) = xs.iter().position(|(k, _)| k == head) {
+                if rest.is_empty() {
+                    xs[idx].1 = newv;
+                } else {
+                    let child = std::mem::replace(&mut xs[idx].1, JVal::Null);
+                    xs[idx].1 = jset(child, rest, newv, create);
+                }
+            } else if create {
+                let placed = if rest.is_empty() {
+                    newv
+                } else {
+                    jset(JVal::Obj(Vec::new()), rest, newv, true)
+                };
+                xs.push((head.clone(), placed));
+            }
+            JVal::Obj(xs)
+        }
+        JVal::Arr(mut xs) => {
+            let Ok(i) = head.parse::<usize>() else {
+                return JVal::Arr(xs);
+            };
+            if i < xs.len() {
+                if rest.is_empty() {
+                    xs[i] = newv;
+                } else {
+                    let child = std::mem::replace(&mut xs[i], JVal::Null);
+                    xs[i] = jset(child, rest, newv, create);
+                }
+            } else if create && rest.is_empty() && i == xs.len() {
+                xs.push(newv);
+            }
+            JVal::Arr(xs)
+        }
+        other => other,
     }
 }
 
