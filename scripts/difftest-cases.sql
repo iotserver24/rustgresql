@@ -1049,3 +1049,17 @@ SELECT 'ab' SIMILAR TO '(a|b)%',
        'ac' SIMILAR TO 'a[bc]%',
        '' SIMILAR TO '(a)*',
        'b' SIMILAR TO '(a|b)(a|b)*';
+
+---
+
+-- translate, ascii, chr, and byte length
+SELECT translate('12345', '143', 'ax'),
+       translate('abc', 'a', ''),
+       translate(NULL, 'a', 'b'),
+       ascii('A'),
+       ascii(''),
+       ascii('é'),
+       chr(65),
+       octet_length('a'),
+       octet_length('é'),
+       char_length('é');

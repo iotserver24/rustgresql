@@ -6099,6 +6099,24 @@ fn eval(
                     Value::Null => Value::Null,
                     o => return Err(format!("function length requires text, got {o:?}")),
                 }),
+                "octet_length" => Ok(match v {
+                    Value::Text(s) => Value::Int(s.len() as i64),
+                    Value::Null => Value::Null,
+                    o => return Err(format!("function octet_length requires text, got {o:?}")),
+                }),
+                "ascii" => Ok(match v {
+                    Value::Text(s) => Value::Int(s.chars().next().map(|c| c as i64).unwrap_or(0)),
+                    Value::Null => Value::Null,
+                    o => return Err(format!("function ascii requires text, got {o:?}")),
+                }),
+                "chr" => match v {
+                    Value::Null => Ok(Value::Null),
+                    Value::Int(i) if (1..=0x10FFFF).contains(&i) && (i < 0xD800 || i > 0xDFFF) => {
+                        Ok(Value::Text(char::from_u32(i as u32).unwrap_or('\u{FFFD}').to_string()))
+                    }
+                    Value::Int(_) => Err("character number must be between 1 and 1114111".into()),
+                    o => Err(format!("function chr requires an integer, got {o:?}")),
+                },
                 "abs" => Ok(match v {
                     Value::Int(i) => Value::Int(i.abs()),
                     Value::Float(f) => Value::Float(f.abs()),
@@ -6476,6 +6494,34 @@ fn eval(
                         None => chars.iter().skip(begin).collect(),
                     };
                     Ok(Value::Text(taken))
+                }
+                "translate" => {
+                    if vals.len() != 3 {
+                        return Err("function translate(text, text, text) does not exist".into());
+                    }
+                    if vals.iter().any(|v| v == &Value::Null) {
+                        return Ok(Value::Null);
+                    }
+                    let text = match &vals[0] {
+                        Value::Text(s) => s.clone(),
+                        o => return Err(format!("function translate requires text, got {o:?}")),
+                    };
+                    let from: Vec<char> = match &vals[1] {
+                        Value::Text(s) => s.chars().collect(),
+                        o => return Err(format!("function translate requires text, got {o:?}")),
+                    };
+                    let to: Vec<char> = match &vals[2] {
+                        Value::Text(s) => s.chars().collect(),
+                        o => return Err(format!("function translate requires text, got {o:?}")),
+                    };
+                    let out: String = text
+                        .chars()
+                        .filter_map(|c| match from.iter().position(|f| *f == c) {
+                            Some(i) => to.get(i).copied(),
+                            None => Some(c),
+                        })
+                        .collect();
+                    Ok(Value::Text(out))
                 }
                 "nullif" => {
                     if vals.len() == 2 && vals[0] == vals[1] {
