@@ -959,3 +959,15 @@ INSERT INTO bx VALUES (3, '1,1,2,2');
 INSERT INTO bx VALUES (4, '(3.5,1),(1,2.5)');
 INSERT INTO bx VALUES (5, 'nope');
 SELECT b FROM bx ORDER BY id;
+
+---
+
+-- lseg keeps endpoint order
+CREATE TABLE sg (id int, s lseg);
+INSERT INTO sg VALUES (1, '[(1,2),(3,4)]');
+INSERT INTO sg VALUES (2, '(1,2),(3,4)');
+INSERT INTO sg VALUES (3, '1,2,3,4');
+INSERT INTO sg VALUES (4, '[(3,4),(1,2)]');
+INSERT INTO sg VALUES (5, '[(1.5,2),(3,4.25)]');
+INSERT INTO sg VALUES (6, 'nope');
+SELECT s FROM sg ORDER BY id;

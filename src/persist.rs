@@ -53,6 +53,7 @@ fn type_name(t: &DataType) -> String {
         DataType::Point => "point".into(),
         DataType::Circle => "circle".into(),
         DataType::Box => "box".into(),
+        DataType::Lseg => "lseg".into(),
         DataType::Array(inner) => format!("{}[]", type_name(inner)),
     }
 }

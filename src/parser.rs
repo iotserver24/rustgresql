@@ -873,8 +873,9 @@ impl Parser {
             "point" => DataType::Point,
             "circle" => DataType::Circle,
             "box" => DataType::Box,
+            "lseg" => DataType::Lseg,
             "inet" | "cidr" | "bit" | "varbit"
-            | "bit varying" | "money" | "line" | "lseg"
+            | "bit varying" | "money" | "line"
             | "path" | "polygon" | "pg_lsn" | "tsvector" | "tsquery"
             | "xml" | "bytea" | "interval" | "date" | "time" | "timetz"
             | "int4range" | "int8range" | "numrange" | "tsrange" | "tstzrange"

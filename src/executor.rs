@@ -7405,6 +7405,21 @@ fn canonical_box(s: &str) -> Result<String, String> {
     ))
 }
 
+/// Line segment text is `[(x1,y1),(x2,y2)]`. Endpoints are not reordered.
+fn canonical_lseg(s: &str) -> Result<String, String> {
+    let nums = scan_floats(s, "lseg")?;
+    if nums.len() != 4 {
+        return Err(format!("invalid input syntax for type lseg: \"{s}\""));
+    }
+    Ok(format!(
+        "[({},{}),({},{})]",
+        fmt_coord(nums[0]),
+        fmt_coord(nums[1]),
+        fmt_coord(nums[2]),
+        fmt_coord(nums[3])
+    ))
+}
+
 fn scan_floats(s: &str, kind: &str) -> Result<Vec<f64>, String> {
     let err = || format!("invalid input syntax for type {kind}: \"{s}\"");
     let b = s.as_bytes();
@@ -7414,7 +7429,7 @@ fn scan_floats(s: &str, kind: &str) -> Result<Vec<f64>, String> {
     let mut nums = Vec::with_capacity(3);
     while i < b.len() {
         let c = b[i] as char;
-        if c.is_whitespace() || c == ',' || c == '(' || c == ')' {
+        if c.is_whitespace() || c == ',' || c == '(' || c == ')' || c == '[' || c == ']' {
             if c == '(' {
                 depth += 1;
             }
@@ -7548,6 +7563,7 @@ fn coerce(v: Value, ty: &DataType) -> Result<Value, String> {
         (Value::Text(s), DataType::Point) => Value::Text(canonical_point(&s)?),
         (Value::Text(s), DataType::Circle) => Value::Text(canonical_circle(&s)?),
         (Value::Text(s), DataType::Box) => Value::Text(canonical_box(&s)?),
+        (Value::Text(s), DataType::Lseg) => Value::Text(canonical_lseg(&s)?),
         (Value::Int(i), DataType::Text) => Value::Text(i.to_string()),
         (Value::Float(f), DataType::Text) => Value::Text(format_float(f)),
         (Value::Bool(b), DataType::Text) => Value::Text(b.to_string()),

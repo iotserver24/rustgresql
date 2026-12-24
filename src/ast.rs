@@ -21,6 +21,8 @@ pub enum DataType {
     Circle,
     /// Box, stored as `(high_x,high_y),(low_x,low_y)`.
     Box,
+    /// Line segment, stored as `[(x1,y1),(x2,y2)]`. Endpoints stay in order.
+    Lseg,
     /// Array of another type: `int[]`, `text[]`, ...
     Array(Box<DataType>),
 }
@@ -42,6 +44,7 @@ impl DataType {
             DataType::Point => "point",
             DataType::Circle => "circle",
             DataType::Box => "box",
+            DataType::Lseg => "lseg",
             DataType::Array(_) => "array",
         }
     }
