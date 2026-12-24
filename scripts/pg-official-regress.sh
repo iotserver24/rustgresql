@@ -23,6 +23,21 @@ mkdir -p "$WORK"
 rm -f "$WORK/regression.diffs" "$WORK/regression.out"
 : > "$WORK/results-summary.txt"
 
+# pg_regress sets these before invoking psql; the suite's scripts depend on
+# them. Without this, `\getenv abs_srcdir PG_ABS_SRCDIR` yields an empty
+# value and every group that reads a data file (arrays, jsonb, ...) fails on
+# a missing path rather than on engine behaviour. PGTZ/PGDATESTYLE keep the
+# date output in the form the expected files use.
+export PGAPPNAME=pg_regress
+export PG_ABS_SRCDIR=$REGRESSDIR
+export PG_ABS_BUILDDIR=$WORK
+export PG_LIBDIR=/home/user/pg-libdir
+export PG_DLSUFFIX=.so
+export PGTZ=America/Los_Angeles
+export PGDATESTYLE="Postgres, MDY"
+export LC_MESSAGES=C
+unset LC_COLLATE LC_CTYPE LC_MONETARY LC_NUMERIC LC_TIME LANG LANGUAGE LC_ALL
+
 # ---- start rustgres -----------------------------------------------------
 # A group that crashes the engine must not invalidate the rest of the run:
 # like pg_regress, the server is restarted and the run continues, so every
@@ -52,7 +67,7 @@ fi
 # The schedule lists groups in order; test_setup must run first because most
 # groups depend on the tables it creates.
 if [ "$#" -gt 0 ]; then
-  TESTS=("$@")
+  TESTS="$*"
 else
   TESTS=$(grep -v '^#' "$REGRESSDIR/parallel_schedule" \
           | tr ' ' '\n' | grep -E '^[a-z0-9_]+$' | awk '!seen[$0]++')

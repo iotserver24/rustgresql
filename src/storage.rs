@@ -305,9 +305,29 @@ impl Storage {
                         Value::Text(cname.clone()),
                         Value::Int(oid_of(cname)),
                         Value::Text(table.clone()),
+                        // conindid is the index backing a UNIQUE/PRIMARY KEY
+                        // constraint; the suite only asks whether an index is
+                        // paired with a constraint, so a stable nonzero id
+                        // per constraint name is enough.
+                        Value::Int(oid_of(&format!("{cname}_idx"))),
+                        Value::Text(match _c {
+                            Constraint::Unique { .. } => "u",
+                            Constraint::ForeignKey { .. } => "f",
+                            Constraint::Check { .. } => "c",
+                        }
+                        .to_string()),
                     ]);
                 }
-                (vec![("conname", "text"), ("oid", "int4"), ("conrelid", "int4")], rows)
+                (
+                    vec![
+                        ("conname", "text"),
+                        ("oid", "int4"),
+                        ("conrelid", "int4"),
+                        ("conindid", "int4"),
+                        ("contype", "text"),
+                    ],
+                    rows,
+                )
             }
             "pg_class" => {
                 let mut rows = Vec::new();
@@ -527,6 +547,21 @@ impl Storage {
                     rows,
                 )
             }
+            // pg_shmem_allocations_numa: NUMA-aware shared memory allocations.
+            // This engine has no NUMA-aware allocator, so the relation exists
+            // and is empty — which is what the suite checks when
+            // pg_numa_available() is false.
+            "pg_shmem_allocations_numa" => (
+                vec![
+                    ("name", "text"),
+                    ("off", "int8"),
+                    ("size", "int8"),
+                    ("allocated_size", "int8"),
+                    ("numa_node", "int4"),
+                    ("numa_node_count", "int4"),
+                ],
+                Vec::new(),
+            ),
             // pg_init_privs: the catalog holding initial ACLs. Empty is the
             // honest answer (no default privileges are created), but the
             // relation must exist for tools that probe it.

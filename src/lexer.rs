@@ -180,7 +180,7 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token>, String> {
             continue;
         }
         if c == '$' && i + 1 < chars.len() && chars[i + 1] == '$' {
-            // dollar-quoted string: $$...$$ (no custom tags for now)
+            // dollar-quoted string: $$...$$
             i += 2;
             let start = i;
             loop {
@@ -196,6 +196,43 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token>, String> {
             i += 2;
             toks.push(Token::DollarQuoted(s));
             continue;
+        }
+        // Tagged dollar quoting: $tag$ ... $tag$, where the tag is
+        // [A-Za-z_][A-Za-z0-9_]*. PL/pgSQL bodies use this form throughout
+        // the regression suite ($doblock$, $func$, ...).
+        if c == '$' {
+            let mut j = i + 1;
+            let tag_ok = j < chars.len()
+                && (chars[j].is_alphabetic() || chars[j] == '_')
+                && {
+                    while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
+                        j += 1;
+                    }
+                    true
+                };
+            if tag_ok && j < chars.len() && chars[j] == '$' {
+                let tag: String = chars[i + 1..j].iter().collect();
+                let open = i;
+                let body_start = j + 1;
+                let close: Vec<char> = format!("${tag}$").chars().collect();
+                // Start past the opening tag: a body that repeats the same
+                // tag text must not be mistaken for the terminator.
+                let mut k = body_start;
+                let mut end = None;
+                while k + close.len() <= chars.len() {
+                    if chars[k..k + close.len()] == close[..] {
+                        end = Some(k);
+                        break;
+                    }
+                    k += 1;
+                }
+                let end = end.ok_or_else(|| format!("unterminated ${tag}$ quoted string"))?;
+                let s: String = chars[body_start..end].iter().collect();
+                i = end + close.len();
+                debug_assert!(i > open);
+                toks.push(Token::DollarQuoted(s));
+                continue;
+            }
         }
         if "(),;*=<>+-/.%~^&![]$#|?@".contains(c) {
             toks.push(Token::Symbol(c));

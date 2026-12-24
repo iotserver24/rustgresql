@@ -14,6 +14,14 @@ function walk(dir, out = []) {
 const ROOT = resolve(process.cwd());
 await Promise.all(walk(ROOT).map(f =>
   sbx.files.write(`/home/user/rustgres/${relative(ROOT, f)}`, readFileSync(f))));
+// test-db is skipped by walk() (it holds a live data directory), but the
+// migrations are part of the suite, so they are shipped on their own.
+const migDir = join(ROOT, 'test-db/migrations');
+const migrations = readdirSync(migDir).filter(f => f.endsWith('.sql'));
+await sbx.commands.run('mkdir -p /home/user/test-db/migrations', 15000);
+await Promise.all(migrations.map(f =>
+  sbx.files.write(`/home/user/test-db/migrations/${f}`, readFileSync(join(migDir, f)))));
+console.log(`SHIPPED_MIGRATIONS ${migrations.length}`);
 const script = `#!/bin/bash
 cd /home/user/rustgres
 ulimit -v 4000000
