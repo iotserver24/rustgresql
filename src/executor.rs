@@ -6290,7 +6290,8 @@ fn eval(
                         _ => f.ln(),
                     }))
                 }
-                "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "cot" | "exp" => {
+                "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "cot" | "exp"
+                | "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh" => {
                     let f = match &v {
                         Value::Null => return Ok(Value::Null),
                         Value::Int(i) => *i as f64,
@@ -6306,6 +6307,12 @@ fn eval(
                         "acos" => f.acos(),
                         "atan" => f.atan(),
                         "cot" => f.cos() / f.sin(),
+                        "sinh" => f.sinh(),
+                        "cosh" => f.cosh(),
+                        "tanh" => f.tanh(),
+                        "asinh" => f.asinh(),
+                        "acosh" => f.acosh(),
+                        "atanh" => f.atanh(),
                         _ => f.exp(),
                     };
                     if y.is_nan() {
@@ -6582,6 +6589,21 @@ fn eval(
                         Value::Int(i) => Ok(Value::Int(*i)),
                         Value::Null => Ok(Value::Null),
                         o => Err(format!("round requires a number, got {o:?}")),
+                    }
+                }
+                "atan2" => {
+                    if vals.len() != 2 {
+                        return Err("atan2(y, x) expects two arguments".into());
+                    }
+                    match (&vals[0], &vals[1]) {
+                        (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                        (y, x) => {
+                            let r = as_f64(y)?.atan2(as_f64(x)?);
+                            if r.is_nan() {
+                                return Err("atan2 is out of range".into());
+                            }
+                            Ok(Value::Float(r))
+                        }
                     }
                 }
                 "power" | "pow" => {

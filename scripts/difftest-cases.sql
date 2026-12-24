@@ -1224,3 +1224,10 @@ SELECT sin(0), cos(0), tan(0), exp(0);
 SELECT exp(1);
 SELECT atan(0), asin(0), acos(1);
 SELECT cot(0);
+
+---
+
+-- hyperbolic functions and atan2
+SELECT sinh(0), cosh(0), tanh(0);
+SELECT atan2(0, 1), atan2(1, 0), atan2(1, 1);
+SELECT asinh(0), acosh(1), atanh(0);
