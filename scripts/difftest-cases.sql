@@ -1332,3 +1332,16 @@ SELECT '2020-03-01'::date - '2020-02-28'::date;
 SELECT '2019-03-01'::date - '2019-02-28'::date;
 SELECT 1 + '2020-01-31'::date;
 SELECT NULL::date + 1;
+
+---
+
+-- date_part is the float form of EXTRACT
+SELECT date_part('year', '2020-03-15 04:05:06'::timestamp);
+SELECT date_part('month', '2020-03-15'::timestamp);
+SELECT date_part('day', '2020-03-15'::timestamp);
+SELECT date_part('hour', '2020-03-15 04:05:06'::timestamp);
+SELECT date_part('epoch', '2020-01-01'::timestamp);
+SELECT date_part('dow', '2020-01-05'::timestamp);
+SELECT date_part(NULL, '2020-01-01'::timestamp);
+SELECT date_part('year', NULL::timestamp);
+SELECT date_part('nope', '2020-01-01'::timestamp);

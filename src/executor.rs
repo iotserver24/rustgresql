@@ -7162,6 +7162,24 @@ fn eval(
                     }
                     apply_setseed(&vals[0])
                 }
+                "date_part" => {
+                    if vals.len() != 2 {
+                        return Err("function date_part(text, timestamp) does not exist".into());
+                    }
+                    if vals.iter().any(|v| matches!(v, Value::Null)) {
+                        return Ok(Value::Null);
+                    }
+                    let field = match &vals[0] {
+                        Value::Text(s) => s.clone(),
+                        o => return Err(format!("function date_part field must be text, got {o:?}")),
+                    };
+                    // date_part returns float8. Whole numbers print without a
+                    // fraction, which is what EXTRACT's numeric would not do.
+                    match extract_field(&field, &vals[1])? {
+                        Value::Numeric(d) => Ok(Value::Float(d.to_f64())),
+                        other => Ok(other),
+                    }
+                }
                 "make_date" => {
                     if vals.len() != 3 {
                         return Err("function make_date(int, int, int) does not exist".into());
