@@ -2645,6 +2645,64 @@ impl Parser {
                     } else if self.eat_symbol('*') {
                         self.expect_symbol(')')?;
                         Box::new(Expr::Star)
+                    } else if name == "trim" {
+                        // SQL-standard TRIM([LEADING|TRAILING|BOTH] [set] FROM text)
+                        // and the ordinary trim(text[, set]) call.
+                        let side = if self.eat_keyword("leading") {
+                            "ltrim"
+                        } else if self.eat_keyword("trailing") {
+                            "rtrim"
+                        } else if self.eat_keyword("both") {
+                            "btrim"
+                        } else {
+                            ""
+                        };
+                        if !side.is_empty() {
+                            let set = if self.eat_keyword("from") {
+                                None
+                            } else {
+                                let set = self.parse_expr(0)?;
+                                self.expect_keyword("from")?;
+                                Some(set)
+                            };
+                            let src = self.parse_expr(0)?;
+                            self.expect_symbol(')')?;
+                            return Ok(match set {
+                                Some(set) => Expr::FunctionN {
+                                    name: side.into(),
+                                    args: vec![src, set],
+                                },
+                                None => Expr::Function {
+                                    name: side.into(),
+                                    arg: Box::new(src),
+                                },
+                            });
+                        }
+                        let first = self.parse_expr(0)?;
+                        if self.eat_keyword("from") {
+                            let src = self.parse_expr(0)?;
+                            self.expect_symbol(')')?;
+                            return Ok(Expr::FunctionN {
+                                name: "btrim".into(),
+                                args: vec![src, first],
+                            });
+                        }
+                        let mut args = vec![first];
+                        while self.eat_symbol(',') {
+                            args.push(self.parse_expr(0)?);
+                        }
+                        self.expect_symbol(')')?;
+                        return Ok(if args.len() == 1 {
+                            Expr::Function {
+                                name: "trim".into(),
+                                arg: Box::new(args.remove(0)),
+                            }
+                        } else {
+                            Expr::FunctionN {
+                                name: "trim".into(),
+                                args,
+                            }
+                        });
                     } else if name == "extract" {
                         // EXTRACT(field FROM source): the field is a bare
                         // keyword, not an expression, so parse it directly.

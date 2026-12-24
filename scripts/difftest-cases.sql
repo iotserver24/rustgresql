@@ -1239,3 +1239,15 @@ SELECT regexp_count('abcabc', 'ab'), regexp_count('aaa', 'a');
 SELECT regexp_like('abc', 'a.c'), regexp_like('abc', '^d');
 SELECT regexp_substr('xx123yy', '[0-9]+'), regexp_substr('none', '[0-9]+');
 SELECT regexp_instr('abcabc', 'b'), regexp_instr('abc', 'z');
+
+---
+
+-- SQL-standard TRIM
+SELECT trim(both 'x' from 'xxaxx');
+SELECT trim(leading 'x' from 'xxaxx');
+SELECT trim(trailing 'x' from 'xxaxx');
+SELECT trim('x' from 'xxaxx');
+SELECT trim(both from '  a  ');
+SELECT trim(leading from '  a');
+SELECT trim(trailing from 'a  ');
+SELECT trim(both 'xy' from 'xyax');
