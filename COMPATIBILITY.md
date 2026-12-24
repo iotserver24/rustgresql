@@ -16,10 +16,10 @@ and are never edited.
 
 | Suite | Result |
 |---|---|
-| PostgreSQL 18 official regression (`src/test/regress`) | **PASS 5 / FAIL 220 / BLOCKED 5 / TIMEOUT 1** (231 groups) |
-| Differential suite vs live PostgreSQL 18 | **93 / 93 cases match** |
+| PostgreSQL 18 official regression (`src/test/regress`) | **PASS 9 / FAIL 213 / BLOCKED 5 / TIMEOUT 4** (231 groups) |
+| Differential suite vs live PostgreSQL 18 | **156 / 157 cases match** |
 | Application migrations (real Drizzle schema) | **61 / 61 pass** |
-| Unit tests | **52 / 52 pass** |
+| Unit tests | **53 / 53 pass** |
 
 A group is **PASS** only when it runs to completion with zero server errors.
 Groups needing the C-language support library (`regress.so`) are **BLOCKED**,
@@ -34,6 +34,9 @@ never counted as passing. A group that hangs past the 60 s launcher is
 | +1 | 3/231 | `SERIAL` expands to a real sequence-backed default (it was a bare integer, so every documented INSERT failed NOT NULL). Added `~` / `!~` regex. `delete` passes. |
 | +1 | 4/231 | `IS [NOT] TRUE/FALSE` with boolean type checking, `HAVING` without `GROUP BY`, `ORDER BY` expressions and positional refs, `VACUUM`/`ANALYZE`, `DELETE ... AS alias`. `select_having` passes. `sanity_check` also reaches zero errors. |
 | +1 | 5/231 | Declarative partitioning (RANGE/LIST/HASH/DEFAULT with real routing and transparent parent reads), `RIGHT`/`FULL OUTER JOIN`, `pg_init_privs`/`pg_depend`/`pg_shdepend` catalogs, `pg_class.reltoastrelid`/`relfilenode`/`relrowsecurity`, `ALTER TABLE ATTACH/DETACH PARTITION`, `$n` reported as a missing parameter. `init_privs` passes. |
+| +1 | 6/231 | Tagged dollar quoting (`$tag$...$tag$`) now lexes; `pg_constraint.conindid`/`contype` are exposed; `pg_shmem_allocations_numa` exists and is empty. `numa` passes. |
+| +1 | 7/231 | `pg_input_error_info` returns the four-column row 47 groups read, sharing one validator with `pg_input_is_valid`. `misc_sanity` passes. |
+| +2 | 9/231 | `DEFAULT` is accepted in `VALUES` and `SET` lists and resolves to the column default; multi-argument calls no longer skip postfix parsing (`f(a,b) IS NULL`, `f(a,b) = x`); `current_setting`/`set_config` fold through the session. Harness also sets `PG_ABS_SRCDIR`/`PG_LIBDIR`/`PGTZ`/`PGDATESTYLE` as `pg_regress` does, so data-file groups fail for engine reasons, not a missing path. |
 
 ### Stability findings (this pass)
 

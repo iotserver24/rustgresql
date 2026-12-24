@@ -34,17 +34,19 @@ test=> SELECT * FROM users WHERE id >= 2 ORDER BY id DESC;
 
 | Suite | Result | What it means |
 |---|---|---|
-| **PostgreSQL 18 official regression suite** | **PASS 5 / FAIL 220 / BLOCKED 5 / TIMEOUT 1** (231 groups) | PostgreSQL's own tests, run against rustgres by its own runner |
-| **Differential suite vs live PostgreSQL 18** | **93 / 93 cases match** | Same SQL to both engines on the same machine, comparing output *and* final table state |
+| **PostgreSQL 18 official regression suite** | **PASS 9 / FAIL 213 / BLOCKED 5 / TIMEOUT 4** (231 groups) | PostgreSQL's own tests, run against rustgres by its own runner |
+| **Differential suite vs live PostgreSQL 18** | **156 / 157 cases match** | Same SQL to both engines on the same machine, comparing output *and* final table state |
 | **Application migrations (real Drizzle schema)** | **61 / 61 pass** | A production application schema |
-| **Unit tests** | **52 / 52 pass** | Engine behaviour |
-| Source size | 14,652 lines of Rust | No third-party SQL engine |
+| **Unit tests** | **53 / 53 pass** | Engine behaviour |
+| Source size | ~19,800 lines of Rust | No third-party SQL engine |
 
 The two compatibility numbers measure different things, and both are honest:
 
-- **87/87 differential** is the number that decides whether an application can
-  switch. It is the SQL an ORM or driver actually emits.
-- **4/231 official** is PostgreSQL's own suite, which tests engine internals
+- **156/157 differential** is the number that decides whether an application
+  can switch. It is the SQL an ORM or driver actually emits. The one remaining
+  difference is `current_setting('TimeZone')`: this engine reports its fixed
+  `UTC`, the test PostgreSQL reports its cluster's `Etc/UTC`.
+- **9/231 official** is PostgreSQL's own suite, which tests engine internals
   and whole subsystems. A group passes only with *zero* errors out of 30–900
   statements, so a group rarely flips until every feature it touches exists.
 

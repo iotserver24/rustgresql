@@ -106,16 +106,18 @@ runner sets 8 GB because a few groups need it.
 
 | Suite | Result |
 |---|---|
-| PostgreSQL 18 official regression | **PASS 5 / FAIL 220 / BLOCKED 5 / TIMEOUT 1** of 231 groups |
-| Differential vs live PostgreSQL 18 | **93 / 93 case groups match** |
+| PostgreSQL 18 official regression | **PASS 9 / FAIL 213 / BLOCKED 5 / TIMEOUT 4** of 231 groups |
+| Differential vs live PostgreSQL 18 | **156 / 157 case groups match** |
 | Application migrations (real Drizzle schema) | **61 / 61 pass** |
-| Unit tests | **52 / 52 pass** |
+| Unit tests | **53 / 53 pass** |
 
 **Read the two compatibility numbers correctly.** They measure different things:
 
-- **93/93 differential** = the SQL an application/ORM actually emits. This is
-  the number that decides whether someone can switch. It is essentially done.
-- **5/231 official** = PostgreSQL's own suite, which tests engine internals and
+- **156/157 differential** = the SQL an application/ORM actually emits. This is
+  the number that decides whether someone can switch. It is essentially done;
+  the single remaining difference is `current_setting('TimeZone')`, where this
+  engine reports its fixed `UTC` and the test cluster reports `Etc/UTC`.
+- **9/231 official** = PostgreSQL's own suite, which tests engine internals and
   whole subsystems. A group passes only with **zero** errors out of 30–900
   statements, so a group rarely flips until every feature it touches exists.
 

@@ -11,7 +11,7 @@ Compatibility first. Optimization is the user's later job. Do not stop between s
 
 ## Where tests run
 
-All builds and suites run in e2b sandbox `i9kttimyqgofwo0uijk6m` (16 GB). The previous sandbox `il8h1i26odo1k4v4werel` is gone. This one has PostgreSQL 18.7 from apt and a Rust toolchain. It does not yet have the PostgreSQL source tree, so the official regression suite cannot run until that tree is installed. Never compile the suite on the laptop. The local scripts copy the tree in.
+All builds and suites run in e2b sandbox `i9kttimyqgofwo0uijk6m` (16 GB). The previous sandbox `il8h1i26odo1k4v4werel` is gone. This one has PostgreSQL 18.7 from apt, a Rust toolchain, and a sparse checkout of the PostgreSQL 18 source (`REL_18_STABLE`, `src/test/regress` only) at `/home/user/pg-tests`. The official suite runs against it now. Never compile the suite on the laptop; the local scripts drive the sandbox.
 
 | Path in the sandbox | What |
 |---|---|
@@ -59,6 +59,19 @@ Unsupported syntax must return an error. Never ignore it. Never trade transactio
 - View expansion uses `view_stack`. A stack overflow is not catchable by `catch_unwind`.
 - Index entries are row positions. Any prune or delete that shifts rows must call `index_rebuild`.
 - `stmt_cache` in `src/protocol.rs` is capped. Do not remove the cap.
+- `sbx.files.write` silently ignores *relative* paths. The sandbox scripts shipped
+  a stale tree that way and a build "passed" against code that never arrived.
+  Ship absolute paths and verify a remote hash.
+- pg_regress sets `PG_ABS_SRCDIR`, `PG_LIBDIR`, `PGTZ`, `PGDATESTYLE` and
+  `LC_MESSAGES=C` before running psql. Without them, every group that reads a
+  data file fails on a missing path instead of on engine behaviour.
+- `pkill -f <pat>` self-matches the invoking shell, because the wrapper's argv
+  contains the pattern. Use `pkill -x <basename>`, or build the pattern from
+  concatenated parts inside a script file.
+- `parse_expr` applies postfix operators (casts, subscripts, `IS NULL`,
+  comparisons) only after the primary match produces a value. An early
+  `return Ok(...)` inside a primary arm skips them, which is how every
+  two-argument function call once became unusable in a predicate.
 
 ## Scoreboard
 
