@@ -6258,21 +6258,7 @@ fn eval(
                     o => return Err(format!("function md5 requires text, got {o:?}")),
                 }),
                 "initcap" => Ok(match v {
-                    Value::Text(s) => Value::Text(
-                        s.split(' ')
-                            .map(|w| {
-                                let mut c = w.chars();
-                                match c.next() {
-                                    Some(f) => {
-                                        f.to_uppercase().collect::<String>()
-                                            + &c.as_str().to_lowercase()
-                                    }
-                                    None => String::new(),
-                                }
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                    ),
+                    Value::Text(s) => Value::Text(initcap_text(&s)),
                     Value::Null => Value::Null,
                     o => return Err(format!("function initcap requires text, got {o:?}")),
                 }),
@@ -6851,11 +6837,19 @@ fn eval(
                     }
                 },
                 "left" => {
-                    if let (Some(Value::Text(s)), Some(Value::Int(n))) = (vals.first(), vals.get(1)) {
-                        let take = if *n >= 0 { *n as usize } else { 0 };
-                        Ok(Value::Text(s.chars().take(take).collect()))
-                    } else {
-                        Ok(Value::Null)
+                    match (vals.first(), vals.get(1)) {
+                        (Some(Value::Null), _) | (_, Some(Value::Null)) | (None, _) => Ok(Value::Null),
+                        (Some(Value::Text(s)), Some(Value::Int(n))) => {
+                            let chars: Vec<char> = s.chars().collect();
+                            // A negative count keeps all but the last |n| characters.
+                            let take = if *n >= 0 {
+                                (*n as usize).min(chars.len())
+                            } else {
+                                chars.len().saturating_sub((-*n) as usize)
+                            };
+                            Ok(Value::Text(chars.into_iter().take(take).collect()))
+                        }
+                        _ => Err("function left(text, integer) does not exist".into()),
                     }
                 }
                 "right" => match (vals.first(), vals.get(1)) {
@@ -7432,6 +7426,26 @@ fn as_f64(v: &Value) -> Result<f64, String> {
         Value::Numeric(d) => Ok(d.to_f64()),
         v => Err(format!("expected a number, got {v:?}")),
     }
+}
+
+/// First alphanumeric of each word upper, the rest of the word lower.
+fn initcap_text(s: &str) -> String {
+    let mut out = String::new();
+    let mut new_word = true;
+    for c in s.chars() {
+        if c.is_alphanumeric() {
+            if new_word {
+                out.extend(c.to_uppercase());
+                new_word = false;
+            } else {
+                out.extend(c.to_lowercase());
+            }
+        } else {
+            out.push(c);
+            new_word = true;
+        }
+    }
+    out
 }
 
 fn quote_ident_text(s: &str) -> String {

@@ -1116,3 +1116,11 @@ SELECT format('%1$s %1$s', 'x');
 SELECT format('%I', 'Foo'), format('%I', 'foo');
 SELECT format('%L', 'a''b'), format('%L', NULL);
 SELECT format('[%10s]', 'ab');
+
+---
+
+-- initcap word boundaries, reverse, repeat, and negative left()
+SELECT initcap('hi THERE'), initcap('hello-world');
+SELECT reverse('abcé'), reverse('');
+SELECT repeat('ab', 3), repeat('ab', 0), repeat('ab', -1);
+SELECT left('abcde', -2), left('abcde', 2), left('ab', -5);
