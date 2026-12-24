@@ -6570,6 +6570,20 @@ fn eval(
                         Some(Value::Null) | None => return Ok(Value::Null),
                         o => return Err(format!("substr requires text, got {o:?}")),
                     };
+                    // substring(text FROM pattern) — the match, or NULL.
+                    if let Some(Value::Text(pat)) = vals.get(1) {
+                        if vals.len() > 2 {
+                            return Err("substring escape form is not supported".into());
+                        }
+                        let chars: Vec<char> = s.chars().collect();
+                        let found = find_regex(&chars, pat, false)?;
+                        return Ok(match found {
+                            Some((a, b)) if b > a || pat.is_empty() => {
+                                Value::Text(chars[a..b].iter().collect())
+                            }
+                            Some(_) | None => Value::Null,
+                        });
+                    }
                     let start = match vals.get(1) {
                         Some(Value::Int(i)) => *i,
                         Some(Value::Null) | None => return Ok(Value::Null),

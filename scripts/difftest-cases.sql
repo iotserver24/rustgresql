@@ -1169,3 +1169,14 @@ SELECT regexp_replace('abc', 'x', 'y');
 SELECT regexp_replace(NULL, 'a', 'b');
 SELECT regexp_replace('a.b', 'a.b', 'Z');
 SELECT regexp_replace('axb', '^a.*b$', 'Z');
+
+---
+
+-- substring(text FROM pattern) returns the match, or NULL
+SELECT substring('foobar' FROM 'o.b');
+SELECT substring('foobar' FROM 'x');
+SELECT substring('foobar' FROM '^f.*');
+SELECT substring(NULL FROM 'a');
+SELECT substring('foobar' FROM NULL);
+SELECT substring('AbC' FROM 'b');
+SELECT substring('abc123' FROM '[0-9]+');
