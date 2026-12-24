@@ -3402,7 +3402,7 @@ impl Executor {
         // everything (count(*)'s earlier fast path already returned).
         let is_aggregate = sel.items.iter().any(|it| matches!(it,
             SelectItem::Expr { expr: Expr::Function { name, .. }, .. }
-            if matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max"))
+            if is_agg_name(name))
             || matches!(it, SelectItem::Expr { expr: Expr::DistinctAgg { .. }, .. })
             || matches!(it, SelectItem::Expr { expr: Expr::FilterAgg { .. }, .. }))
             // HAVING without GROUP BY still makes this an aggregate query over
@@ -4672,6 +4672,31 @@ fn dedup_rows(rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
 /// reported even when the table has no rows (PostgreSQL reports it at plan
 /// time; deferring to per-row evaluation made the error disappear on an empty
 /// table, silently returning success).
+fn is_agg_name(name: &str) -> bool {
+    matches!(
+        name,
+        "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "every"
+    )
+}
+
+/// bool_and ignores nulls. Any false makes the result false. Any true with
+/// no false makes bool_or true. No non-null input is NULL.
+fn bool_fold(vals: &[&Value], or: bool) -> Result<Value, String> {
+    if vals.is_empty() {
+        return Ok(Value::Null);
+    }
+    let mut saw_true = false;
+    let mut saw_false = false;
+    for v in vals {
+        match v {
+            Value::Bool(true) => saw_true = true,
+            Value::Bool(false) => saw_false = true,
+            other => return Err(format!("boolean aggregate requires boolean, got {other:?}")),
+        }
+    }
+    Ok(Value::Bool(if or { saw_true } else { !saw_false }))
+}
+
 /// Does the expression contain an aggregate call anywhere?
 fn expr_has_aggregate(e: &Expr) -> bool {
     let mut found = false;
@@ -4679,7 +4704,7 @@ fn expr_has_aggregate(e: &Expr) -> bool {
     while let Some(e) = stack.pop() {
         match e {
             Expr::Function { name, arg } => {
-                if matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max") {
+                if is_agg_name(name) {
                     found = true;
                 }
                 stack.push(arg);
@@ -4715,7 +4740,7 @@ fn is_aggregate_expr(e: &Expr) -> bool {
     matches!(
         e,
         Expr::Function { name, .. }
-            if matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max")
+            if is_agg_name(name)
     ) || matches!(e, Expr::DistinctAgg { .. } | Expr::FilterAgg { .. } | Expr::WindowFn { .. })
 }
 
@@ -5418,7 +5443,7 @@ fn eval_aggregate(
                 other => Err(format!("aggregate {other}(DISTINCT ...) is not supported")),
             }
         }
-        Expr::Function { name, arg } if matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max") => {
+        Expr::Function { name, arg } if is_agg_name(name) => {
             // count(*): rows in the group, no per-row eval (Star is not a value).
             if name == "count" && matches!(**arg, Expr::Star) {
                 return Ok(Value::Int(grp.len() as i64));
@@ -5493,6 +5518,8 @@ fn eval_aggregate(
                     .max_by(|a, b| cmp_values((**a).clone(), (**b).clone()))
                     .map(|v| (*v).clone())
                     .unwrap_or(Value::Null)),
+                "bool_and" | "every" => bool_fold(&non_null, false),
+                "bool_or" => bool_fold(&non_null, true),
                 _ => unreachable!(),
             }
         }

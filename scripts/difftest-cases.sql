@@ -1133,3 +1133,14 @@ SELECT to_hex(255), to_hex(0), to_hex(4095);
 SELECT div(9, 4), div(-9, 4), div(9, -4);
 SELECT gcd(12, 18), lcm(6, 8), gcd(0, 5);
 SELECT num_nonnulls(1, NULL, 2), num_nulls(1, NULL, NULL);
+
+---
+
+-- bool_and / bool_or / every ignore nulls
+CREATE TABLE ba (id int, b boolean);
+INSERT INTO ba VALUES (1, true), (2, false), (3, NULL);
+SELECT bool_and(b), bool_or(b) FROM ba;
+SELECT bool_and(b), bool_or(b) FROM ba WHERE b IS TRUE;
+SELECT bool_and(b), bool_or(b) FROM ba WHERE b IS NOT TRUE;
+SELECT bool_and(b) FROM ba WHERE b IS NULL;
+SELECT every(b) FROM ba WHERE id = 1;
