@@ -1280,6 +1280,19 @@ SELECT (-2) & 7;
 
 ---
 
+-- make_time and make_timestamp
+SELECT make_time(1, 2, 3);
+SELECT make_time(1, 2, 3.5);
+SELECT make_time(0, 0, 0);
+SELECT make_time(24, 0, 0);
+SELECT make_timestamp(2020, 1, 2, 3, 4, 5);
+SELECT make_timestamp(2020, 1, 2, 3, 4, 5.25);
+SELECT make_timestamp(2020, 2, 29, 0, 0, 0);
+SELECT make_time(1, 2, NULL);
+SELECT make_time(1, 60, 0);
+
+---
+
 -- setseed makes random() repeatable; the seed must stay in [-1, 1]
 SELECT setseed(0);
 SELECT random(), random(), random();

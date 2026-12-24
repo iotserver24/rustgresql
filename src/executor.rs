@@ -7182,6 +7182,65 @@ fn eval(
                     }
                     Ok(Value::Text(format!("{y:04}-{m:02}-{d:02}")))
                 }
+                "make_time" => {
+                    if vals.len() != 3 {
+                        return Err("function make_time(int, int, double precision) does not exist".into());
+                    }
+                    if vals.iter().any(|v| matches!(v, Value::Null)) {
+                        return Ok(Value::Null);
+                    }
+                    let h = clock_int(&vals[0], "hour")?;
+                    let mi = clock_int(&vals[1], "minute")?;
+                    let (sec, frac) = clock_seconds(&vals[2])?;
+                    if h < 0 || h > 24 || mi < 0 || mi > 59 || sec < 0 || sec > 59
+                        || (h == 24 && (mi != 0 || sec != 0 || frac.is_some()))
+                    {
+                        return Err(format!(
+                            "time field value out of range: {h}:{mi:02}:{sec:02}"
+                        ));
+                    }
+                    let sec_txt = match frac {
+                        Some(f) => format!("{sec:02}.{f}"),
+                        None => format!("{sec:02}"),
+                    };
+                    Ok(Value::Text(format!("{h:02}:{mi:02}:{sec_txt}")))
+                }
+                "make_timestamp" => {
+                    if vals.len() != 6 {
+                        return Err(
+                            "function make_timestamp(int, int, int, int, int, double precision) does not exist"
+                                .into(),
+                        );
+                    }
+                    if vals.iter().any(|v| matches!(v, Value::Null)) {
+                        return Ok(Value::Null);
+                    }
+                    let y = clock_int(&vals[0], "year")?;
+                    let mo = clock_int(&vals[1], "month")?;
+                    let d = clock_int(&vals[2], "day")?;
+                    let h = clock_int(&vals[3], "hour")?;
+                    let mi = clock_int(&vals[4], "minute")?;
+                    let (sec, frac) = clock_seconds(&vals[5])?;
+                    let dim = match mo {
+                        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                        4 | 6 | 9 | 11 => 30,
+                        2 if is_leap(y) => 29,
+                        2 => 28,
+                        _ => 0,
+                    };
+                    if y == 0 || mo < 1 || mo > 12 || d < 1 || d > dim || h < 0 || h > 23
+                        || mi < 0 || mi > 59 || sec < 0 || sec > 59
+                    {
+                        return Err("timestamp field value out of range".into());
+                    }
+                    let sec_txt = match frac {
+                        Some(f) => format!("{sec:02}.{f}"),
+                        None => format!("{sec:02}"),
+                    };
+                    Ok(Value::Text(format!(
+                        "{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{sec_txt}"
+                    )))
+                }
                 "mod" => match (vals.first(), vals.get(1)) {
                     (Some(Value::Int(a)), Some(Value::Int(b))) => {
                         if *b == 0 {
@@ -9311,6 +9370,41 @@ fn iso_week(y: i64, mo: u32, d: u32) -> i64 {
         }
     }
     week
+}
+
+fn clock_int(v: &Value, which: &str) -> Result<i64, String> {
+    match v {
+        Value::Int(i) => Ok(*i),
+        Value::Numeric(d) if d.scale == 0 => Ok(d.digits as i64),
+        o => Err(format!("time field {which} must be an integer, got {o:?}")),
+    }
+}
+
+fn clock_seconds(v: &Value) -> Result<(i64, Option<String>), String> {
+    match v {
+        Value::Int(i) => Ok((*i, None)),
+        Value::Numeric(d) if d.scale == 0 => Ok((d.digits as i64, None)),
+        Value::Numeric(d) => {
+            let text = d.to_string();
+            let (w, f) = text.split_once('.').unwrap_or((text.as_str(), ""));
+            let whole = w.parse::<i64>().map_err(|_| "bad seconds".to_string())?;
+            Ok((whole, Some(f.to_string())))
+        }
+        Value::Float(f) => {
+            if !f.is_finite() {
+                return Err("time field value out of range".into());
+            }
+            if f.fract() == 0.0 {
+                Ok((*f as i64, None))
+            } else {
+                let text = format_float(*f);
+                let (w, f) = text.split_once('.').unwrap_or((text.as_str(), ""));
+                let whole = w.parse::<i64>().map_err(|_| "bad seconds".to_string())?;
+                Ok((whole, Some(f.to_string())))
+            }
+        }
+        o => Err(format!("time field seconds must be a number, got {o:?}")),
+    }
 }
 
 fn is_leap(y: i64) -> bool {
