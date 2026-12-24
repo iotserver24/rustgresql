@@ -804,10 +804,22 @@ impl Parser {
                     name.push_str(&self.parse_ident()?);
                 }
                 if self.eat_symbol('=') || self.eat_keyword("to") {
-                    // value may be a literal, an identifier, or a list
+                    // value may be a literal, an identifier, or a list; keep
+                    // the text so current_setting() reports what was set.
+                    let mut val = String::new();
                     while !matches!(self.peek(), Token::Eof | Token::Symbol(';')) {
-                        let _ = self.next();
+                        let t = self.next();
+                        if !val.is_empty() && matches!(&t, Token::Ident(_) | Token::Number(_)) {
+                            val.push(' ');
+                        }
+                        val.push_str(&match &t {
+                            Token::Ident(s) | Token::Number(s) => s.clone(),
+                            Token::Str(s) => s.clone(),
+                            other => format!("{other:?}"),
+                        });
                     }
+                    self.eat_symbol(';');
+                    return Ok(Statement::SetValue { param: name, value: val });
                 }
                 self.eat_symbol(';');
                 Ok(Statement::Set { param: name })
@@ -1727,6 +1739,15 @@ impl Parser {
         Ok(Statement::DropTable { name, if_exists })
     }
 
+    /// An expression in a value list, where `DEFAULT` is also legal.
+    fn parse_value_expr(&mut self) -> Result<Expr, String> {
+        if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("default")) {
+            self.next();
+            return Ok(Expr::Default);
+        }
+        self.parse_expr(0)
+    }
+
     fn parse_insert(&mut self) -> Result<Statement, String> {
         self.expect_keyword("insert")?;
         self.expect_keyword("into")?;
@@ -1800,7 +1821,7 @@ impl Parser {
             self.expect_symbol('(')?;
             let mut row = Vec::new();
             loop {
-                row.push(self.parse_expr(0)?);
+                row.push(self.parse_value_expr()?);
                 if self.eat_symbol(',') {
                     continue;
                 }
@@ -1876,7 +1897,7 @@ impl Parser {
                     self.expect_symbol('(')?;
                     let mut row = Vec::new();
                     loop {
-                        row.push(self.parse_expr(0)?);
+                        row.push(self.parse_value_expr()?);
                         if self.eat_symbol(',') {
                             continue;
                         }
@@ -2417,7 +2438,7 @@ impl Parser {
         loop {
             let col = self.parse_ident()?;
             self.expect_symbol('=')?;
-            let val = self.parse_expr(0)?;
+            let val = self.parse_value_expr()?;
             assignments.push((col, val));
             if self.eat_symbol(',') {
                 continue;
@@ -2633,7 +2654,10 @@ impl Parser {
                     },
                 }
             }
-            Token::Ident(name) => {
+            // A labeled block so a call like `f(a, b)` can produce its value and
+            // still reach the postfix/operator loop below: `f(a, b) IS NULL`
+            // and `f(a, b) = x` are ordinary operands.
+            Token::Ident(name) => 'ident: {
                 // window function: fn(...) OVER ([PARTITION BY ...] [ORDER BY ...])
                 if self.eat_symbol('(') {
                     // count(DISTINCT x) / sum(DISTINCT x) / avg(DISTINCT x):
@@ -2641,7 +2665,7 @@ impl Parser {
                     if self.eat_keyword("distinct") {
                         let inner = self.parse_expr(0)?;
                         self.expect_symbol(')')?;
-                        return Ok(Expr::DistinctAgg { name, arg: Box::new(inner) });
+                        break 'ident Expr::DistinctAgg { name, arg: Box::new(inner) };
                     }
                     let arg: Box<Expr> = if self.eat_symbol(')') {
                         // zero-arg call: now(), gen_random_uuid() — Star marks
@@ -2673,7 +2697,7 @@ impl Parser {
                             };
                             let src = self.parse_expr(0)?;
                             self.expect_symbol(')')?;
-                            return Ok(match set {
+                            break 'ident match set {
                                 Some(set) => Expr::FunctionN {
                                     name: side.into(),
                                     args: vec![src, set],
@@ -2682,23 +2706,23 @@ impl Parser {
                                     name: side.into(),
                                     arg: Box::new(src),
                                 },
-                            });
+                            }
                         }
                         let first = self.parse_expr(0)?;
                         if self.eat_keyword("from") {
                             let src = self.parse_expr(0)?;
                             self.expect_symbol(')')?;
-                            return Ok(Expr::FunctionN {
+                            break 'ident Expr::FunctionN {
                                 name: "btrim".into(),
                                 args: vec![src, first],
-                            });
+                            }
                         }
                         let mut args = vec![first];
                         while self.eat_symbol(',') {
                             args.push(self.parse_expr(0)?);
                         }
                         self.expect_symbol(')')?;
-                        return Ok(if args.len() == 1 {
+                        break 'ident if args.len() == 1 {
                             Expr::Function {
                                 name: "trim".into(),
                                 arg: Box::new(args.remove(0)),
@@ -2708,7 +2732,7 @@ impl Parser {
                                 name: "trim".into(),
                                 args,
                             }
-                        });
+                        }
                     } else if name == "extract" {
                         // EXTRACT(field FROM source): the field is a bare
                         // keyword, not an expression, so parse it directly.
@@ -2719,7 +2743,7 @@ impl Parser {
                         self.expect_keyword("from")?;
                         let source = self.parse_expr(0)?;
                         self.expect_symbol(')')?;
-                        return Ok(Expr::Extract { field, source: Box::new(source) });
+                        break 'ident Expr::Extract { field, source: Box::new(source) }
                     } else if name == "position" {
                         // position(substring IN string) -> strpos(string, substring).
                         // The needle is parsed without operators so the `in`
@@ -2728,10 +2752,10 @@ impl Parser {
                         self.expect_keyword("in")?;
                         let hay = self.parse_expr(0)?;
                         self.expect_symbol(')')?;
-                        return Ok(Expr::FunctionN {
+                        break 'ident Expr::FunctionN {
                             name: "position".into(),
                             args: vec![needle, hay],
-                        });
+                        }
                     } else if name == "overlay" {
                         // overlay(base PLACING new FROM start [FOR count])
                         let base = self.parse_expr(0)?;
@@ -2744,10 +2768,10 @@ impl Parser {
                             args.push(self.parse_expr(0)?);
                         }
                         self.expect_symbol(')')?;
-                        return Ok(Expr::FunctionN {
+                        break 'ident Expr::FunctionN {
                             name: "overlay".into(),
                             args,
-                        });
+                        }
                     } else if name == "substring" || name == "substr" {
                         // Two accepted shapes, disambiguated after the first
                         // operand: SQL-standard `substring(x FROM a [FOR b])`
@@ -2760,14 +2784,14 @@ impl Parser {
                                 args.push(self.parse_expr(0)?);
                             }
                             self.expect_symbol(')')?;
-                            return Ok(Expr::FunctionN { name: "substr".into(), args });
+                            break 'ident Expr::FunctionN { name: "substr".into(), args }
                         } else {
                             let mut args = vec![first];
                             while self.eat_symbol(',') {
                                 args.push(self.parse_expr(0)?);
                             }
                             self.expect_symbol(')')?;
-                            return Ok(Expr::FunctionN { name: "substr".into(), args });
+                            break 'ident Expr::FunctionN { name: "substr".into(), args }
                         }
                     } else {
                         let a = self.parse_expr(0)?;
@@ -2783,7 +2807,7 @@ impl Parser {
                                 break;
                             }
                             self.expect_symbol(')')?;
-                            return Ok(Expr::FunctionN { name, args: a2 });
+                            break 'ident Expr::FunctionN { name, args: a2 }
                         }
                         self.expect_symbol(')')?;
                         Box::new(a)
@@ -2814,7 +2838,7 @@ impl Parser {
                         None
                     };
                     if let Some(f) = filtered {
-                        return Ok(*f);
+                        break 'ident *f
                     }
                     if self.eat_keyword("over") {
                         self.expect_symbol('(')?;
@@ -2843,7 +2867,7 @@ impl Parser {
                             }
                         }
                         self.expect_symbol(')')?;
-                        return Ok(Expr::WindowFn { name, args: vec![(*arg).clone()], partition_by, order_by });
+                        break 'ident Expr::WindowFn { name, args: vec![(*arg).clone()], partition_by, order_by }
                     }
                     // single-arg / zero-arg call: now(), count(*), sum(x).
                     // Produce the value (NOT `return`) so the binary-op loop

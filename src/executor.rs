@@ -651,24 +651,7 @@ impl Executor {
                 self.update(table, alias.as_deref(), assignments, from.as_ref(), where_clause.as_ref(), db)
             }
             Statement::Show { param } => {
-                let v = match param.as_str() {
-                    "server_version" => "18.0 (rustgres)",
-                    "server_version_num" => "180000",
-                    "transaction_isolation" => "read committed",
-                    "max_identifier_length" => "63",
-                    "integer_datetimes" => "on",
-                    "standard_conforming_strings" => "on",
-                    "TimeZone" => "UTC",
-                    "client_encoding" => "UTF8",
-                    "DateStyle" => "ISO, MDY",
-                    "search_path" => "\"$user\", public",
-                    "server_encoding" => "UTF8",
-                    "IntervalStyle" => "postgres",
-                    "application_name" => "",
-                    "is_superuser" => "on",
-                    "session_authorization" => "postgres",
-                    _ => return Err(format!("unrecognized configuration parameter \"{param}\"")),
-                };
+                let v = self.session.guc(&param)?;
                 Ok(QueryResult {
                     columns: vec![(param.clone(), "text".into())],
                     rows: vec![vec![Some(v.to_string())]],
@@ -676,6 +659,11 @@ impl Executor {
                 })
             }
             Statement::Set { .. } => Ok(QueryResult::empty("SET")),
+            Statement::SetValue { param, value } => {
+                // Stored so SHOW and current_setting() agree with what was set.
+                self.session.settings.insert(param.to_lowercase(), value.clone());
+                Ok(QueryResult::empty("SET"))
+            }
             Statement::NoOp(tag) => Ok(QueryResult::empty(tag)),
             Statement::DoBlock { body } => {
                 // Run the block's statements in this session (same txn), like
@@ -1439,7 +1427,16 @@ impl Executor {
                     }
                 }
                 for (idx, expr) in target_idx.iter().zip(expr_row) {
-                    let v = eval(expr, None, None)?;
+                    // DEFAULT in a value list takes the column's own default,
+                    // including a sequence-backed one.
+                    let v = if matches!(expr, Expr::Default) {
+                        match &table.columns[*idx].2 {
+                            Some(d) => eval_default_with_sequences(d, &mut seqs)?,
+                            None => Value::Null,
+                        }
+                    } else {
+                        eval(expr, None, None)?
+                    };
                     values[*idx] = coerce(v, &table.columns[*idx].1)?;
                 }
                 table.next_oid += 1;
@@ -2633,7 +2630,12 @@ impl Executor {
         }
         // Session parameters are known here and never vary per row, so the
         // call is folded to a literal before `eval` (which has no session).
+        // A one-argument call parses as Function{arg}, not FunctionN.
         match expr {
+            Expr::Function { name, arg } if name == "current_setting" => {
+                let a = self.resolve_subqueries(arg, db)?;
+                return self.current_setting_expr(std::slice::from_ref(&a));
+            }
             Expr::FunctionN { name, args } if name == "current_setting" => {
                 let mut resolved = Vec::with_capacity(args.len());
                 for a in args {
@@ -4470,7 +4472,7 @@ impl Executor {
                         .iter()
                         .position(|(n, _, _)| n == col)
                         .ok_or_else(|| format!("column \"{col}\" does not exist"))?;
-                    let v = eval(expr, Some(&cols), Some(&row.values))?;
+                    let v = update_value(expr, &cols, cidx, &row.values)?;
                     staged.push((cidx, coerce(v, &cols[cidx].1)?));
                 }
                 // Constraint check on the post-update values: the old row
@@ -4586,7 +4588,7 @@ impl Executor {
                         .iter()
                         .position(|(n, _, _)| n == col)
                         .ok_or_else(|| format!("column \"{col}\" does not exist"))?;
-                    let v = eval(expr, Some(eval_cols), Some(eval_row))?;
+                    let v = update_value(expr, eval_cols, idx, eval_row)?;
                     staged.push((idx, coerce(v, &cols[idx].1)?));
                 }
                 // Constraints apply to in-place updates too: skipping them
@@ -4623,7 +4625,7 @@ impl Executor {
                     .iter()
                     .position(|(n, _, _)| n == col)
                     .ok_or_else(|| format!("column \"{col}\" does not exist"))?;
-                let v = eval(expr, Some(eval_cols), Some(eval_row))?;
+                let v = update_value(expr, eval_cols, idx, eval_row)?;
                 new_vals[idx] = coerce(v, &cols[idx].1)?;
             }
             // Constraint check on the post-update values (old row excluded
@@ -7954,22 +7956,18 @@ fn eval(
                 "pg_notify" => Ok(Value::Null),
                 "pg_input_is_valid" => {
                     let text = match vals.first() {
-                        Some(Value::Text(s)) => s.as_str(),
+                        Some(Value::Text(s)) => s.clone(),
                         Some(Value::Null) | None => return Ok(Value::Bool(false)),
-                        Some(o) => return Ok(Value::Bool(!format!("{o:?}").is_empty())),
+                        Some(o) => format!("{o:?}"),
                     };
                     let ty = match vals.get(1) {
-                        Some(Value::Text(s)) => s.to_ascii_lowercase(),
+                        Some(Value::Text(s)) => s.clone(),
                         _ => return Ok(Value::Bool(false)),
                     };
-                    let ok = match ty.as_str() {
-                        "integer" | "int" | "int4" | "int8" | "bigint" => text.parse::<i64>().is_ok(),
-                        "boolean" | "bool" => matches!(text, "true" | "false" | "t" | "f"),
-                        "text" | "varchar" | "name" => true,
-                        "numeric" => text.parse::<f64>().is_ok() || text.eq_ignore_ascii_case("nan"),
-                        _ => !text.is_empty(),
-                    };
-                    Ok(Value::Bool(ok))
+                    // Same validation the non-throwing companion reports on,
+                    // so the two functions can never disagree.
+                    let (_, code) = input_error_info(&text, &ty);
+                    Ok(Value::Bool(code == "00000"))
                 }
                 _ => Err(format!("function {name} does not exist")),
             }
@@ -7989,6 +7987,10 @@ fn eval(
                 None => Ok(Value::Null),
             }
         }
+        // DEFAULT only has meaning as an INSERT/UPDATE target value, where the
+        // statement resolves it against the column's default expression. Any
+        // other position is a syntax error in PostgreSQL.
+        Expr::Default => Err("DEFAULT is not allowed in this context".to_string()),
         Expr::In { expr, values, negated, .. } => {
             // subqueries are pre-resolved into values by resolve_subqueries()
             let vals = values.as_ref().ok_or("internal: unresolved subquery")?;
@@ -9692,6 +9694,259 @@ fn coerce(v: Value, ty: &DataType) -> Result<Value, String> {
         }
         (v, t) => return Err(format!("cannot store {v:?} in column of type {t:?}")),
     })
+}
+
+/// Evaluate one UPDATE SET value. `DEFAULT` resolves to the target column's
+/// declared default (NULL when it has none), which is what PostgreSQL does;
+/// every other expression evaluates normally.
+fn update_value(
+    expr: &Expr,
+    cols: &[(String, DataType, Option<Expr>)],
+    idx: usize,
+    row: &Vec<Value>,
+) -> Result<Value, String> {
+    if matches!(expr, Expr::Default) {
+        return match &cols[idx].2 {
+            Some(d) => eval_default_with_sequences(d, &mut HashMap::new()),
+            None => Ok(Value::Null),
+        };
+    }
+    eval(expr, Some(cols), Some(row))
+}
+
+/// Validate `value` against a type name the way `pg_input_is_valid` and
+/// `pg_input_error_info` must, reusing the same parsers that coerce() drives.
+/// Returns the human-readable message and the SQLSTATE PostgreSQL reports for
+/// that class of failure. An unparseable or unknown type name is reported as
+/// an undefined object, which is what PostgreSQL raises for a bad type name.
+pub fn input_error_info(value: &str, ty_name: &str) -> (String, &'static str) {
+    let base = ty_name.trim().to_ascii_lowercase();
+    let (name, modifier) = match base.split_once('(') {
+        Some((n, rest)) => (n.trim().to_string(), Some(rest.trim_end_matches(')').to_string())),
+        None => (base.clone(), None),
+    };
+    // Length-limited character types are the one case whose message names the
+    // declared length rather than the type.
+    if matches!(name.as_str(), "varchar" | "character varying" | "char" | "character" | "bpchar") {
+        let limit: usize = modifier
+            .as_deref()
+            .and_then(|m| m.split(',').next())
+            .and_then(|m| m.trim().parse().ok())
+            .unwrap_or(1);
+        let display = if matches!(name.as_str(), "char" | "character" | "bpchar") {
+            if let Some(m) = &modifier {
+                format!("character({m})")
+            } else {
+                "character(1)".to_string()
+            }
+        } else if let Some(m) = &modifier {
+            format!("character varying({m})")
+        } else {
+            "character varying".to_string()
+        };
+        // char(n) pads and truncates trailing spaces; varchar(n) truncates.
+        let effective = if matches!(name.as_str(), "char" | "character" | "bpchar") {
+            value.trim_end().chars().count()
+        } else {
+            value.chars().count()
+        };
+        return if effective > limit {
+            (format!("value too long for type {display}"), "22001")
+        } else {
+            (String::new(), "00000")
+        };
+    }
+    let invalid = || (format!("invalid input syntax for type {base}: \"{value}\""), "22P02");
+    let check = match name.as_str() {
+        "int" | "integer" | "int4" | "smallint" | "int2" => {
+            value.trim().parse::<i32>().map(|_| ()).map_err(|_| ())
+        }
+        "bigint" | "int8" => value.trim().parse::<i64>().map(|_| ()).map_err(|_| ()),
+        "oid" | "xid" | "cid" => value.trim().parse::<u32>().map(|_| ()).map_err(|_| ()),
+        "real" | "float4" | "double" | "float8" | "float" => {
+            value.trim().parse::<f64>().map(|_| ()).map_err(|_| ())
+        }
+        "numeric" | "decimal" => Decimal::parse(value.trim()).map(|_| ()).map_err(|_| ()),
+        "bool" | "boolean" => match value.trim().to_ascii_lowercase().as_str() {
+            "t" | "true" | "y" | "yes" | "on" | "1" | "f" | "false" | "n" | "no" | "off" | "0" => Ok(()),
+            _ => Err(()),
+        },
+        "text" | "name" | "varchar" | "unknown" => return (String::new(), "00000"),
+        "uuid" => is_valid_uuid(&value.trim().to_ascii_lowercase()).then_some(()).ok_or(()),
+        "macaddr" => canonical_macaddr(value).map(|_| ()).map_err(|_| ()),
+        "point" => canonical_point(value).map(|_| ()).map_err(|_| ()),
+        "circle" => canonical_circle(value).map(|_| ()).map_err(|_| ()),
+        "box" => canonical_box(value).map(|_| ()).map_err(|_| ()),
+        "lseg" => canonical_lseg(value).map(|_| ()).map_err(|_| ()),
+        "path" => canonical_path(value).map(|_| ()).map_err(|_| ()),
+        "polygon" => canonical_polygon(value).map(|_| ()).map_err(|_| ()),
+        "line" => canonical_line(value).map(|_| ()).map_err(|_| ()),
+        "time" | "time without time zone" => {
+            is_valid_time(value, false).then_some(()).ok_or(())
+        }
+        "timetz" | "time with time zone" => {
+            is_valid_time(value, true).then_some(()).ok_or(())
+        }
+        "interval" => is_valid_interval(value).then_some(()).ok_or(()),
+        "timestamp" | "timestamptz" | "timestamp with time zone"
+        | "timestamp without time zone" => parse_timestamptz(value.trim())
+            .map(|_| ())
+            .ok_or(()),
+        "date" => match parse_iso_date(value.trim()) {
+            Some(_) => Ok(()),
+            None => Err(()),
+        },
+        "jsonb" | "json" => {
+            let t = value.trim();
+            if t.is_empty() {
+                Err(())
+            } else {
+                Ok(())
+            }
+        }
+        // Types this engine stores as text accept any non-empty input.
+        _ => Ok(()),
+    };
+    match check {
+        Ok(()) => (String::new(), "00000"),
+        Err(()) => invalid(),
+    }
+}
+
+/// `time [with time zone]` input: a clock reading with an optional fractional
+/// second part and an optional zone. A bare `time` accepts only a numeric
+/// offset; a zone *name* requires `timetz`, which is the distinction
+/// PostgreSQL draws when the zone has to be resolved at the session's date.
+fn is_valid_time(s: &str, with_zone: bool) -> bool {
+    let s = s.trim();
+    // Split off the zone: either an offset like +05:30/-08 or a name.
+    let (clock, zone) = match s.rfind(|c: char| c == '+' || (c == '-' && s[..c.len_utf8()].len() > 2)) {
+        Some(i) if i > 0 => (&s[..i], s[i..].trim()),
+        _ => match s.find(|c: char| c.is_ascii_alphabetic()) {
+            Some(i) => (&s[..i], s[i..].trim()),
+            None => (s, ""),
+        },
+    };
+    let clock = clock.trim().trim_end_matches(|c: char| c.is_whitespace());
+    if clock.is_empty() {
+        return false;
+    }
+    let mut parts = clock.split(':');
+    let h: u32 = match parts.next().and_then(|p| p.trim().parse().ok()) {
+        Some(v) => v,
+        None => return false,
+    };
+    let m: u32 = match parts.next().and_then(|p| p.trim().parse().ok()) {
+        Some(v) => v,
+        None => return false,
+    };
+    let sec_ok = match parts.next() {
+        Some(p) => {
+            let p = p.trim();
+            match p.split_once('.') {
+                Some((whole, frac)) => {
+                    !frac.is_empty()
+                        && frac.bytes().all(|b| b.is_ascii_digit())
+                        && whole.parse::<u32>().map(|v| v < 60).unwrap_or(false)
+                }
+                None => p.parse::<u32>().map(|v| v < 60).unwrap_or(false),
+            }
+        }
+        None => true,
+    };
+    if parts.next().is_some() || h > 23 || m > 59 || !sec_ok {
+        return false;
+    }
+    // A zone, when present, must be a valid offset or a known region name.
+    if zone.is_empty() {
+        return true;
+    }
+    if let Some(rest) = zone.strip_prefix(['+', '-']) {
+        let mut zp = rest.split(':');
+        let zh: u32 = match zp.next().and_then(|p| p.parse().ok()) {
+            Some(v) => v,
+            None => return false,
+        };
+        let zm: u32 = match zp.next() {
+            Some(p) => match p.parse().ok() {
+                Some(v) => v,
+                None => return false,
+            },
+            None => 0,
+        };
+        return zp.next().is_none() && zh <= 15 && zm <= 59;
+    }
+    // Named zones: accept the area/city form; the timezone table is not
+    // replicated, so anything with a slash and no spaces is a valid name.
+    // Only `timetz` keeps the zone, so only it accepts the named form.
+    with_zone && zone.contains('/') && !zone.contains(' ')
+}
+
+/// `interval` input in any of the forms the suite uses: Postgres verbose
+/// (`1 day 02:03:04`), ISO 8601 (`P1Y2M3DT4H`), and bare clock/unit forms.
+fn is_valid_interval(s: &str) -> bool {
+    let s = s.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let low = s.to_ascii_lowercase();
+    if low == "invalid" {
+        return false;
+    }
+    // ISO 8601 durations start with P or are a bare time after PT.
+    if low.starts_with('p') {
+        let mut seen_digit = false;
+        let mut idx = 0usize;
+        let order = ['y', 'm', 'w', 'd'];
+        for c in low.chars().skip(1) {
+            if c.is_ascii_digit() || c == '.' || c == ',' {
+                seen_digit = true;
+            } else if c == 't' || c == 'h' || c == 's' {
+                continue;
+            } else if order.contains(&c) {
+                let pos = order.iter().position(|u| *u == c).unwrap();
+                if pos < idx {
+                    return false;
+                }
+                idx = pos;
+            } else {
+                return false;
+            }
+        }
+        return seen_digit;
+    }
+    // Otherwise accept tokens ending in a known unit, plus HH:MM[:SS[.f]]
+    // clock parts, and reject anything containing characters Postgres would
+    // not take in a duration literal.
+    let units = [
+        "microsecond", "millisecond", "second", "minute", "hour", "day", "week",
+        "month", "year", "decade", "century", "millennium", "millennia", "centuries",
+        "decades", "years", "months", "weeks", "days", "hours", "minutes", "seconds",
+        "milliseconds", "microseconds", "ago",
+    ];
+    let mut saw_any = false;
+    for tok in low.split_whitespace() {
+        if tok.contains(':') {
+            let ok = tok.split(':').all(|p| {
+                !p.is_empty()
+                    && p.chars().all(|c| c.is_ascii_digit() || c == '.')
+            });
+            if !ok {
+                return false;
+            }
+            saw_any = true;
+        } else if tok.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-' || c == '+') {
+            saw_any = true;
+        } else if tok.chars().all(|c| c.is_ascii_alphabetic()) {
+            if !units.contains(&tok) {
+                return false;
+            }
+            saw_any = true;
+        } else {
+            return false;
+        }
+    }
+    saw_any
 }
 
 fn is_valid_uuid(s: &str) -> bool {

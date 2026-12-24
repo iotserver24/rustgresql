@@ -545,6 +545,9 @@ pub enum BinOp {
 pub enum Expr {
     Column(String),
     Literal(Value),
+    /// The `DEFAULT` keyword in a VALUES / SET list: replaced by the target
+    /// column's default when the row is written.
+    Default,
     /// EXISTS (subquery)
     Exists { subquery: Box<Select>, negated: bool },
     /// (SELECT ...) used as a value; must return at most one row.
@@ -855,6 +858,8 @@ pub enum Statement {
     /// SET / RESET of a session parameter. GUCs are not modelled; accepted
     /// because they change no stored state.
     Set { param: String },
+    /// SET param = value — the value is kept so current_setting() reports it.
+    SetValue { param: String, value: String },
     /// DO $$ ... $$ — statements run inline in the current session.
     DoBlock { body: Vec<Statement> },
     /// plpgsql EXCEPTION wrapper: run `body`; if it fails, run `handler`
