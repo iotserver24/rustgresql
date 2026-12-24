@@ -4730,6 +4730,13 @@ fn expr_has_aggregate(e: &Expr) -> bool {
                 stack.push(low);
                 stack.push(high);
             }
+            Expr::Like { left, right, escape, .. } => {
+                stack.push(left);
+                stack.push(right);
+                if let Some(e) = escape {
+                    stack.push(e);
+                }
+            }
             _ => {}
         }
     }
@@ -4809,6 +4816,11 @@ fn expr_needs_correlation(e: &Expr, prefixes: &[String]) -> bool {
                 || expr_needs_correlation(low, prefixes)
                 || expr_needs_correlation(high, prefixes)
         }
+        Expr::Like { left, right, escape, .. } => {
+            expr_needs_correlation(left, prefixes)
+                || expr_needs_correlation(right, prefixes)
+                || escape.as_ref().is_some_and(|e| expr_needs_correlation(e, prefixes))
+        }
         Expr::IsBool { expr, .. } | Expr::IsUnknown { expr, .. } => {
             expr_needs_correlation(expr, prefixes)
         }
@@ -4875,6 +4887,13 @@ fn for_each_column(e: &Expr, f: &mut impl FnMut(&str)) {
             for_each_column(expr, f);
             for_each_column(low, f);
             for_each_column(high, f);
+        }
+        Expr::Like { left, right, escape, .. } => {
+            for_each_column(left, f);
+            for_each_column(right, f);
+            if let Some(e) = escape {
+                for_each_column(e, f);
+            }
         }
         Expr::IsBool { expr, .. } | Expr::IsUnknown { expr, .. } => for_each_column(expr, f),
         Expr::FunctionN { args, .. } => args.iter().for_each(|a| for_each_column(a, f)),
@@ -7130,6 +7149,25 @@ fn eval(
             };
             Ok(Value::Bool(if *negated { !is } else { is }))
         }
+        Expr::Like { left, right, escape, negated, ci } => {
+            let l = eval(left, cols, row)?;
+            let r = eval(right, cols, row)?;
+            let esc = match escape {
+                Some(e) => match eval(e, cols, row)? {
+                    Value::Null => return Ok(Value::Null),
+                    Value::Text(s) => s,
+                    other => format_value(other).unwrap_or_default(),
+                },
+                None => "\\".to_string(),
+            };
+            let esc = if *ci { esc.to_lowercase() } else { esc };
+            let esc_char = match esc.chars().count() {
+                0 => None,
+                1 => esc.chars().next(),
+                _ => return Err("invalid escape string".into()),
+            };
+            return like_op(l, r, *negated, *ci, esc_char);
+        }
         Expr::Between { expr, low, high, negated } => {
             let x = eval(expr, cols, row)?;
             let lo = eval(low, cols, row)?;
@@ -7215,7 +7253,7 @@ fn eval(
             let r = eval(right, cols, row)?;
             match op {
                 BinOp::Like { negated, ci } => {
-                    return like_op(l, r, *negated, *ci);
+                    return like_op(l, r, *negated, *ci, Some('\\'));
                 }
                 BinOp::Similar { negated } => {
                     return similar_op(l, r, *negated);
@@ -7309,7 +7347,13 @@ fn pad_string(s: &str, len: i64, fill: &str, left: bool) -> String {
 /// SQL LIKE matching. `%` matches any run of characters, `_` matches one,
 /// and a backslash escapes the next character (PostgreSQL's default). ILIKE
 /// is the case-insensitive form.
-fn like_op(l: Value, r: Value, negated: bool, ci: bool) -> Result<Value, String> {
+fn like_op(
+    l: Value,
+    r: Value,
+    negated: bool,
+    ci: bool,
+    esc: Option<char>,
+) -> Result<Value, String> {
     if l == Value::Null || r == Value::Null {
         return Ok(Value::Null);
     }
@@ -7326,18 +7370,39 @@ fn like_op(l: Value, r: Value, negated: bool, ci: bool) -> Result<Value, String>
     } else {
         (text, pattern)
     };
-    let matched = like_match(&pattern.chars().collect::<Vec<_>>(), &text.chars().collect::<Vec<_>>());
+    let pat: Vec<char> = pattern.chars().collect();
+    if let Some(e) = esc {
+        let mut i = 0;
+        while i < pat.len() {
+            if pat[i] == e {
+                if i + 1 >= pat.len() {
+                    return Err("LIKE pattern must not end with an escape character".into());
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    let matched = like_match(&pat, &text.chars().collect::<Vec<_>>(), esc);
     Ok(Value::Bool(if negated { !matched } else { matched }))
 }
 
 /// Backtracking LIKE matcher over char slices.
-fn like_match(pat: &[char], text: &[char]) -> bool {
+fn like_match(pat: &[char], text: &[char], esc: Option<char>) -> bool {
     // Iterative to avoid deep recursion on long strings.
     let (mut p, mut t) = (0usize, 0usize);
     let (mut star_p, mut star_t) = (usize::MAX, 0usize);
     while t < text.len() {
         if p < pat.len() {
             match pat[p] {
+                c if esc == Some(c) && p + 1 < pat.len() => {
+                    if pat[p + 1] == text[t] {
+                        p += 2;
+                        t += 1;
+                        continue;
+                    }
+                }
                 '%' => {
                     star_p = p;
                     star_t = t;
@@ -7348,13 +7413,6 @@ fn like_match(pat: &[char], text: &[char]) -> bool {
                     p += 1;
                     t += 1;
                     continue;
-                }
-                '\\' if p + 1 < pat.len() => {
-                    if pat[p + 1] == text[t] {
-                        p += 2;
-                        t += 1;
-                        continue;
-                    }
                 }
                 c if c == text[t] => {
                     p += 1;

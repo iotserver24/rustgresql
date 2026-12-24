@@ -1144,3 +1144,16 @@ SELECT bool_and(b), bool_or(b) FROM ba WHERE b IS TRUE;
 SELECT bool_and(b), bool_or(b) FROM ba WHERE b IS NOT TRUE;
 SELECT bool_and(b) FROM ba WHERE b IS NULL;
 SELECT every(b) FROM ba WHERE id = 1;
+
+---
+
+-- LIKE / ILIKE ESCAPE makes the next character literal
+SELECT 'a%b' LIKE 'a!%b' ESCAPE '!',
+       'axb' LIKE 'a!%b' ESCAPE '!',
+       'a_b' LIKE 'a#_b' ESCAPE '#',
+       '100%' LIKE '%!%' ESCAPE '!',
+       'ab' LIKE 'a%' ESCAPE '',
+       'A%b' ILIKE 'a!%B' ESCAPE '!',
+       NULL LIKE 'a' ESCAPE '!',
+       'a' LIKE 'a' ESCAPE NULL;
+SELECT 'a' LIKE 'a' ESCAPE '!!';

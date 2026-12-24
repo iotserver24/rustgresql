@@ -564,6 +564,14 @@ pub enum Expr {
         right: Box<Expr>,
         negated: bool,
     },
+    /// `expr [NOT] LIKE pattern [ESCAPE char]`, including ILIKE.
+    Like {
+        left: Box<Expr>,
+        right: Box<Expr>,
+        escape: Option<Box<Expr>>,
+        negated: bool,
+        ci: bool,
+    },
     /// `expr [NOT] BETWEEN low AND high`.
     Between {
         expr: Box<Expr>,

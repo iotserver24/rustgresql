@@ -3044,6 +3044,19 @@ impl Parser {
                 continue;
             }
             let right = self.parse_expr(prec + 1)?;
+            if let BinOp::Like { negated, ci } = op {
+                if self.eat_keyword("escape") {
+                    let escape = self.parse_expr(prec + 1)?;
+                    left = Expr::Like {
+                        left: Box::new(left),
+                        right: Box::new(right),
+                        escape: Some(Box::new(escape)),
+                        negated,
+                        ci,
+                    };
+                    continue;
+                }
+            }
             left = Expr::Binary { left: Box::new(left), op, right: Box::new(right) };
         }
         Ok(left)
