@@ -971,3 +971,16 @@ INSERT INTO sg VALUES (4, '[(3,4),(1,2)]');
 INSERT INTO sg VALUES (5, '[(1.5,2),(3,4.25)]');
 INSERT INTO sg VALUES (6, 'nope');
 SELECT s FROM sg ORDER BY id;
+
+---
+
+-- path: '[' is open, anything else is closed
+CREATE TABLE ph (id int, p path);
+INSERT INTO ph VALUES (1, '[(1,2),(3,4)]');
+INSERT INTO ph VALUES (2, '((1,2),(3,4),(5,6))');
+INSERT INTO ph VALUES (3, '(1,2),(3,4)');
+INSERT INTO ph VALUES (4, '1,2,3,4');
+INSERT INTO ph VALUES (5, '(10,20)');
+INSERT INTO ph VALUES (6, '(1,2,3)');
+INSERT INTO ph VALUES (7, 'nope');
+SELECT p FROM ph ORDER BY id;

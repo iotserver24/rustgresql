@@ -7420,6 +7420,25 @@ fn canonical_lseg(s: &str) -> Result<String, String> {
     ))
 }
 
+/// Open paths start with `[` and print as `[(x,y),...]`. Anything else is closed: `((x,y),...)`.
+fn canonical_path(s: &str) -> Result<String, String> {
+    let nums = scan_floats(s, "path")?;
+    if nums.len() < 2 || nums.len() % 2 != 0 {
+        return Err(format!("invalid input syntax for type path: \"{s}\""));
+    }
+    let open = s.trim_start().starts_with('[');
+    let pts: Vec<String> = nums
+        .chunks(2)
+        .map(|p| format!("({},{})", fmt_coord(p[0]), fmt_coord(p[1])))
+        .collect();
+    let body = pts.join(",");
+    Ok(if open {
+        format!("[{body}]")
+    } else {
+        format!("({body})")
+    })
+}
+
 fn scan_floats(s: &str, kind: &str) -> Result<Vec<f64>, String> {
     let err = || format!("invalid input syntax for type {kind}: \"{s}\"");
     let b = s.as_bytes();
@@ -7564,6 +7583,7 @@ fn coerce(v: Value, ty: &DataType) -> Result<Value, String> {
         (Value::Text(s), DataType::Circle) => Value::Text(canonical_circle(&s)?),
         (Value::Text(s), DataType::Box) => Value::Text(canonical_box(&s)?),
         (Value::Text(s), DataType::Lseg) => Value::Text(canonical_lseg(&s)?),
+        (Value::Text(s), DataType::Path) => Value::Text(canonical_path(&s)?),
         (Value::Int(i), DataType::Text) => Value::Text(i.to_string()),
         (Value::Float(f), DataType::Text) => Value::Text(format_float(f)),
         (Value::Bool(b), DataType::Text) => Value::Text(b.to_string()),

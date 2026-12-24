@@ -23,6 +23,8 @@ pub enum DataType {
     Box,
     /// Line segment, stored as `[(x1,y1),(x2,y2)]`. Endpoints stay in order.
     Lseg,
+    /// Path. Open paths use `[]`, closed paths use `(())`.
+    Path,
     /// Array of another type: `int[]`, `text[]`, ...
     Array(Box<DataType>),
 }
@@ -45,6 +47,7 @@ impl DataType {
             DataType::Circle => "circle",
             DataType::Box => "box",
             DataType::Lseg => "lseg",
+            DataType::Path => "path",
             DataType::Array(_) => "array",
         }
     }
