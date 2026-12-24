@@ -2045,18 +2045,36 @@ impl Parser {
         }
         let mut limit = None;
         let mut offset = None;
-        if self.eat_keyword("limit") {
-            limit = match self.next() {
-                Token::Int(n) => Some(n),
-                Token::Ident(kw) if kw == "all" => None,
-                t => return Err(format!("expected LIMIT value, got {t:?}")),
-            };
-        }
-        if self.eat_keyword("offset") {
-            offset = match self.next() {
-                Token::Int(n) => Some(n),
-                t => return Err(format!("expected OFFSET value, got {t:?}")),
-            };
+        // LIMIT / OFFSET and the SQL-standard FETCH FIRST form may appear
+        // in either order. ROW and ROWS are optional after OFFSET.
+        loop {
+            if self.eat_keyword("limit") {
+                limit = match self.next() {
+                    Token::Int(n) => Some(n),
+                    Token::Ident(kw) if kw == "all" => None,
+                    t => return Err(format!("expected LIMIT value, got {t:?}")),
+                };
+            } else if self.eat_keyword("offset") {
+                offset = match self.next() {
+                    Token::Int(n) => Some(n),
+                    t => return Err(format!("expected OFFSET value, got {t:?}")),
+                };
+                let _ = self.eat_keyword("rows") || self.eat_keyword("row");
+            } else if self.eat_keyword("fetch") {
+                if !self.eat_keyword("first") && !self.eat_keyword("next") {
+                    return Err("expected FIRST or NEXT after FETCH".into());
+                }
+                limit = match self.next() {
+                    Token::Int(n) => Some(n),
+                    t => return Err(format!("expected FETCH count, got {t:?}")),
+                };
+                if !self.eat_keyword("rows") && !self.eat_keyword("row") {
+                    return Err("expected ROW or ROWS".into());
+                }
+                self.expect_keyword("only")?;
+            } else {
+                break;
+            }
         }
         self.eat_symbol(';');
         let mut sel = Select {
