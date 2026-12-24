@@ -7151,6 +7151,37 @@ fn eval(
                     }
                     apply_setseed(&vals[0])
                 }
+                "make_date" => {
+                    if vals.len() != 3 {
+                        return Err("function make_date(int, int, int) does not exist".into());
+                    }
+                    if vals.iter().any(|v| matches!(v, Value::Null)) {
+                        return Ok(Value::Null);
+                    }
+                    let part = |v: &Value, which: &str| -> Result<i64, String> {
+                        match v {
+                            Value::Int(i) => Ok(*i),
+                            Value::Numeric(d) if d.scale == 0 => Ok(d.digits as i64),
+                            o => Err(format!("function make_date {which} must be an integer, got {o:?}")),
+                        }
+                    };
+                    let y = part(&vals[0], "year")?;
+                    let m = part(&vals[1], "month")?;
+                    let d = part(&vals[2], "day")?;
+                    let dim = match m {
+                        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                        4 | 6 | 9 | 11 => 30,
+                        2 if is_leap(y) => 29,
+                        2 => 28,
+                        _ => 0,
+                    };
+                    if y == 0 || m < 1 || m > 12 || d < 1 || d > dim {
+                        return Err(format!(
+                            "date field value out of range: {y:04}-{m:02}-{d:02}"
+                        ));
+                    }
+                    Ok(Value::Text(format!("{y:04}-{m:02}-{d:02}")))
+                }
                 "mod" => match (vals.first(), vals.get(1)) {
                     (Some(Value::Int(a)), Some(Value::Int(b))) => {
                         if *b == 0 {

@@ -1289,3 +1289,13 @@ SELECT setseed(-1);
 SELECT random();
 SELECT setseed(1.1);
 SELECT setseed(NULL);
+
+---
+
+-- make_date builds a date or rejects a field that is out of range
+SELECT make_date(2020, 1, 2);
+SELECT make_date(2020, 2, 29);
+SELECT make_date(2019, 2, 29);
+SELECT make_date(2020, 13, 1);
+SELECT make_date(2020, 1, 0);
+SELECT make_date(NULL, 1, 1);
