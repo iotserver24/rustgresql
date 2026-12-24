@@ -7146,6 +7146,59 @@ fn eval(
                         None => Value::Null,
                     })
                 }
+                "array_remove" | "array_replace" | "array_position" => {
+                    let arr = match vals.first() {
+                        Some(Value::Array(a)) => a.clone(),
+                        Some(Value::Null) | None => return Ok(Value::Null),
+                        o => return Err(format!("{name} requires an array, got {o:?}")),
+                    };
+                    let elem = match vals.get(1) {
+                        Some(v) => v.clone(),
+                        None => return Err(format!("{name} requires an element")),
+                    };
+                    let same = |a: &Value, b: &Value| match (a, b) {
+                        (Value::Null, Value::Null) => true,
+                        (Value::Null, _) | (_, Value::Null) => false,
+                        _ => cmp_values(a.clone(), b.clone()) == std::cmp::Ordering::Equal,
+                    };
+                    match name.as_str() {
+                        "array_remove" => Ok(Value::Array(
+                            arr.into_iter().filter(|v| !same(v, &elem)).collect(),
+                        )),
+                        "array_replace" => {
+                            let repl = match vals.get(2) {
+                                Some(v) => v.clone(),
+                                None => return Err("array_replace requires a replacement".into()),
+                            };
+                            Ok(Value::Array(
+                                arr.into_iter()
+                                    .map(|v| if same(&v, &elem) { repl.clone() } else { v })
+                                    .collect(),
+                            ))
+                        }
+                        _ => {
+                            let start = match vals.get(2) {
+                                None => 1i64,
+                                Some(Value::Null) => return Ok(Value::Null),
+                                Some(Value::Int(i)) => *i,
+                                Some(o) => {
+                                    return Err(format!("array_position start must be an integer, got {o:?}"))
+                                }
+                            };
+                            if start < 1 {
+                                return Err("array subscript out of range".into());
+                            }
+                            let from = (start - 1) as usize;
+                            Ok(arr
+                                .iter()
+                                .enumerate()
+                                .skip(from)
+                                .find(|(_, v)| same(v, &elem))
+                                .map(|(i, _)| Value::Int((i + 1) as i64))
+                                .unwrap_or(Value::Null))
+                        }
+                    }
+                }
                 // Array introspection functions.
                 "array_length" | "array_upper" | "array_lower" | "cardinality"
                 | "array_ndims" => {

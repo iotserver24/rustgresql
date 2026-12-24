@@ -1422,6 +1422,18 @@ SELECT jsonb_extract_path('{"a":1}'::jsonb, 'a');
 
 ---
 
+-- array_remove, array_replace, and array_position
+SELECT array_remove(ARRAY[1,2,2,3], 2);
+SELECT array_remove(ARRAY['a','b','a'], 'a');
+SELECT array_replace(ARRAY[1,2,2,3], 2, 9);
+SELECT array_replace(ARRAY[1,2], 5, 9);
+SELECT array_position(ARRAY[1,2,2,3], 2);
+SELECT array_position(ARRAY[1,2,2,3], 2, 3);
+SELECT array_position(ARRAY[1,2], 9);
+SELECT array_remove(ARRAY[1,NULL,1], NULL);
+
+---
+
 -- jsonb_strip_nulls
 SELECT jsonb_strip_nulls('{"a":null,"b":1,"c":{"d":null,"e":2}}'::jsonb);
 SELECT jsonb_strip_nulls('[1,null,{"a":null}]'::jsonb);
