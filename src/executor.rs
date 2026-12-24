@@ -55,6 +55,8 @@ struct Session {
     copy_buffer: String,
     /// Open cursors: name -> (all rows, current position).
     cursors: HashMap<String, (Vec<Vec<Option<String>>>, Vec<(String, String)>, usize)>,
+    /// Session-level configuration parameters set by SET.
+    settings: HashMap<String, String>,
 }
 
 /// Borrowed snapshot of visibility state — lets row loops run without
@@ -93,6 +95,42 @@ impl Session {
             savepoints: Vec::new(),
             copy_buffer: String::new(),
             cursors: HashMap::new(),
+            settings: HashMap::new(),
+        }
+    }
+
+    /// The value of a configuration parameter: what this session SET, else
+    /// the documented default. Unknown names are an error, as in PostgreSQL.
+    fn guc(&self, name: &str) -> Result<&str, String> {
+        if let Some(v) = self.settings.get(&name.to_lowercase()) {
+            return Ok(v);
+        }
+        match name.to_lowercase().as_str() {
+            "server_version" => Ok("18.0 (rustgres)"),
+            "server_version_num" => Ok("180000"),
+            "transaction_isolation" | "default_transaction_isolation" => Ok("read committed"),
+            "max_identifier_length" => Ok("63"),
+            "integer_datetimes" => Ok("on"),
+            "standard_conforming_strings" => Ok("on"),
+            "timezone" | "time zone" => Ok("UTC"),
+            "client_encoding" => Ok("UTF8"),
+            "datestyle" => Ok("ISO, MDY"),
+            "search_path" => Ok("\"$user\", public"),
+            "server_encoding" => Ok("UTF8"),
+            "intervalstyle" => Ok("postgres"),
+            "application_name" => Ok(""),
+            "is_superuser" => Ok("on"),
+            "session_authorization" => Ok("postgres"),
+            "lc_messages" => Ok("C"),
+            "lc_monetary" | "lc_numeric" | "lc_time" => Ok("C"),
+            "work_mem" => Ok("4MB"),
+            "maintenance_work_mem" => Ok("64MB"),
+            "shared_buffers" => Ok("128MB"),
+            "max_connections" => Ok("100"),
+            "enable_seqscan" | "enable_indexscan" | "enable_bitmapscan"
+            | "enable_hashagg" | "enable_hashjoin" | "enable_mergejoin"
+            | "enable_nestloop" | "enable_sort" | "enable_material" => Ok("on"),
+            _ => Err(format!("unrecognized configuration parameter \"{name}\"")),
         }
     }
 
@@ -2550,6 +2588,41 @@ impl Executor {
         Ok(Value::Int(next))
     }
 
+    /// `current_setting(name [, missing_ok])` folded to a literal.
+    fn current_setting_expr(&self, args: &[Expr]) -> Result<Expr, String> {
+        let name = match args.first() {
+            Some(Expr::Literal(Value::Text(s))) => s.clone(),
+            _ => return Ok(Expr::Literal(Value::Null)),
+        };
+        let missing_ok = matches!(args.get(1), Some(Expr::Literal(Value::Bool(true))));
+        match self.session.guc(&name) {
+            Ok(v) => Ok(Expr::Literal(Value::Text(v.to_string()))),
+            Err(e) => {
+                if missing_ok {
+                    Ok(Expr::Literal(Value::Null))
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    /// `set_config(name, value, is_local)`: changes the session value for the
+    /// rest of the transaction (is_local) or session, and returns the value.
+    fn set_config_expr(&mut self, args: &[Expr]) -> Result<Expr, String> {
+        let name = match args.first() {
+            Some(Expr::Literal(Value::Text(s))) => s.to_lowercase(),
+            _ => return Ok(Expr::Literal(Value::Null)),
+        };
+        let value = match args.get(1) {
+            Some(Expr::Literal(Value::Text(s))) => s.clone(),
+            Some(Expr::Literal(Value::Null)) | None => String::new(),
+            _ => return Ok(Expr::Literal(Value::Null)),
+        };
+        self.session.settings.insert(name, value.clone());
+        Ok(Expr::Literal(Value::Text(value)))
+    }
+
     fn resolve_subqueries(&mut self, expr: &Expr, db: &Db) -> Result<Expr, String> {
         // Sequence functions need storage, so they are folded to literals here
         // rather than evaluated inside `eval` (which has no database handle).
@@ -2557,6 +2630,25 @@ impl Executor {
             if name == "nextval" || name == "currval" {
                 return Ok(Expr::Literal(self.sequence_call(name, arg, db)?));
             }
+        }
+        // Session parameters are known here and never vary per row, so the
+        // call is folded to a literal before `eval` (which has no session).
+        match expr {
+            Expr::FunctionN { name, args } if name == "current_setting" => {
+                let mut resolved = Vec::with_capacity(args.len());
+                for a in args {
+                    resolved.push(self.resolve_subqueries(a, db)?);
+                }
+                return self.current_setting_expr(&resolved);
+            }
+            Expr::FunctionN { name, args } if name == "set_config" => {
+                let mut resolved = Vec::with_capacity(args.len());
+                for a in args {
+                    resolved.push(self.resolve_subqueries(a, db)?);
+                }
+                return self.set_config_expr(&resolved);
+            }
+            _ => {}
         }
         match expr {
             Expr::In { expr, subquery, values, negated } if subquery.is_some() => {
@@ -6184,6 +6276,11 @@ fn eval(
                     let nulls = if v == Value::Null { 1 } else { 0 };
                     Ok(Value::Int(if name == "num_nulls" { nulls } else { 1 - nulls }))
                 }
+                "current_setting" => match &v {
+                    Value::Null => Ok(Value::Null),
+                    Value::Text(s) => current_setting_value(s),
+                    o => Err(format!("current_setting requires text, got {o:?}")),
+                },
                 "setseed" => apply_setseed(&v),
                 "upper" => Ok(match v {
                     Value::Text(s) => Value::Text(s.to_uppercase()),
@@ -7741,6 +7838,27 @@ fn eval(
                     } else {
                         let newv = jparse(json_src(&vals[2])?)?;
                         Ok(Value::Jsonb(jprint(&jset(root, &path, newv, create))))
+                    }
+                }
+                "current_setting" => {
+                    if vals.len() != 2 {
+                        return Err("current_setting(text[, boolean])".into());
+                    }
+                    if matches!(vals[0], Value::Null) || matches!(vals[1], Value::Null) {
+                        return Ok(Value::Null);
+                    }
+                    let name = match &vals[0] {
+                        Value::Text(s) => s.as_str(),
+                        o => return Err(format!("current_setting requires text, got {o:?}")),
+                    };
+                    let missing_ok = match &vals[1] {
+                        Value::Bool(b) => *b,
+                        o => return Err(format!("current_setting missing_ok must be boolean, got {o:?}")),
+                    };
+                    match current_setting_value(name) {
+                        Ok(v) => Ok(v),
+                        Err(_) if missing_ok => Ok(Value::Null),
+                        Err(e) => Err(e),
                     }
                 }
                 "num_nulls" | "num_nonnulls" => {
@@ -10425,6 +10543,21 @@ impl<'a> JParse<'a> {
             return Err("invalid jsonb object".into());
         }
     }
+}
+
+fn current_setting_value(name: &str) -> Result<Value, String> {
+    let key = name.trim().to_ascii_lowercase();
+    let val = match key.as_str() {
+        "standard_conforming_strings" | "integer_datetimes" => "on",
+        "client_encoding" | "server_encoding" => "UTF8",
+        "max_identifier_length" => "63",
+        "timezone" => "Etc/UTC",
+        "search_path" => "\"$user\", public",
+        "server_version" => "18.0",
+        "server_version_num" => "180000",
+        _ => return Err(format!("unrecognized configuration parameter \"{name}\"")),
+    };
+    Ok(Value::Text(val.to_string()))
 }
 
 fn jsonb_object_pairs(items: &[Value]) -> Result<Value, String> {
