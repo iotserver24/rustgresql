@@ -1081,3 +1081,10 @@ SELECT overlay('abcdef' placing 'XYZ' from 8);
 -- right() and trim against a character set
 SELECT right('abcde', 2), right('abcde', 0), right('abcde', 9), right('abcde', -2), right(NULL, 1);
 SELECT btrim('xyxtrimxyx', 'xy'), ltrim('xyxtrimxyx', 'xy'), rtrim('xyxtrimxyx', 'xy');
+
+---
+
+-- quote_ident, quote_literal, quote_nullable
+SELECT quote_ident('foo'), quote_ident('Foo'), quote_ident('foo bar'), quote_ident('a"b');
+SELECT quote_literal('a'), quote_literal('a''b'), quote_literal(NULL);
+SELECT quote_nullable('a'), quote_nullable(NULL);

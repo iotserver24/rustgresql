@@ -6094,6 +6094,34 @@ fn eval(
                     Value::Null => Value::Null,
                     o => return Err(format!("function lower requires text, got {o:?}")),
                 }),
+                "quote_ident" => Ok(match v {
+                    Value::Null => Value::Null,
+                    Value::Text(s) => {
+                        let safe = !s.is_empty()
+                            && s.chars().enumerate().all(|(i, c)| {
+                                if i == 0 {
+                                    c.is_ascii_lowercase() || c == '_'
+                                } else {
+                                    c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'
+                                }
+                            });
+                        if safe {
+                            Value::Text(s)
+                        } else {
+                            Value::Text(format!("\"{}\"", s.replace('"', "\"\"")))
+                        }
+                    }
+                    o => return Err(format!("function quote_ident requires text, got {o:?}")),
+                }),
+                "quote_literal" | "quote_nullable" => Ok(match v {
+                    Value::Null if name == "quote_nullable" => Value::Text("NULL".into()),
+                    Value::Null => Value::Null,
+                    Value::Text(s) => Value::Text(format!("'{}'", s.replace('\'', "''"))),
+                    other => {
+                        let shown = format_value(other.clone()).unwrap_or_default();
+                        Value::Text(format!("'{}'", shown.replace('\'', "''")))
+                    }
+                }),
                 "length" => Ok(match v {
                     Value::Text(s) => Value::Int(s.chars().count() as i64),
                     Value::Null => Value::Null,
