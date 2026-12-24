@@ -1041,3 +1041,11 @@ SELECT 'abc' SIMILAR TO 'a%',
        'a.c' SIMILAR TO 'a.c',
        'abc' SIMILAR TO 'a.*',
        NULL SIMILAR TO 'a';
+SELECT 'ab' SIMILAR TO '(a|b)%',
+       'ab' SIMILAR TO '(a|b)',
+       'ac' SIMILAR TO 'a(b|c)',
+       'aaa' SIMILAR TO '(a)*',
+       'abab' SIMILAR TO '(ab)*',
+       'ac' SIMILAR TO 'a[bc]%',
+       '' SIMILAR TO '(a)*',
+       'b' SIMILAR TO '(a|b)(a|b)*';

@@ -7200,90 +7200,220 @@ fn similar_op(l: Value, r: Value, negated: bool) -> Result<Value, String> {
             format_value(b.clone()).unwrap_or_default(),
         ),
     };
-    let mut any = false;
-    for alt in split_similar_alts(&pat) {
-        let re = similar_alt_to_regex(&alt)?;
-        if regex_match(&text, &re)? {
-            any = true;
+    let ast = parse_similar(&pat)?;
+    let chars: Vec<char> = text.chars().collect();
+    let ok = similar_ends(&ast, &chars, 0).contains(&chars.len());
+    Ok(Value::Bool(if negated { !ok } else { ok }))
+}
+
+enum SimilarPat {
+    Empty,
+    Lit(char),
+    Any,
+    AnyStr,
+    Class(Vec<char>),
+    Seq(Vec<SimilarPat>),
+    Alt(Vec<SimilarPat>),
+    Rep {
+        inner: Box<SimilarPat>,
+        min: u32,
+        max: Option<u32>,
+    },
+}
+
+fn parse_similar(pat: &str) -> Result<SimilarPat, String> {
+    let chars: Vec<char> = pat.chars().collect();
+    let (ast, i) = parse_similar_alt(&chars, 0, None)?;
+    if i != chars.len() {
+        return Err(format!("invalid regular expression: \"{pat}\""));
+    }
+    Ok(ast)
+}
+
+fn parse_similar_alt(
+    chars: &[char],
+    mut i: usize,
+    stop: Option<char>,
+) -> Result<(SimilarPat, usize), String> {
+    let mut alts = Vec::new();
+    loop {
+        let (seq, j) = parse_similar_seq(chars, i, stop)?;
+        alts.push(seq);
+        i = j;
+        if i < chars.len() && chars[i] == '|' {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    Ok((flatten_alt(alts), i))
+}
+
+fn parse_similar_seq(
+    chars: &[char],
+    mut i: usize,
+    stop: Option<char>,
+) -> Result<(SimilarPat, usize), String> {
+    let mut items = Vec::new();
+    while i < chars.len() {
+        if chars[i] == '|' || stop == Some(chars[i]) {
             break;
         }
+        let (atom, j) = parse_similar_atom(chars, i)?;
+        let (atom, j) = parse_similar_quant(atom, chars, j);
+        items.push(atom);
+        i = j;
     }
-    Ok(Value::Bool(if negated { !any } else { any }))
+    Ok((flatten_seq(items), i))
 }
 
-/// Top-level `|` in a SIMILAR TO pattern. Brackets hide the separator.
-fn split_similar_alts(pat: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_class = false;
-    let chars: Vec<char> = pat.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '\\' if i + 1 < chars.len() => {
-                cur.push('\\');
-                cur.push(chars[i + 1]);
-                i += 2;
-                continue;
-            }
-            '[' => in_class = true,
-            ']' => in_class = false,
-            '|' if !in_class => {
-                out.push(std::mem::take(&mut cur));
-                i += 1;
-                continue;
-            }
-            _ => {}
-        }
-        cur.push(chars[i]);
-        i += 1;
+fn parse_similar_atom(chars: &[char], i: usize) -> Result<(SimilarPat, usize), String> {
+    if i >= chars.len() {
+        return Err("invalid regular expression".into());
     }
-    out.push(cur);
-    out
+    match chars[i] {
+        '%' => Ok((SimilarPat::AnyStr, i + 1)),
+        '_' => Ok((SimilarPat::Any, i + 1)),
+        '(' => {
+            let (inner, j) = parse_similar_alt(chars, i + 1, Some(')'))?;
+            if j >= chars.len() || chars[j] != ')' {
+                return Err("invalid regular expression: unmatched '('".into());
+            }
+            Ok((inner, j + 1))
+        }
+        '[' => {
+            let mut j = i + 1;
+            let mut class = Vec::new();
+            while j < chars.len() && chars[j] != ']' {
+                class.push(chars[j]);
+                j += 1;
+            }
+            if j >= chars.len() {
+                return Err("invalid regular expression: unmatched '['".into());
+            }
+            Ok((SimilarPat::Class(class), j + 1))
+        }
+        '\\' => {
+            let n = chars.get(i + 1).copied().ok_or("invalid regular expression")?;
+            Ok((SimilarPat::Lit(n), i + 2))
+        }
+        ')' => Err("invalid regular expression: unmatched ')'".into()),
+        c => Ok((SimilarPat::Lit(c), i + 1)),
+    }
 }
 
-/// One SIMILAR TO alternative becomes an anchored pattern for the regex engine.
-/// `%` is any string, `_` is one character, and `.` is literal. Parentheses
-/// are grouping in PostgreSQL, so a pattern that uses them is an error here.
-fn similar_alt_to_regex(pat: &str) -> Result<String, String> {
-    let mut out = String::from("^");
-    let chars: Vec<char> = pat.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '(' | ')' | '{' | '}' => {
-                return Err("SIMILAR TO grouping is not supported".into());
-            }
-            '\\' if i + 1 < chars.len() => {
-                let n = chars[i + 1];
-                if matches!(n, '.' | '\\' | '^' | '$' | '*' | '+' | '?' | '[' | ']') {
-                    out.push('\\');
-                }
-                out.push(n);
-                i += 2;
-                continue;
-            }
-            '%' => out.push_str(".*"),
-            '_' => out.push('.'),
-            '.' | '^' | '$' | '\\' => {
-                out.push('\\');
-                out.push(chars[i]);
-            }
-            '[' => {
-                out.push('[');
-                i += 1;
-                while i < chars.len() && chars[i] != ']' {
-                    out.push(chars[i]);
-                    i += 1;
-                }
-                out.push(']');
-            }
-            c => out.push(c),
-        }
-        i += 1;
+fn parse_similar_quant(atom: SimilarPat, chars: &[char], i: usize) -> (SimilarPat, usize) {
+    let (min, max, n) = match chars.get(i) {
+        Some('*') => (0, None, 1),
+        Some('+') => (1, None, 1),
+        Some('?') => (0, Some(1), 1),
+        _ => return (atom, i),
+    };
+    (
+        SimilarPat::Rep {
+            inner: Box::new(atom),
+            min,
+            max,
+        },
+        i + n,
+    )
+}
+
+fn flatten_alt(mut alts: Vec<SimilarPat>) -> SimilarPat {
+    if alts.len() == 1 {
+        alts.pop().unwrap_or(SimilarPat::Empty)
+    } else {
+        SimilarPat::Alt(alts)
     }
-    out.push('$');
-    Ok(out)
+}
+
+fn flatten_seq(items: Vec<SimilarPat>) -> SimilarPat {
+    match items.len() {
+        0 => SimilarPat::Empty,
+        1 => items.into_iter().next().unwrap(),
+        _ => SimilarPat::Seq(items),
+    }
+}
+
+fn similar_ends(pat: &SimilarPat, text: &[char], i: usize) -> Vec<usize> {
+    match pat {
+        SimilarPat::Empty => vec![i],
+        SimilarPat::Lit(c) => {
+            if text.get(i) == Some(c) {
+                vec![i + 1]
+            } else {
+                Vec::new()
+            }
+        }
+        SimilarPat::Any => {
+            if i < text.len() {
+                vec![i + 1]
+            } else {
+                Vec::new()
+            }
+        }
+        SimilarPat::AnyStr => (i..=text.len()).collect(),
+        SimilarPat::Class(class) => {
+            if i < text.len() && class_contains(class, text[i]) {
+                vec![i + 1]
+            } else {
+                Vec::new()
+            }
+        }
+        SimilarPat::Seq(items) => {
+            let mut pos = vec![i];
+            for item in items {
+                let mut next = Vec::new();
+                for p in pos {
+                    next.extend(similar_ends(item, text, p));
+                }
+                next.sort_unstable();
+                next.dedup();
+                pos = next;
+            }
+            pos
+        }
+        SimilarPat::Alt(alts) => {
+            let mut pos = Vec::new();
+            for alt in alts {
+                pos.extend(similar_ends(alt, text, i));
+            }
+            pos.sort_unstable();
+            pos.dedup();
+            pos
+        }
+        SimilarPat::Rep { inner, min, max } => {
+            let mut cur = vec![i];
+            let mut all = Vec::new();
+            let mut n = 0u32;
+            loop {
+                if n >= *min {
+                    all.extend(cur.iter().copied());
+                }
+                if max.is_some_and(|m| n >= m) || n > text.len() as u32 + 1 {
+                    break;
+                }
+                let mut next = Vec::new();
+                for p in &cur {
+                    for e in similar_ends(inner, text, *p) {
+                        if e > *p {
+                            next.push(e);
+                        }
+                    }
+                }
+                next.sort_unstable();
+                next.dedup();
+                if next.is_empty() {
+                    break;
+                }
+                cur = next;
+                n += 1;
+            }
+            all.sort_unstable();
+            all.dedup();
+            all
+        }
+    }
 }
 
 fn regex_op(l: Value, r: Value, negated: bool) -> Result<Value, String> {

@@ -119,6 +119,14 @@ fn similar_to_literal_dot() {
         tags[0],
         "SELECT 1 | [[Some(\"t\"), Some(\"t\"), Some(\"t\"), Some(\"t\"), Some(\"t\"), Some(\"t\"), Some(\"t\"), Some(\"f\"), None]]"
     );
+    let tags = td.exec(
+        "SELECT 'ab' SIMILAR TO '(a|b)%', 'ab' SIMILAR TO '(a|b)', \
+         'aaa' SIMILAR TO '(a)*', '' SIMILAR TO '(a)*';",
+    );
+    assert_eq!(
+        tags[0],
+        "SELECT 1 | [[Some(\"t\"), Some(\"f\"), Some(\"t\"), Some(\"t\")]]"
+    );
 }
 
 #[test]

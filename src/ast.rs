@@ -521,7 +521,7 @@ pub enum BinOp {
     Concat,
     /// SQL pattern match: `col LIKE 'a%'`. negated covers NOT LIKE.
     Like { negated: bool, ci: bool },
-    /// SQL standard regex: `col SIMILAR TO 'a%'`. Grouping parentheses are rejected.
+    /// SQL standard regex: `col SIMILAR TO 'a%'`, including groups and alternation.
     Similar { negated: bool },
 }
 
