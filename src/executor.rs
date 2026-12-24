@@ -6244,6 +6244,49 @@ fn eval(
                     Value::Null => Value::Null,
                     o => return Err(format!("function floor requires a number, got {o:?}")),
                 }),
+                "sign" => Ok(match v {
+                    Value::Null => Value::Null,
+                    Value::Int(i) => Value::Int(i.signum()),
+                    Value::Float(f) if f == 0.0 => Value::Float(0.0),
+                    Value::Float(f) => Value::Float(f.signum()),
+                    Value::Numeric(d) => Value::Numeric(crate::ast::Decimal {
+                        digits: d.digits.signum() as i128,
+                        scale: 0,
+                    }),
+                    o => return Err(format!("function sign requires a number, got {o:?}")),
+                }),
+                "sqrt" | "cbrt" | "ln" => {
+                    let f = match &v {
+                        Value::Null => return Ok(Value::Null),
+                        Value::Int(i) => *i as f64,
+                        Value::Float(f) => *f,
+                        Value::Numeric(d) => d.to_f64(),
+                        o => return Err(format!("function {name} requires a number, got {o:?}")),
+                    };
+                    if name == "sqrt" && f < 0.0 {
+                        return Err("cannot take square root of a negative number".into());
+                    }
+                    if name == "ln" && f <= 0.0 {
+                        return Err("cannot take logarithm of a non-positive number".into());
+                    }
+                    Ok(Value::Float(match name.as_str() {
+                        "sqrt" => f.sqrt(),
+                        "cbrt" => f.cbrt(),
+                        _ => f.ln(),
+                    }))
+                }
+                "factorial" => match v {
+                    Value::Null => Ok(Value::Null),
+                    Value::Int(n) if n < 0 => Err("factorial of a negative number does not exist".into()),
+                    Value::Int(n) => {
+                        let mut acc: i64 = 1;
+                        for k in 2..=n {
+                            acc = acc.checked_mul(k).ok_or("numeric value out of range")?;
+                        }
+                        Ok(Value::Int(acc))
+                    }
+                    o => Err(format!("function factorial requires an integer, got {o:?}")),
+                },
                 // round(x) — half away from zero, like PostgreSQL.
                 "round" => Ok(match v {
                     Value::Int(i) => Value::Int(i),
@@ -6805,6 +6848,35 @@ fn eval(
                         }
                     }
                     Ok(Value::Text(parts.join(&delim)))
+                }
+                "width_bucket" => {
+                    if vals.len() != 4 {
+                        return Err("function width_bucket(numeric, numeric, numeric, integer) does not exist".into());
+                    }
+                    if vals.iter().any(|v| matches!(v, Value::Null)) {
+                        return Ok(Value::Null);
+                    }
+                    let op = as_f64(&vals[0])?;
+                    let b1 = as_f64(&vals[1])?;
+                    let b2 = as_f64(&vals[2])?;
+                    let count = match vals[3] {
+                        Value::Int(i) if i > 0 => i,
+                        Value::Int(_) => return Err("count must be greater than zero".into()),
+                        _ => return Err("width_bucket count must be an integer".into()),
+                    };
+                    if b1 == b2 {
+                        return Err("lower bound cannot equal upper bound".into());
+                    }
+                    let ascending = b2 > b1;
+                    let n = if (ascending && op < b1) || (!ascending && op > b1) {
+                        0
+                    } else if (ascending && op >= b2) || (!ascending && op <= b2) {
+                        count + 1
+                    } else {
+                        let width = (b2 - b1) / count as f64;
+                        ((op - b1) / width).floor() as i64 + 1
+                    };
+                    Ok(Value::Int(n))
                 }
                 "div" => {
                     let a = match vals.first() {

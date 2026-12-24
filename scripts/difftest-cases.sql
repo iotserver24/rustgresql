@@ -1180,3 +1180,11 @@ SELECT substring(NULL FROM 'a');
 SELECT substring('foobar' FROM NULL);
 SELECT substring('AbC' FROM 'b');
 SELECT substring('abc123' FROM '[0-9]+');
+
+---
+
+-- sign, roots, ln, factorial, width_bucket
+SELECT sign(-4), sign(0), sign(4), sign(-1.5), sign(NULL);
+SELECT sqrt(9), cbrt(8), ln(1);
+SELECT factorial(5), factorial(0);
+SELECT width_bucket(5, 0, 10, 5), width_bucket(0, 0, 10, 5), width_bucket(10, 0, 10, 5);
