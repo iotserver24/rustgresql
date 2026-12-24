@@ -55,6 +55,7 @@ fn type_name(t: &DataType) -> String {
         DataType::Box => "box".into(),
         DataType::Lseg => "lseg".into(),
         DataType::Path => "path".into(),
+        DataType::Polygon => "polygon".into(),
         DataType::Array(inner) => format!("{}[]", type_name(inner)),
     }
 }

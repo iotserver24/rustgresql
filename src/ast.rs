@@ -25,6 +25,8 @@ pub enum DataType {
     Lseg,
     /// Path. Open paths use `[]`, closed paths use `(())`.
     Path,
+    /// Polygon, stored as `((x,y),...)`. Square brackets are rejected.
+    Polygon,
     /// Array of another type: `int[]`, `text[]`, ...
     Array(Box<DataType>),
 }
@@ -48,6 +50,7 @@ impl DataType {
             DataType::Box => "box",
             DataType::Lseg => "lseg",
             DataType::Path => "path",
+            DataType::Polygon => "polygon",
             DataType::Array(_) => "array",
         }
     }

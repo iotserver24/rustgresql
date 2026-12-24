@@ -984,3 +984,15 @@ INSERT INTO ph VALUES (5, '(10,20)');
 INSERT INTO ph VALUES (6, '(1,2,3)');
 INSERT INTO ph VALUES (7, 'nope');
 SELECT p FROM ph ORDER BY id;
+
+---
+
+-- polygon is always closed; a leading bracket is an error
+CREATE TABLE py (id int, p polygon);
+INSERT INTO py VALUES (1, '((1,2),(3,4),(5,6))');
+INSERT INTO py VALUES (2, '(1,2),(3,4),(5,6)');
+INSERT INTO py VALUES (3, '1,2,3,4,5,6');
+INSERT INTO py VALUES (4, '((1,2))');
+INSERT INTO py VALUES (5, '[(1,2),(3,4),(5,6)]');
+INSERT INTO py VALUES (6, 'nope');
+SELECT p FROM py ORDER BY id;

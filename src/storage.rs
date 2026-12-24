@@ -396,7 +396,8 @@ impl Storage {
                                 DataType::Int | DataType::BigInt | DataType::Real
                                 | DataType::Double | DataType::Bool | DataType::Numeric
                                 | DataType::Macaddr | DataType::Point | DataType::Circle
-                                | DataType::Box | DataType::Lseg | DataType::Path => "p".into(),
+                                | DataType::Box | DataType::Lseg | DataType::Path
+                                | DataType::Polygon => "p".into(),
                                 _ => "x".into(),
                             }),
                         ]);
@@ -616,6 +617,7 @@ fn type_oid(ty: &DataType) -> i64 {
         DataType::Box => 603,
         DataType::Lseg => 601,
         DataType::Path => 602,
+        DataType::Polygon => 604,
         DataType::Array(inner) => match &**inner {
             DataType::Bool => 1000,
             DataType::Int => 1007,
@@ -633,6 +635,7 @@ fn type_oid(ty: &DataType) -> i64 {
             DataType::Box => 1020,
             DataType::Lseg => 1018,
             DataType::Path => 1019,
+            DataType::Polygon => 1027,
             DataType::Array(_) => 1007,
         },
     }
@@ -659,6 +662,7 @@ fn pg_type_names(ty: &DataType) -> (String, String, Option<i64>) {
         DataType::Box => ("box".into(), "box".into(), None),
         DataType::Lseg => ("lseg".into(), "lseg".into(), None),
         DataType::Path => ("path".into(), "path".into(), None),
+        DataType::Polygon => ("polygon".into(), "polygon".into(), None),
         // PostgreSQL reports ARRAY in data_type and the element name with a
         // leading underscore in udt_name.
         DataType::Array(inner) => {

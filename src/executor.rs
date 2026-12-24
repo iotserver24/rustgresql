@@ -7439,6 +7439,22 @@ fn canonical_path(s: &str) -> Result<String, String> {
     })
 }
 
+/// Polygon text is `((x,y),...)`. A leading `[` is rejected. At least one point.
+fn canonical_polygon(s: &str) -> Result<String, String> {
+    if s.trim_start().starts_with('[') {
+        return Err(format!("invalid input syntax for type polygon: \"{s}\""));
+    }
+    let nums = scan_floats(s, "polygon")?;
+    if nums.len() < 2 || nums.len() % 2 != 0 {
+        return Err(format!("invalid input syntax for type polygon: \"{s}\""));
+    }
+    let pts: Vec<String> = nums
+        .chunks(2)
+        .map(|p| format!("({},{})", fmt_coord(p[0]), fmt_coord(p[1])))
+        .collect();
+    Ok(format!("({})", pts.join(",")))
+}
+
 fn scan_floats(s: &str, kind: &str) -> Result<Vec<f64>, String> {
     let err = || format!("invalid input syntax for type {kind}: \"{s}\"");
     let b = s.as_bytes();
@@ -7584,6 +7600,7 @@ fn coerce(v: Value, ty: &DataType) -> Result<Value, String> {
         (Value::Text(s), DataType::Box) => Value::Text(canonical_box(&s)?),
         (Value::Text(s), DataType::Lseg) => Value::Text(canonical_lseg(&s)?),
         (Value::Text(s), DataType::Path) => Value::Text(canonical_path(&s)?),
+        (Value::Text(s), DataType::Polygon) => Value::Text(canonical_polygon(&s)?),
         (Value::Int(i), DataType::Text) => Value::Text(i.to_string()),
         (Value::Float(f), DataType::Text) => Value::Text(format_float(f)),
         (Value::Bool(b), DataType::Text) => Value::Text(b.to_string()),
