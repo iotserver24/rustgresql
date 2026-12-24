@@ -1196,3 +1196,15 @@ SELECT pi();
 SELECT degrees(0), radians(0), degrees(pi());
 SELECT log(100), log(10), log(1000);
 SELECT pg_typeof(1), pg_typeof(1.5), pg_typeof(true), pg_typeof(NULL);
+
+---
+
+-- NULLS FIRST / NULLS LAST is independent of ASC / DESC
+CREATE TABLE ns (id int, v int);
+INSERT INTO ns VALUES (1, NULL), (2, 1), (3, NULL), (4, 0);
+SELECT id FROM ns ORDER BY v ASC NULLS FIRST, id;
+SELECT id FROM ns ORDER BY v ASC NULLS LAST, id;
+SELECT id FROM ns ORDER BY v DESC NULLS FIRST, id;
+SELECT id FROM ns ORDER BY v DESC NULLS LAST, id;
+SELECT id FROM ns ORDER BY v, id;
+SELECT id FROM ns ORDER BY v DESC, id;

@@ -614,9 +614,9 @@ pub struct Select {
     pub where_clause: Option<Expr>,
     pub group_by: Vec<Expr>,
     pub having: Option<Expr>,
-    /// (sort expression, ascending). Expressions (not just columns) are kept
-    /// so ORDER BY lower(c), a+b or a positional reference all work.
-    pub order_by: Vec<(Expr, bool)>,
+    /// (sort expression, ascending, nulls first). `nulls_first` is the
+    /// output position of NULLs and does not flip with DESC.
+    pub order_by: Vec<(Expr, bool, bool)>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
     /// SELECT DISTINCT: deduplicate the projected rows.

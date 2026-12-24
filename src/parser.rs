@@ -2024,14 +2024,19 @@ impl Parser {
                     self.eat_keyword("asc");
                     true
                 };
-                // NULLS FIRST/LAST is accepted and ignored: rows sort by
-                // value, and NULL ordering is already NULLs-last for ASC.
+                // Default matches PostgreSQL: NULLS LAST for ASC, NULLS FIRST
+                // for DESC. An explicit NULLS clause overrides that.
+                let mut nulls_first = !asc;
                 if self.eat_keyword("nulls") {
-                    if !self.eat_keyword("first") && !self.eat_keyword("last") {
+                    if self.eat_keyword("first") {
+                        nulls_first = true;
+                    } else if self.eat_keyword("last") {
+                        nulls_first = false;
+                    } else {
                         return Err("expected FIRST or LAST after NULLS".into());
                     }
                 }
-                order_by.push((col, asc));
+                order_by.push((col, asc, nulls_first));
                 if self.eat_symbol(',') {
                     continue;
                 }

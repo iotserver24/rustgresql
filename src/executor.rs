@@ -544,11 +544,11 @@ impl Executor {
                 // result; sort by the first arm's column names.
                 if !cs.first.order_by.is_empty() {
                     let names: Vec<String> = columns.iter().map(|(n, _)| n.clone()).collect();
-                    let keys: Vec<(Option<usize>, bool)> = cs
+                    let keys: Vec<(Option<usize>, bool, bool)> = cs
                         .first
                         .order_by
                         .iter()
-                        .map(|(e, asc)| {
+                        .map(|(e, asc, nulls_first)| {
                             let idx = match e {
                                 Expr::Column(c) => names.iter().position(|n| n == c),
                                 Expr::Literal(Value::Int(n)) => {
@@ -557,11 +557,11 @@ impl Executor {
                                 }
                                 _ => None,
                             };
-                            (idx, *asc)
+                            (idx, *asc, *nulls_first)
                         })
                         .collect();
                     rows.sort_by(|a, b| {
-                        for (idx, asc) in &keys {
+                        for (idx, asc, nulls_first) in &keys {
                             let (x, y) = match idx {
                                 Some(i) => (
                                     a.get(*i).cloned().unwrap_or(None),
@@ -569,14 +569,27 @@ impl Executor {
                                 ),
                                 None => (None, None),
                             };
-                            // NULLs sort last for ASC in PostgreSQL.
                             let ord = match (&x, &y) {
                                 (None, None) => std::cmp::Ordering::Equal,
-                                (None, Some(_)) => std::cmp::Ordering::Greater,
-                                (Some(_), None) => std::cmp::Ordering::Less,
-                                (Some(p), Some(q)) => p.cmp(q),
+                                (None, Some(_)) => {
+                                    if *nulls_first {
+                                        std::cmp::Ordering::Less
+                                    } else {
+                                        std::cmp::Ordering::Greater
+                                    }
+                                }
+                                (Some(_), None) => {
+                                    if *nulls_first {
+                                        std::cmp::Ordering::Greater
+                                    } else {
+                                        std::cmp::Ordering::Less
+                                    }
+                                }
+                                (Some(p), Some(q)) => {
+                                    let ord = p.cmp(q);
+                                    if *asc { ord } else { ord.reverse() }
+                                }
                             };
-                            let ord = if *asc { ord } else { ord.reverse() };
                             if ord != std::cmp::Ordering::Equal {
                                 return ord;
                             }
@@ -2779,7 +2792,7 @@ impl Executor {
                 if !order_by.is_empty() {
                     idxs.sort_by(|&a, &b| {
                         for (j, (_, asc)) in order_by.iter().enumerate() {
-                            let ord = sort_cmp(&okeys[a][j], &okeys[b][j], *asc);
+                            let ord = sort_cmp(&okeys[a][j], &okeys[b][j], *asc, !*asc);
                             if ord != std::cmp::Ordering::Equal {
                                 return ord;
                             }
@@ -3351,7 +3364,7 @@ impl Executor {
             let key_idx: Vec<Option<SortKey>> = sel
                 .order_by
                 .iter()
-                .map(|(e, _)| match (e, &table_cols) {
+                .map(|(e, _, _)| match (e, &table_cols) {
                     (Expr::Column(col), Some(c)) => {
                         c.iter().position(|(n, _, _)| n == col).and_then(|i| Some(SortKey::Idx(i)))
                     }
@@ -3377,10 +3390,10 @@ impl Executor {
                     None => Value::Null,
                 }
             };
-            let asc_flags: Vec<bool> = sel.order_by.iter().map(|(_, a)| *a).collect();
+            let asc_flags: Vec<(bool, bool)> = sel.order_by.iter().map(|(_, a, n)| (*a, *n)).collect();
             rows.sort_by(|a, b| {
-                for (j, &asc) in asc_flags.iter().enumerate() {
-                    let ord = sort_cmp(&grab(&key_idx[j], a), &grab(&key_idx[j], b), asc);
+                for (j, &(asc, nulls_first)) in asc_flags.iter().enumerate() {
+                    let ord = sort_cmp(&grab(&key_idx[j], a), &grab(&key_idx[j], b), asc, nulls_first);
                     if ord != std::cmp::Ordering::Equal {
                         return ord;
                     }
@@ -3482,7 +3495,7 @@ impl Executor {
                 let key_idx: Vec<Option<usize>> = sel
                     .order_by
                     .iter()
-                    .map(|(e, _)| match e {
+                    .map(|(e, _, _)| match e {
                         Expr::Column(col) => names.iter().position(|n| n == col),
                         // ORDER BY 2 sorts by the second output column.
                         Expr::Literal(Value::Int(n)) => {
@@ -3494,13 +3507,14 @@ impl Executor {
                         }),
                     })
                     .collect();
-                let asc_flags: Vec<bool> = sel.order_by.iter().map(|(_, a)| *a).collect();
+                let asc_flags: Vec<(bool, bool)> = sel.order_by.iter().map(|(_, a, n)| (*a, *n)).collect();
                 out.sort_by(|a, b| {
-                    for (j, &asc) in asc_flags.iter().enumerate() {
+                    for (j, &(asc, nulls_first)) in asc_flags.iter().enumerate() {
                         let ord = sort_cmp(
                             &key_idx[j].and_then(|i| a.get(i)).cloned().unwrap_or(Value::Null),
                             &key_idx[j].and_then(|i| b.get(i)).cloned().unwrap_or(Value::Null),
                             asc,
+                            nulls_first,
                         );
                         if ord != std::cmp::Ordering::Equal {
                             return ord;
@@ -8403,18 +8417,20 @@ fn class_contains(class: &[char], ch: char) -> bool {
 /// DESC reverses that along with everything else). `cmp_values` returns
 /// Equal for NULL operands, which is right for equality but useless for
 /// ordering, so ordering must go through this function.
-pub fn sort_cmp(a: &Value, b: &Value, asc: bool) -> std::cmp::Ordering {
+pub fn sort_cmp(a: &Value, b: &Value, asc: bool, nulls_first: bool) -> std::cmp::Ordering {
     use std::cmp::Ordering;
-    let ord = match (a, b) {
+    match (a, b) {
         (Value::Null, Value::Null) => Ordering::Equal,
-        (Value::Null, _) => Ordering::Greater,
-        (_, Value::Null) => Ordering::Less,
-        _ => cmp_values(a.clone(), b.clone()),
-    };
-    if asc {
-        ord
-    } else {
-        ord.reverse()
+        (Value::Null, _) => {
+            if nulls_first { Ordering::Less } else { Ordering::Greater }
+        }
+        (_, Value::Null) => {
+            if nulls_first { Ordering::Greater } else { Ordering::Less }
+        }
+        _ => {
+            let ord = cmp_values(a.clone(), b.clone());
+            if asc { ord } else { ord.reverse() }
+        }
     }
 }
 
