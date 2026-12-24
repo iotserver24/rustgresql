@@ -7692,6 +7692,7 @@ fn eval(
                     };
                     Ok(Value::Bool(b))
                 }
+                BinOp::JsonGet { as_text } => json_arrow(&l, &r, *as_text),
                 BinOp::Add | BinOp::Sub => match date_shift(&l, &r, *op) {
                     Some(v) => v,
                     None => arith(l, r, *op),
@@ -9512,6 +9513,215 @@ fn date_shift(l: &Value, r: &Value, op: BinOp) -> Option<Result<Value, String>> 
 
 fn is_leap(y: i64) -> bool {
     (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+fn json_arrow(left: &Value, right: &Value, as_text: bool) -> Result<Value, String> {
+    if *left == Value::Null || *right == Value::Null {
+        return Ok(Value::Null);
+    }
+    let doc = match left {
+        Value::Jsonb(s) | Value::Text(s) => s.as_str(),
+        o => return Err(format!("operator -> requires jsonb, got {o:?}")),
+    };
+    let found = match right {
+        Value::Text(k) => json_object_get(doc, k)?,
+        Value::Int(i) => {
+            if *i < 0 {
+                return Err("json array index must be non-negative".into());
+            }
+            json_array_get(doc, *i as usize)?
+        }
+        o => return Err(format!("json key must be text or an integer, got {o:?}")),
+    };
+    let Some(raw) = found else {
+        return Ok(Value::Null);
+    };
+    let raw = raw.trim();
+    if as_text {
+        if raw == "null" {
+            return Ok(Value::Null);
+        }
+        if raw.starts_with('"') {
+            return Ok(Value::Text(json_unescape(raw)?));
+        }
+        Ok(Value::Text(raw.to_string()))
+    } else {
+        Ok(Value::Text(raw.to_string()))
+    }
+}
+
+fn json_object_get(doc: &str, key: &str) -> Result<Option<String>, String> {
+    let b = doc.as_bytes();
+    let mut i = 0usize;
+    json_skip_ws(b, &mut i);
+    if i >= b.len() || b[i] != b'{' {
+        return Err("cannot extract field from a non-object".into());
+    }
+    i += 1;
+    loop {
+        json_skip_ws(b, &mut i);
+        if i < b.len() && b[i] == b'}' {
+            return Ok(None);
+        }
+        if i >= b.len() || b[i] != b'"' {
+            return Err("invalid jsonb object".into());
+        }
+        let (k, next) = json_string(doc, i)?;
+        i = next;
+        json_skip_ws(b, &mut i);
+        if i >= b.len() || b[i] != b':' {
+            return Err("invalid jsonb object".into());
+        }
+        i += 1;
+        json_skip_ws(b, &mut i);
+        let end = json_value_end(b, i)?;
+        if k == key {
+            return Ok(Some(doc[i..end].to_string()));
+        }
+        i = end;
+        json_skip_ws(b, &mut i);
+        if i < b.len() && b[i] == b',' {
+            i += 1;
+            continue;
+        }
+        if i < b.len() && b[i] == b'}' {
+            return Ok(None);
+        }
+        return Err("invalid jsonb object".into());
+    }
+}
+
+fn json_array_get(doc: &str, index: usize) -> Result<Option<String>, String> {
+    let b = doc.as_bytes();
+    let mut i = 0usize;
+    json_skip_ws(b, &mut i);
+    if i >= b.len() || b[i] != b'[' {
+        return Err("cannot extract element from a non-array".into());
+    }
+    i += 1;
+    let mut n = 0usize;
+    loop {
+        json_skip_ws(b, &mut i);
+        if i < b.len() && b[i] == b']' {
+            return Ok(None);
+        }
+        let end = json_value_end(b, i)?;
+        if n == index {
+            return Ok(Some(doc[i..end].to_string()));
+        }
+        n += 1;
+        i = end;
+        json_skip_ws(b, &mut i);
+        if i < b.len() && b[i] == b',' {
+            i += 1;
+            continue;
+        }
+        if i < b.len() && b[i] == b']' {
+            return Ok(None);
+        }
+        return Err("invalid jsonb array".into());
+    }
+}
+
+fn json_skip_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && b[*i].is_ascii_whitespace() {
+        *i += 1;
+    }
+}
+
+fn json_value_end(b: &[u8], mut i: usize) -> Result<usize, String> {
+    if i >= b.len() {
+        return Err("invalid jsonb value".into());
+    }
+    match b[i] {
+        b'"' => {
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'"' {
+                    return Ok(i + 1);
+                }
+                i += 1;
+            }
+            Err("unterminated jsonb string".into())
+        }
+        b'{' | b'[' => {
+            let open = b[i];
+            let close = if open == b'{' { b'}' } else { b']' };
+            let mut depth = 0i32;
+            let mut in_str = false;
+            while i < b.len() {
+                let c = b[i];
+                if in_str {
+                    if c == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if c == b'"' {
+                        in_str = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if c == b'"' {
+                    in_str = true;
+                } else if c == open {
+                    depth += 1;
+                } else if c == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(i + 1);
+                    }
+                }
+                i += 1;
+            }
+            Err("unterminated jsonb value".into())
+        }
+        _ => {
+            while i < b.len() && !matches!(b[i], b',' | b'}' | b']' | b' ') {
+                i += 1;
+            }
+            Ok(i)
+        }
+    }
+}
+
+fn json_string(doc: &str, start: usize) -> Result<(String, usize), String> {
+    let end = json_value_end(doc.as_bytes(), start)?;
+    Ok((json_unescape(&doc[start..end])?, end))
+}
+
+fn json_unescape(quoted: &str) -> Result<String, String> {
+    let b = quoted.as_bytes();
+    if b.len() < 2 || b[0] != b'"' || b[b.len() - 1] != b'"' {
+        return Err("invalid jsonb string".into());
+    }
+    let mut out = String::new();
+    let mut i = 1usize;
+    while i + 1 < b.len() {
+        if b[i] == b'\\' {
+            if i + 1 >= b.len() - 1 {
+                return Err("invalid jsonb escape".into());
+            }
+            match b[i + 1] {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'n' => out.push('\n'),
+                b't' => out.push('\t'),
+                b'r' => out.push('\r'),
+                other => out.push(other as char),
+            }
+            i += 2;
+        } else {
+            out.push(b[i] as char);
+            i += 1;
+        }
+    }
+    Ok(out)
 }
 
 pub fn format_value(v: Value) -> Option<String> {

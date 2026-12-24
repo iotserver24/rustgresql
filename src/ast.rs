@@ -519,6 +519,8 @@ pub enum BinOp {
     /// PostgreSQL exponentiation: 2 ^ 10
     Pow,
     Concat,
+    /// jsonb `->` and `->>`. `as_text` is `->>`.
+    JsonGet { as_text: bool },
     /// Integer bitwise AND, OR, XOR, and shifts.
     BitAnd,
     BitOr,

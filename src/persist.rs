@@ -285,6 +285,8 @@ fn expr_to_sql(e: &Expr) -> String {
                 crate::ast::BinOp::And => " AND ",
                 crate::ast::BinOp::Or => " OR ",
                 crate::ast::BinOp::Concat => "||",
+                crate::ast::BinOp::JsonGet { as_text: false } => "->",
+                crate::ast::BinOp::JsonGet { as_text: true } => "->>",
                 crate::ast::BinOp::BitAnd => "&",
                 crate::ast::BinOp::BitOr => "|",
                 crate::ast::BinOp::BitXor => "#",

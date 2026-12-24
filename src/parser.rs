@@ -3069,6 +3069,13 @@ impl Parser {
                 Token::Symbol('<') => BinOp::Lt,
                 Token::Symbol('>') => BinOp::Gt,
                 Token::Symbol('+') => BinOp::Add,
+                Token::Symbol('-')
+                    if self.toks.get(self.pos + 1) == Some(&Token::Symbol('>')) =>
+                {
+                    BinOp::JsonGet {
+                        as_text: self.toks.get(self.pos + 2) == Some(&Token::Symbol('>')),
+                    }
+                }
                 Token::Symbol('-') => BinOp::Sub,
                 Token::Symbol('*') => BinOp::Mul,
                 Token::Symbol('/') => BinOp::Div,
@@ -3122,6 +3129,15 @@ impl Parser {
                 (BinOp::Gt, Token::Symbol('>')) => {
                     self.next();
                     BinOp::Shr
+                }
+                (BinOp::JsonGet { as_text }, Token::Symbol('>')) => {
+                    self.next();
+                    if as_text {
+                        if !self.eat_symbol('>') {
+                            return Err("expected > after ->".into());
+                        }
+                    }
+                    BinOp::JsonGet { as_text }
                 }
                 (o, _) => o,
             };
@@ -3753,6 +3769,7 @@ fn precedence(op: BinOp) -> u8 {    match op {
         BinOp::Similar { .. } => 3,
         BinOp::RegexMatch { .. } => 3,
         BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => 4,
+        BinOp::JsonGet { .. } => 4,
         BinOp::Add | BinOp::Sub => 5,
         BinOp::Mul | BinOp::Div | BinOp::Mod => 6,
         BinOp::Pow => 7,

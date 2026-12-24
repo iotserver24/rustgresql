@@ -1335,6 +1335,20 @@ SELECT NULL::date + 1;
 
 ---
 
+-- jsonb -> and ->>
+SELECT '{"a":1}'::jsonb -> 'a';
+SELECT '{"a":1}'::jsonb ->> 'a';
+SELECT '[10,20,30]'::jsonb -> 1;
+SELECT '[10,20,30]'::jsonb ->> 0;
+SELECT '{"a":{"b":2}}'::jsonb -> 'a' ->> 'b';
+SELECT '{"a":null}'::jsonb -> 'a';
+SELECT '{"a":null}'::jsonb ->> 'a';
+SELECT '{"a":1}'::jsonb -> 'z';
+SELECT '{"a":"hi"}'::jsonb ->> 'a';
+SELECT '["x"]'::jsonb -> 1;
+
+---
+
 -- date_part is the float form of EXTRACT
 SELECT date_part('year', '2020-03-15 04:05:06'::timestamp);
 SELECT date_part('month', '2020-03-15'::timestamp);
