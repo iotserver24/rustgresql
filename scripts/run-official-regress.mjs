@@ -5,7 +5,7 @@
 // usage: node scripts/run-official-regress.mjs [test-name ...]
 import { Sandbox } from 'e2b';
 import { readFileSync, readdirSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 
 const sbx = await Sandbox.connect('i9kttimyqgofwo0uijk6m', { timeoutMs: 3_600_000 });
 
@@ -18,9 +18,10 @@ function walk(dir, out = []) {
   }
   return out;
 }
+const ROOT = resolve(process.cwd());
 await Promise.all(
-  walk(process.cwd()).map((f) =>
-    sbx.files.write(`/home/user/rustgres/${relative(process.cwd(), f)}`, readFileSync(f)),
+  walk(ROOT).map((f) =>
+    sbx.files.write(`/home/user/rustgres/${relative(ROOT, f)}`, readFileSync(f)),
   ),
 );
 
