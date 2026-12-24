@@ -560,6 +560,13 @@ pub enum Expr {
         right: Box<Expr>,
         negated: bool,
     },
+    /// `expr [NOT] BETWEEN low AND high`.
+    Between {
+        expr: Box<Expr>,
+        low: Box<Expr>,
+        high: Box<Expr>,
+        negated: bool,
+    },
     /// expr IN (subquery or value list); negated = NOT IN
     In {
         expr: Box<Expr>,

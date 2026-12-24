@@ -2791,6 +2791,29 @@ impl Parser {
                 let ty = self.parse_data_type()?;
                 left = Expr::Cast { expr: Box::new(left), ty };
             }
+            // BETWEEN binds like a comparison. Bounds stop before AND so
+            // `a BETWEEN b AND c AND d` keeps the trailing AND outside.
+            if min_prec <= 3 {
+                let not_between = matches!(self.peek(), Token::Ident(k) if k == "not")
+                    && matches!(self.toks.get(self.pos + 1), Some(Token::Ident(k)) if k == "between");
+                let between = matches!(self.peek(), Token::Ident(k) if k == "between");
+                if between || not_between {
+                    if not_between {
+                        self.next();
+                    }
+                    self.next();
+                    let low = self.parse_expr(4)?;
+                    self.expect_keyword("and")?;
+                    let high = self.parse_expr(4)?;
+                    left = Expr::Between {
+                        expr: Box::new(left),
+                        low: Box::new(low),
+                        high: Box::new(high),
+                        negated: not_between,
+                    };
+                    continue;
+                }
+            }
             let op = match self.peek() {
                 Token::Ident(kw) if kw == "and" => BinOp::And,
                 Token::Ident(kw) if kw == "or" => BinOp::Or,

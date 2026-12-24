@@ -4697,6 +4697,11 @@ fn expr_has_aggregate(e: &Expr) -> bool {
                 stack.push(left);
                 stack.push(right);
             }
+            Expr::Between { expr, low, high, .. } => {
+                stack.push(expr);
+                stack.push(low);
+                stack.push(high);
+            }
             _ => {}
         }
     }
@@ -4771,6 +4776,11 @@ fn expr_needs_correlation(e: &Expr, prefixes: &[String]) -> bool {
         Expr::IsDistinct { left, right, .. } => {
             expr_needs_correlation(left, prefixes) || expr_needs_correlation(right, prefixes)
         }
+        Expr::Between { expr, low, high, .. } => {
+            expr_needs_correlation(expr, prefixes)
+                || expr_needs_correlation(low, prefixes)
+                || expr_needs_correlation(high, prefixes)
+        }
         Expr::IsBool { expr, .. } => expr_needs_correlation(expr, prefixes),
         Expr::FunctionN { args, .. } => args.iter().any(|a| expr_needs_correlation(a, prefixes)),
         Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => expr_needs_correlation(expr, prefixes),
@@ -4830,6 +4840,11 @@ fn for_each_column(e: &Expr, f: &mut impl FnMut(&str)) {
         Expr::IsDistinct { left, right, .. } => {
             for_each_column(left, f);
             for_each_column(right, f);
+        }
+        Expr::Between { expr, low, high, .. } => {
+            for_each_column(expr, f);
+            for_each_column(low, f);
+            for_each_column(high, f);
         }
         Expr::IsBool { expr, .. } => for_each_column(expr, f),
         Expr::FunctionN { args, .. } => args.iter().for_each(|a| for_each_column(a, f)),
@@ -6787,6 +6802,43 @@ fn eval(
                 }
             };
             Ok(Value::Bool(if *negated { !is } else { is }))
+        }
+        Expr::Between { expr, low, high, negated } => {
+            let x = eval(expr, cols, row)?;
+            let lo = eval(low, cols, row)?;
+            let hi = eval(high, cols, row)?;
+            let cmp = |a: &Value, b: &Value, kind: &str| -> Value {
+                if *a == Value::Null || *b == Value::Null {
+                    return Value::Null;
+                }
+                let ord = cmp_values(a.clone(), b.clone());
+                let ok = match kind {
+                    "lt" => ord == std::cmp::Ordering::Less,
+                    "gt" => ord == std::cmp::Ordering::Greater,
+                    "le" => ord != std::cmp::Ordering::Greater,
+                    _ => ord != std::cmp::Ordering::Less,
+                };
+                Value::Bool(ok)
+            };
+            // AND/OR keep PostgreSQL's null short-circuit: false AND null is
+            // false, true OR null is true.
+            let combine = |l: Value, r: Value, or: bool| -> Value {
+                match (l, r, or) {
+                    (Value::Bool(false), _, false) | (_, Value::Bool(false), false) => {
+                        Value::Bool(false)
+                    }
+                    (Value::Bool(true), _, true) | (_, Value::Bool(true), true) => Value::Bool(true),
+                    (Value::Null, _, _) | (_, Value::Null, _) => Value::Null,
+                    (Value::Bool(a), Value::Bool(b), false) => Value::Bool(a && b),
+                    (Value::Bool(a), Value::Bool(b), true) => Value::Bool(a || b),
+                    _ => Value::Null,
+                }
+            };
+            if *negated {
+                Ok(combine(cmp(&x, &lo, "lt"), cmp(&x, &hi, "gt"), true))
+            } else {
+                Ok(combine(cmp(&x, &lo, "ge"), cmp(&x, &hi, "le"), false))
+            }
         }
         // a IS [NOT] DISTINCT FROM b — NULL-safe comparison: two NULLs are
         // not distinct from each other.
