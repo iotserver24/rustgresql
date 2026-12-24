@@ -6171,6 +6171,15 @@ fn eval(
                     }
                     Ok(Value::Jsonb(jprint(&value_to_jval(&v)?)))
                 }
+                "jsonb_object" => {
+                    if v == Value::Null {
+                        return Ok(Value::Null);
+                    }
+                    let Value::Array(items) = &v else {
+                        return Err(format!("jsonb_object requires a text array, got {v:?}"));
+                    };
+                    jsonb_object_pairs(items)
+                }
                 "setseed" => apply_setseed(&v),
                 "upper" => Ok(match v {
                     Value::Text(s) => Value::Text(s.to_uppercase()),
@@ -7411,6 +7420,26 @@ fn eval(
                     Some(Value::Text(s)) => Value::Text(s.trim().to_string()),
                     _ => Value::Null,
                 }),
+                "jsonb_object" => {
+                    if vals.len() != 2 {
+                        return Err("jsonb_object(text[]) or jsonb_object(text[], text[])".into());
+                    }
+                    if vals.iter().any(|v| matches!(v, Value::Null)) {
+                        return Ok(Value::Null);
+                    }
+                    let (Value::Array(keys), Value::Array(vs)) = (&vals[0], &vals[1]) else {
+                        return Err("jsonb_object requires text arrays".into());
+                    };
+                    if keys.len() != vs.len() {
+                        return Err("mismatched array dimensions".into());
+                    }
+                    let mut pairs = Vec::with_capacity(keys.len() * 2);
+                    for (k, val) in keys.iter().zip(vs.iter()) {
+                        pairs.push(k.clone());
+                        pairs.push(val.clone());
+                    }
+                    jsonb_object_pairs(&pairs)
+                }
                 "jsonb_build_object" => {
                     if vals.len() % 2 != 0 {
                         return Err("jsonb_build_object requires an even number of arguments".into());
@@ -10162,6 +10191,34 @@ impl<'a> JParse<'a> {
             return Err("invalid jsonb object".into());
         }
     }
+}
+
+fn jsonb_object_pairs(items: &[Value]) -> Result<Value, String> {
+    if items.len() % 2 != 0 {
+        return Err("array must have even number of elements".into());
+    }
+    let mut xs: Vec<(String, JVal)> = Vec::new();
+    let mut i = 0;
+    while i < items.len() {
+        let key = match &items[i] {
+            Value::Null => return Err("null value not allowed for object key".into()),
+            Value::Text(s) => s.clone(),
+            other => return Err(format!("jsonb_object key must be text, got {other:?}")),
+        };
+        let val = match &items[i + 1] {
+            Value::Null => JVal::Null,
+            Value::Text(s) => JVal::Str(s.clone()),
+            other => return Err(format!("jsonb_object value must be text, got {other:?}")),
+        };
+        if let Some(slot) = xs.iter_mut().find(|(k, _)| k == &key) {
+            slot.1 = val;
+        } else {
+            xs.push((key, val));
+        }
+        i += 2;
+    }
+    xs.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(Value::Jsonb(jprint(&JVal::Obj(xs))))
 }
 
 fn value_to_jval(v: &Value) -> Result<JVal, String> {

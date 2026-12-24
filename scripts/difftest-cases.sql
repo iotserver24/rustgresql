@@ -1458,6 +1458,20 @@ SELECT to_jsonb(1.20::numeric);
 
 ---
 
+-- jsonb_object
+SELECT jsonb_object(ARRAY['a','1','b','2']);
+SELECT jsonb_object(ARRAY['a','1'], ARRAY['x','y']);
+SELECT jsonb_object(ARRAY['a', NULL]);
+SELECT jsonb_object(ARRAY['b','1','a','2']);
+SELECT jsonb_object(ARRAY['a','1','a','9']);
+SELECT jsonb_object(ARRAY[]::text[]);
+SELECT jsonb_object(NULL::text[]);
+SELECT jsonb_object(ARRAY['a']);
+SELECT jsonb_object(ARRAY['a','1'], ARRAY['x']);
+SELECT jsonb_object(ARRAY[NULL,'a']::text[]);
+
+---
+
 -- jsonb containment @> and <@
 SELECT '{"a":1,"b":2}'::jsonb @> '{"a":1}';
 SELECT '{"a":1}'::jsonb @> '{"a":1,"b":2}';
