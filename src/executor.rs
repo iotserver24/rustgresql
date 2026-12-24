@@ -7693,6 +7693,7 @@ fn eval(
                     Ok(Value::Bool(b))
                 }
                 BinOp::JsonGet { as_text } => json_arrow(&l, &r, *as_text),
+                BinOp::JsonPath { as_text } => json_path(&l, &r, *as_text),
                 BinOp::Add | BinOp::Sub => match date_shift(&l, &r, *op) {
                     Some(v) => v,
                     None => arith(l, r, *op),
@@ -9513,6 +9514,62 @@ fn date_shift(l: &Value, r: &Value, op: BinOp) -> Option<Result<Value, String>> 
 
 fn is_leap(y: i64) -> bool {
     (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+fn json_path(left: &Value, right: &Value, as_text: bool) -> Result<Value, String> {
+    if *left == Value::Null || *right == Value::Null {
+        return Ok(Value::Null);
+    }
+    let doc = match left {
+        Value::Jsonb(s) | Value::Text(s) => s.clone(),
+        o => return Err(format!("operator #> requires jsonb, got {o:?}")),
+    };
+    let path = match right {
+        Value::Text(s) => s.clone(),
+        o => return Err(format!("json path must be text, got {o:?}")),
+    };
+    let elems = json_path_elems(&path)?;
+    let mut cur = doc;
+    for elem in elems {
+        let found = if cur.trim_start().starts_with('[') {
+            let idx: usize = elem.parse().map_err(|_| {
+                format!("path element is not an integer: \"{elem}\"")
+            })?;
+            json_array_get(&cur, idx)?
+        } else {
+            json_object_get(&cur, &elem)?
+        };
+        match found {
+            Some(v) => cur = v,
+            None => return Ok(Value::Null),
+        }
+    }
+    let raw = cur.trim();
+    if as_text {
+        if raw == "null" {
+            return Ok(Value::Null);
+        }
+        if raw.starts_with('"') {
+            return Ok(Value::Text(json_unescape(raw)?));
+        }
+        return Ok(Value::Text(raw.to_string()));
+    }
+    Ok(Value::Text(raw.to_string()))
+}
+
+fn json_path_elems(path: &str) -> Result<Vec<String>, String> {
+    let t = path.trim();
+    if !(t.starts_with('{') && t.ends_with('}')) {
+        return Err("malformed array literal".into());
+    }
+    let inner = &t[1..t.len() - 1];
+    if inner.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(inner
+        .split(',')
+        .map(|p| p.trim().trim_matches('"').to_string())
+        .collect())
 }
 
 fn json_arrow(left: &Value, right: &Value, as_text: bool) -> Result<Value, String> {

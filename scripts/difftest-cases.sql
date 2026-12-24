@@ -1349,6 +1349,19 @@ SELECT '["x"]'::jsonb -> 1;
 
 ---
 
+-- jsonb path operators #> and #>>
+SELECT '{"a":{"b":1}}'::jsonb #> '{a,b}';
+SELECT '{"a":{"b":1}}'::jsonb #>> '{a,b}';
+SELECT '[10,20,30]'::jsonb #> '{1}';
+SELECT '[10,20,30]'::jsonb #>> '{0}';
+SELECT '{"a":1}'::jsonb #> '{z}';
+SELECT '{"a":null}'::jsonb #>> '{a}';
+SELECT '{"a":null}'::jsonb #> '{a}';
+SELECT NULL::jsonb #> '{a}';
+SELECT '{"a":{"b":"hi"}}'::jsonb #>> '{a,b}';
+
+---
+
 -- date_part is the float form of EXTRACT
 SELECT date_part('year', '2020-03-15 04:05:06'::timestamp);
 SELECT date_part('month', '2020-03-15'::timestamp);

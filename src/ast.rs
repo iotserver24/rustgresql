@@ -521,6 +521,8 @@ pub enum BinOp {
     Concat,
     /// jsonb `->` and `->>`. `as_text` is `->>`.
     JsonGet { as_text: bool },
+    /// jsonb `#>` and `#>>`. The right side is a text path `{a,b}`.
+    JsonPath { as_text: bool },
     /// Integer bitwise AND, OR, XOR, and shifts.
     BitAnd,
     BitOr,
