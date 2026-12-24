@@ -1399,6 +1399,18 @@ SELECT jsonb_insert('{"a":1}'::jsonb, '{a}', '9');
 
 ---
 
+-- jsonb_build_object and jsonb_build_array
+SELECT jsonb_build_object('a', 1, 'b', 2);
+SELECT jsonb_build_object('a', NULL);
+SELECT jsonb_build_object('b', 2, 'a', 1);
+SELECT jsonb_build_array(1, 2, NULL);
+SELECT jsonb_build_object();
+SELECT jsonb_build_array();
+SELECT jsonb_build_object('a', 'hi', 'b', true);
+SELECT jsonb_build_array('x', 2);
+
+---
+
 -- jsonb_strip_nulls
 SELECT jsonb_strip_nulls('{"a":null,"b":1,"c":{"d":null,"e":2}}'::jsonb);
 SELECT jsonb_strip_nulls('[1,null,{"a":null}]'::jsonb);

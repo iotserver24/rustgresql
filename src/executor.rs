@@ -6130,6 +6130,8 @@ fn eval(
                     "getdatabaseencoding" => Ok(Value::Text("UTF8".into())),
                     "pg_numa_available" => Ok(Value::Bool(false)),
                     "pi" => Ok(Value::Float(std::f64::consts::PI)),
+                    "jsonb_build_object" => Ok(Value::Jsonb("{}".into())),
+                    "jsonb_build_array" => Ok(Value::Jsonb("[]".into())),
                     "random" => {
                         let mut st = rng_state().lock().unwrap_or_else(|e| e.into_inner());
                         Ok(Value::Float(prng_double(&mut st)))
@@ -7403,6 +7405,37 @@ fn eval(
                     Some(Value::Text(s)) => Value::Text(s.trim().to_string()),
                     _ => Value::Null,
                 }),
+                "jsonb_build_object" => {
+                    if vals.len() % 2 != 0 {
+                        return Err("jsonb_build_object requires an even number of arguments".into());
+                    }
+                    let mut xs = Vec::new();
+                    let mut i = 0;
+                    while i < vals.len() {
+                        let key = match &vals[i] {
+                            Value::Null => {
+                                return Err("null key is not allowed in jsonb_build_object".into())
+                            }
+                            Value::Text(s) => s.clone(),
+                            other => format_value(other.clone()).unwrap_or_default(),
+                        };
+                        let v = value_to_j(&vals[i + 1])?;
+                        if let Some(slot) = xs.iter_mut().find(|(k, _)| k == &key) {
+                            slot.1 = v;
+                        } else {
+                            xs.push((key, v));
+                        }
+                        i += 2;
+                    }
+                    Ok(Value::Jsonb(jprint(&JVal::Obj(xs))))
+                }
+                "jsonb_build_array" => {
+                    let mut xs = Vec::new();
+                    for v in vals {
+                        xs.push(value_to_j(&v)?);
+                    }
+                    Ok(Value::Jsonb(jprint(&JVal::Arr(xs))))
+                }
                 "jsonb_set" => {
                     if vals.len() < 3 || vals.len() > 4 {
                         return Err("jsonb_set(target, path, new_value[, create_missing])".into());
@@ -9672,6 +9705,19 @@ enum JVal {
     Obj(Vec<(String, JVal)>),
 }
 
+fn value_to_j(v: &Value) -> Result<JVal, String> {
+    match v {
+        Value::Null => Ok(JVal::Null),
+        Value::Bool(b) => Ok(JVal::Bool(*b)),
+        Value::Int(i) => Ok(JVal::Num(i.to_string())),
+        Value::Float(f) => Ok(JVal::Num(format_float(*f))),
+        Value::Numeric(d) => Ok(JVal::Num(d.to_string())),
+        Value::Text(s) => Ok(JVal::Str(s.clone())),
+        Value::Jsonb(s) => jparse(s),
+        o => Err(format!("cannot convert {o:?} to jsonb")),
+    }
+}
+
 fn json_src(v: &Value) -> Result<&str, String> {
     match v {
         Value::Null => Err("null".into()),
@@ -10122,8 +10168,10 @@ fn jprint(v: &JVal) -> String {
             format!("[{body}]")
         }
         JVal::Obj(xs) => {
+            let mut xs: Vec<_> = xs.iter().collect();
+            xs.sort_by(|a, b| a.0.cmp(&b.0));
             let body = xs
-                .iter()
+                .into_iter()
                 .map(|(k, v)| format!("\"{}\": {}", k.replace('\\', "\\\\").replace('"', "\\\""), jprint(v)))
                 .collect::<Vec<_>>()
                 .join(", ");
