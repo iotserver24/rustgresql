@@ -6096,31 +6096,23 @@ fn eval(
                 }),
                 "quote_ident" => Ok(match v {
                     Value::Null => Value::Null,
-                    Value::Text(s) => {
-                        let safe = !s.is_empty()
-                            && s.chars().enumerate().all(|(i, c)| {
-                                if i == 0 {
-                                    c.is_ascii_lowercase() || c == '_'
-                                } else {
-                                    c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'
-                                }
-                            });
-                        if safe {
-                            Value::Text(s)
-                        } else {
-                            Value::Text(format!("\"{}\"", s.replace('"', "\"\"")))
-                        }
-                    }
+                    Value::Text(s) => Value::Text(quote_ident_text(&s)),
                     o => return Err(format!("function quote_ident requires text, got {o:?}")),
                 }),
                 "quote_literal" | "quote_nullable" => Ok(match v {
                     Value::Null if name == "quote_nullable" => Value::Text("NULL".into()),
                     Value::Null => Value::Null,
-                    Value::Text(s) => Value::Text(format!("'{}'", s.replace('\'', "''"))),
+                    Value::Text(s) => Value::Text(quote_literal_text(&s)),
                     other => {
                         let shown = format_value(other.clone()).unwrap_or_default();
                         Value::Text(format!("'{}'", shown.replace('\'', "''")))
                     }
+                }),
+                // format('%%') is a one-argument call and never reaches FunctionN.
+                "format" => Ok(match v {
+                    Value::Null => Value::Null,
+                    Value::Text(s) => Value::Text(pg_format(&s, &[])?),
+                    o => return Err(format!("format string must be text, got {o:?}")),
                 }),
                 "length" => Ok(match v {
                     Value::Text(s) => Value::Int(s.chars().count() as i64),
@@ -6492,6 +6484,14 @@ fn eval(
                         None => 0,
                     }))
                 }
+                "format" => {
+                    let fmt = match vals.first() {
+                        Some(Value::Null) | None => return Ok(Value::Null),
+                        Some(Value::Text(s)) => s.clone(),
+                        o => return Err(format!("format string must be text, got {o:?}")),
+                    };
+                    Ok(Value::Text(pg_format(&fmt, &vals[1..])?))
+                }
                 "concat" => {
                     let mut out = String::new();
                     for v in vals {
@@ -6857,72 +6857,6 @@ fn eval(
                     } else {
                         Ok(Value::Null)
                     }
-                }
-                // right(text, n): last n characters. A negative n drops that
-                // many characters from the front.
-                "right" => {
-                    if vals.len() != 2 {
-                        return Err("function right(text, integer) does not exist".into());
-                    }
-                    if vals.iter().any(|v| v == &Value::Null) {
-                        return Ok(Value::Null);
-                    }
-                    let s = match &vals[0] {
-                        Value::Text(s) => s.clone(),
-                        o => return Err(format!("function right requires text, got {o:?}")),
-                    };
-                    let n = match &vals[1] {
-                        Value::Int(i) => *i,
-                        o => return Err(format!("function right length must be an integer, got {o:?}")),
-                    };
-                    let chars: Vec<char> = s.chars().collect();
-                    let out: String = if n >= 0 {
-                        let n = n as usize;
-                        if n >= chars.len() {
-                            chars.into_iter().collect()
-                        } else {
-                            chars[chars.len() - n..].iter().collect()
-                        }
-                    } else {
-                        chars.into_iter().skip(n.unsigned_abs() as usize).collect()
-                    };
-                    Ok(Value::Text(out))
-                }
-                // btrim/ltrim/rtrim(text, set) remove characters in set from
-                // both ends, the left, or the right. A missing set is spaces.
-                "btrim" | "ltrim" | "rtrim" => {
-                    if vals.len() > 2 {
-                        return Err(format!("function {name} does not exist"));
-                    }
-                    if vals.iter().any(|v| v == &Value::Null) {
-                        return Ok(Value::Null);
-                    }
-                    let s = match vals.first() {
-                        Some(Value::Text(s)) => s.clone(),
-                        o => return Err(format!("function {name} requires text, got {o:?}")),
-                    };
-                    let set = match vals.get(1) {
-                        Some(Value::Text(c)) => c.clone(),
-                        None => " ".to_string(),
-                        Some(o) => {
-                            return Err(format!("function {name} characters must be text, got {o:?}"))
-                        }
-                    };
-                    let dropset: Vec<char> = set.chars().collect();
-                    let chars: Vec<char> = s.chars().collect();
-                    let mut lo = 0usize;
-                    let mut hi = chars.len();
-                    if name != "rtrim" {
-                        while lo < hi && dropset.contains(&chars[lo]) {
-                            lo += 1;
-                        }
-                    }
-                    if name != "ltrim" {
-                        while hi > lo && dropset.contains(&chars[hi - 1]) {
-                            hi -= 1;
-                        }
-                    }
-                    Ok(Value::Text(chars[lo..hi].iter().collect()))
                 }
                 "right" => match (vals.first(), vals.get(1)) {
                     (Some(Value::Null), _) | (_, Some(Value::Null)) | (None, _) => Ok(Value::Null),
@@ -7498,6 +7432,115 @@ fn as_f64(v: &Value) -> Result<f64, String> {
         Value::Numeric(d) => Ok(d.to_f64()),
         v => Err(format!("expected a number, got {v:?}")),
     }
+}
+
+fn quote_ident_text(s: &str) -> String {
+    let safe = !s.is_empty()
+        && s.chars().enumerate().all(|(i, c)| {
+            if i == 0 {
+                c.is_ascii_lowercase() || c == '_'
+            } else {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'
+            }
+        });
+    if safe {
+        s.to_string()
+    } else {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    }
+}
+
+fn quote_literal_text(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// PostgreSQL `format`: `%s` text, `%I` identifier, `%L` literal, `%%` percent,
+/// optional `n$` position and a space width.
+fn pg_format(fmt: &str, args: &[Value]) -> Result<String, String> {
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut i = 0;
+    let mut out = String::new();
+    let mut next = 0usize;
+    while i < chars.len() {
+        if chars[i] != '%' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if chars.get(i) == Some(&'%') {
+            out.push('%');
+            i += 1;
+            continue;
+        }
+        let mut idx = None;
+        let start = i;
+        while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+            i += 1;
+        }
+        if i > start && chars.get(i) == Some(&'$') {
+            let n: usize = chars[start..i]
+                .iter()
+                .collect::<String>()
+                .parse()
+                .unwrap_or(0);
+            if n == 0 {
+                return Err("format specifies argument 0, but arguments are numbered from 1".into());
+            }
+            idx = Some(n - 1);
+            i += 1;
+        } else {
+            i = start;
+        }
+        let mut width: i32 = 0;
+        if chars.get(i) == Some(&'-') {
+            width = -1;
+            i += 1;
+        }
+        let wstart = i;
+        while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+            i += 1;
+        }
+        if i > wstart {
+            let n: i32 = chars[wstart..i].iter().collect::<String>().parse().unwrap_or(0);
+            width = if width < 0 { -n } else { n };
+        }
+        let spec = chars.get(i).copied().ok_or("unterminated format specifier")?;
+        i += 1;
+        let arg_i = if let Some(n) = idx {
+            n
+        } else {
+            let n = next;
+            next += 1;
+            n
+        };
+        let arg = args.get(arg_i).cloned().ok_or("too few arguments for format")?;
+        let rendered = match spec {
+            's' => format_value(arg).unwrap_or_default(),
+            'I' => match arg {
+                Value::Null => return Err("null values cannot be formatted as an SQL identifier".into()),
+                other => quote_ident_text(&format_value(other).unwrap_or_default()),
+            },
+            'L' => match arg {
+                Value::Null => "NULL".to_string(),
+                other => quote_literal_text(&format_value(other).unwrap_or_default()),
+            },
+            _ => return Err(format!("unrecognized format specifier \"{spec}\"")),
+        };
+        let rendered = if width > 0 {
+            let w = width as usize;
+            let len = rendered.chars().count();
+            if len < w {
+                format!("{}{rendered}", " ".repeat(w - len))
+            } else {
+                rendered
+            }
+        } else {
+            rendered
+        };
+        out.push_str(&rendered);
+    }
+    Ok(out)
 }
 
 /// `~` / `!~`: POSIX-ish regular-expression match. Supports literals, '.',

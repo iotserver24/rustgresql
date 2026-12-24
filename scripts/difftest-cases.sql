@@ -1105,3 +1105,14 @@ SELECT string_to_array(NULL, ',');
 SELECT concat('a', NULL, 'b'), concat(1, 'x', 2);
 SELECT concat_ws(',', 'a', NULL, 'b'), concat_ws(',', NULL, NULL), concat_ws(NULL, 'a', 'b');
 SELECT concat_ws(' ', 'hello', 'world');
+
+---
+
+-- format(): %s, %I, %L, positions, and width
+SELECT format('Hello %s', 'world');
+SELECT format('%s-%s', 1, 2);
+SELECT format('%%');
+SELECT format('%1$s %1$s', 'x');
+SELECT format('%I', 'Foo'), format('%I', 'foo');
+SELECT format('%L', 'a''b'), format('%L', NULL);
+SELECT format('[%10s]', 'ab');
