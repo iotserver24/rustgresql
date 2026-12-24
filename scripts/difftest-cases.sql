@@ -1362,6 +1362,20 @@ SELECT '["x"]'::jsonb ?| ARRAY['x','y'];
 
 ---
 
+-- jsonb containment @> and <@
+SELECT '{"a":1,"b":2}'::jsonb @> '{"a":1}';
+SELECT '{"a":1}'::jsonb @> '{"a":1,"b":2}';
+SELECT '{"a":{"b":1,"c":2}}'::jsonb @> '{"a":{"b":1}}';
+SELECT '[1,2,3]'::jsonb @> '[3,1]';
+SELECT '[1,2]'::jsonb @> '[1,1]';
+SELECT '5'::jsonb @> '5';
+SELECT '"ab"'::jsonb @> '"a"';
+SELECT '{"a":1}'::jsonb <@ '{"a":1,"b":2}';
+SELECT NULL::jsonb @> '{"a":1}';
+SELECT '{"a":[1,2]}'::jsonb @> '{"a":[1]}';
+
+---
+
 -- jsonb path operators #> and #>>
 SELECT '{"a":{"b":1}}'::jsonb #> '{a,b}';
 SELECT '{"a":{"b":1}}'::jsonb #>> '{a,b}';

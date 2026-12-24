@@ -523,6 +523,8 @@ pub enum BinOp {
     JsonGet { as_text: bool },
     /// jsonb `#>` and `#>>`. The right side is a text path `{a,b}`.
     JsonPath { as_text: bool },
+    /// jsonb `@>` and `<@`. `reversed` is `<@`.
+    JsonContains { reversed: bool },
     /// jsonb `?`, `?|`, and `?&`.
     JsonExists { any: bool, all: bool },
     /// Integer bitwise AND, OR, XOR, and shifts.

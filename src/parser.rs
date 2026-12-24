@@ -3066,7 +3066,25 @@ impl Parser {
                 }
                 Token::Symbol('~') => BinOp::RegexMatch { negated: false },
                 Token::Symbol('=') => BinOp::Eq,
+                // `<@` is `<` then `@`. `<@>` is a different operator and must
+                // not be swallowed here.
+                Token::Symbol('<')
+                    if self.peek_nth(1) == Token::Symbol('@')
+                        && self.peek_nth(2) != Token::Symbol('>') =>
+                {
+                    self.next();
+                    self.next();
+                    left = Expr::Binary {
+                        left: Box::new(left),
+                        op: BinOp::JsonContains { reversed: true },
+                        right: Box::new(self.parse_expr(4)?),
+                    };
+                    continue;
+                }
                 Token::Symbol('<') => BinOp::Lt,
+                Token::Symbol('@') if self.toks.get(self.pos + 1) == Some(&Token::Symbol('>')) => {
+                    BinOp::JsonContains { reversed: false }
+                }
                 Token::Symbol('>') => BinOp::Gt,
                 Token::Symbol('+') => BinOp::Add,
                 Token::Symbol('-')
@@ -3154,6 +3172,17 @@ impl Parser {
                 | (BinOp::JsonExists { all: true, .. }, Token::Symbol('&')) => {
                     self.next();
                     op
+                }
+                (BinOp::JsonContains { reversed: false }, Token::Symbol('>')) => {
+                    self.next();
+                    BinOp::JsonContains { reversed: false }
+                }
+                (BinOp::JsonContains { reversed: true }, Token::Symbol('@')) => {
+                    self.next();
+                    if !self.eat_symbol('>') {
+                        return Err("expected > after <@".into());
+                    }
+                    BinOp::JsonContains { reversed: true }
                 }
                 (BinOp::JsonPath { as_text }, Token::Symbol('>')) => {
                     self.next();
@@ -3793,6 +3822,7 @@ fn precedence(op: BinOp) -> u8 {    match op {
         BinOp::RegexMatch { .. } => 3,
         BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => 4,
         BinOp::JsonGet { .. } | BinOp::JsonPath { .. } | BinOp::JsonExists { .. } => 4,
+        BinOp::JsonContains { .. } => 3,
         BinOp::Add | BinOp::Sub => 5,
         BinOp::Mul | BinOp::Div | BinOp::Mod => 6,
         BinOp::Pow => 7,

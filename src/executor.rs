@@ -7695,6 +7695,13 @@ fn eval(
                 BinOp::JsonGet { as_text } => json_arrow(&l, &r, *as_text),
                 BinOp::JsonPath { as_text } => json_path(&l, &r, *as_text),
                 BinOp::JsonExists { any, all } => json_exists(&l, &r, *any, *all),
+                BinOp::JsonContains { reversed } => {
+                    if l == Value::Null || r == Value::Null {
+                        return Ok(Value::Null);
+                    }
+                    let (hay, needle) = if *reversed { (&r, &l) } else { (&l, &r) };
+                    Ok(Value::Bool(json_contains_val(hay, needle)?))
+                }
                 BinOp::Add | BinOp::Sub => match date_shift(&l, &r, *op) {
                     Some(v) => v,
                     None => arith(l, r, *op),
@@ -9642,6 +9649,130 @@ fn json_has(doc: &str, key: &str) -> Result<bool, String> {
             continue;
         }
         return Ok(false);
+    }
+}
+
+fn json_contains_val(hay: &Value, needle: &Value) -> Result<bool, String> {
+    let h = match hay {
+        Value::Jsonb(s) | Value::Text(s) => s.as_str(),
+        o => return Err(format!("operator @> requires jsonb, got {o:?}")),
+    };
+    let n = match needle {
+        Value::Jsonb(s) | Value::Text(s) => s.as_str(),
+        o => return Err(format!("operator @> requires jsonb, got {o:?}")),
+    };
+    json_contains(h, n)
+}
+
+/// jsonb containment. Array order and duplicate elements do not matter:
+/// every needle element must be contained in some hay element.
+fn json_contains(hay: &str, needle: &str) -> Result<bool, String> {
+    let h = hay.trim();
+    let n = needle.trim();
+    if n.starts_with('{') {
+        if !h.starts_with('{') {
+            return Ok(false);
+        }
+        for key in json_object_keys(n)? {
+            let Some(nv) = json_object_get(n, &key)? else {
+                continue;
+            };
+            let Some(hv) = json_object_get(h, &key)? else {
+                return Ok(false);
+            };
+            if !json_contains(&hv, &nv)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    if n.starts_with('[') {
+        if !h.starts_with('[') {
+            return Ok(false);
+        }
+        let hays = json_array_values(h)?;
+        for nd in json_array_values(n)? {
+            let mut ok = false;
+            for hv in &hays {
+                if json_contains(hv, &nd)? {
+                    ok = true;
+                    break;
+                }
+            }
+            if !ok {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    Ok(h == n)
+}
+
+fn json_object_keys(doc: &str) -> Result<Vec<String>, String> {
+    let b = doc.as_bytes();
+    let mut i = 0usize;
+    json_skip_ws(b, &mut i);
+    if i >= b.len() || b[i] != b'{' {
+        return Err("cannot extract field from a non-object".into());
+    }
+    i += 1;
+    let mut keys = Vec::new();
+    loop {
+        json_skip_ws(b, &mut i);
+        if i < b.len() && b[i] == b'}' {
+            return Ok(keys);
+        }
+        if i >= b.len() || b[i] != b'"' {
+            return Err("invalid jsonb object".into());
+        }
+        let (k, next) = json_string(doc, i)?;
+        i = next;
+        keys.push(k);
+        json_skip_ws(b, &mut i);
+        if i >= b.len() || b[i] != b':' {
+            return Err("invalid jsonb object".into());
+        }
+        i += 1;
+        json_skip_ws(b, &mut i);
+        i = json_value_end(b, i)?;
+        json_skip_ws(b, &mut i);
+        if i < b.len() && b[i] == b',' {
+            i += 1;
+            continue;
+        }
+        if i < b.len() && b[i] == b'}' {
+            return Ok(keys);
+        }
+        return Err("invalid jsonb object".into());
+    }
+}
+
+fn json_array_values(doc: &str) -> Result<Vec<String>, String> {
+    let b = doc.as_bytes();
+    let mut i = 0usize;
+    json_skip_ws(b, &mut i);
+    if i >= b.len() || b[i] != b'[' {
+        return Err("cannot extract element from a non-array".into());
+    }
+    i += 1;
+    let mut vals = Vec::new();
+    loop {
+        json_skip_ws(b, &mut i);
+        if i < b.len() && b[i] == b']' {
+            return Ok(vals);
+        }
+        let end = json_value_end(b, i)?;
+        vals.push(doc[i..end].to_string());
+        i = end;
+        json_skip_ws(b, &mut i);
+        if i < b.len() && b[i] == b',' {
+            i += 1;
+            continue;
+        }
+        if i < b.len() && b[i] == b']' {
+            return Ok(vals);
+        }
+        return Err("invalid jsonb array".into());
     }
 }
 

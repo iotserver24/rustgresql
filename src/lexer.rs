@@ -197,7 +197,7 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token>, String> {
             toks.push(Token::DollarQuoted(s));
             continue;
         }
-        if "(),;*=<>+-/.%~^&![]$#|?".contains(c) {
+        if "(),;*=<>+-/.%~^&![]$#|?@".contains(c) {
             toks.push(Token::Symbol(c));
             i += 1;
             continue;
