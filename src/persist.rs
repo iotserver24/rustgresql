@@ -285,6 +285,11 @@ fn expr_to_sql(e: &Expr) -> String {
                 crate::ast::BinOp::And => " AND ",
                 crate::ast::BinOp::Or => " OR ",
                 crate::ast::BinOp::Concat => "||",
+                crate::ast::BinOp::BitAnd => "&",
+                crate::ast::BinOp::BitOr => "|",
+                crate::ast::BinOp::BitXor => "#",
+                crate::ast::BinOp::Shl => "<<",
+                crate::ast::BinOp::Shr => ">>",
             };
             format!("{} op {}", expr_to_sql(left), expr_to_sql(right)).replace(" op ", op)
         }

@@ -2615,6 +2615,12 @@ impl Parser {
                 self.expect_keyword("end")?;
                 Expr::Case { branches, else_branch: else_branch.map(Box::new) }
             }
+            Token::Symbol('~') => {
+                // Prefix `~` is a bitwise NOT. Its operand includes `+` and
+                // `*`, so `~1+1` is `~(1+1)`.
+                let e = self.parse_expr(5)?;
+                Expr::Function { name: "bitnot".into(), arg: Box::new(e) }
+            }
             Token::Symbol('-') => {
                 let e = self.parse_expr(9)?;
                 match e {
@@ -3068,7 +3074,10 @@ impl Parser {
                 Token::Symbol('/') => BinOp::Div,
                 Token::Symbol('%') => BinOp::Mod,
                 Token::Symbol('^') => BinOp::Pow,
-                Token::Symbol('|') | Token::Concat => BinOp::Concat,
+                Token::Symbol('&') => BinOp::BitAnd,
+                Token::Symbol('#') => BinOp::BitXor,
+                Token::Symbol('|') => BinOp::BitOr,
+                Token::Concat => BinOp::Concat,
                 _ => break,
             };
             let prec = precedence(op);
@@ -3105,6 +3114,14 @@ impl Parser {
                 (BinOp::Gt, Token::Symbol('=')) => {
                     self.next();
                     BinOp::Ge
+                }
+                (BinOp::Lt, Token::Symbol('<')) => {
+                    self.next();
+                    BinOp::Shl
+                }
+                (BinOp::Gt, Token::Symbol('>')) => {
+                    self.next();
+                    BinOp::Shr
                 }
                 (o, _) => o,
             };
@@ -3735,10 +3752,11 @@ fn precedence(op: BinOp) -> u8 {    match op {
         BinOp::Like { .. } => 3,
         BinOp::Similar { .. } => 3,
         BinOp::RegexMatch { .. } => 3,
-        BinOp::Add | BinOp::Sub => 4,
-        BinOp::Mul | BinOp::Div | BinOp::Mod => 5,
-        BinOp::Pow => 6,
-        BinOp::Concat => 4,
+        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => 4,
+        BinOp::Add | BinOp::Sub => 5,
+        BinOp::Mul | BinOp::Div | BinOp::Mod => 6,
+        BinOp::Pow => 7,
+        BinOp::Concat => 5,
     }
 }
 

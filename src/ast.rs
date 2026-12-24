@@ -519,6 +519,12 @@ pub enum BinOp {
     /// PostgreSQL exponentiation: 2 ^ 10
     Pow,
     Concat,
+    /// Integer bitwise AND, OR, XOR, and shifts.
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
     /// SQL pattern match: `col LIKE 'a%'`. negated covers NOT LIKE.
     Like { negated: bool, ci: bool },
     /// SQL standard regex: `col SIMILAR TO 'a%'`, including groups and alternation.

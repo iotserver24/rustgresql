@@ -6217,6 +6217,11 @@ fn eval(
                     Value::Int(_) => Err("character number must be between 1 and 1114111".into()),
                     o => Err(format!("function chr requires an integer, got {o:?}")),
                 },
+                "bitnot" => Ok(match v {
+                    Value::Null => Value::Null,
+                    Value::Int(i) => Value::Int(!i),
+                    o => return Err(format!("bitwise NOT requires an integer, got {o:?}")),
+                }),
                 "abs" => Ok(match v {
                     Value::Int(i) => Value::Int(i.abs()),
                     Value::Float(f) => Value::Float(f.abs()),
@@ -7570,6 +7575,31 @@ fn eval(
                 }
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
                 | BinOp::Pow => arith(l, r, *op),
+                BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                    if l == Value::Null || r == Value::Null {
+                        return Ok(Value::Null);
+                    }
+                    let (Value::Int(a), Value::Int(b)) = (&l, &r) else {
+                        return Err("bitwise operators require integers".into());
+                    };
+                    let n = match op {
+                        BinOp::BitAnd => a & b,
+                        BinOp::BitOr => a | b,
+                        BinOp::BitXor => a ^ b,
+                        BinOp::Shl | BinOp::Shr => {
+                            if *b < 0 || *b >= 63 {
+                                return Err("shift is out of range".into());
+                            }
+                            if *op == BinOp::Shl {
+                                a << b
+                            } else {
+                                a >> b
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    Ok(Value::Int(n))
+                }
                 BinOp::Concat | BinOp::And | BinOp::Or => unreachable!(),
             }
         }

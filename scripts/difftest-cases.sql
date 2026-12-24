@@ -1268,6 +1268,18 @@ SELECT 2 BETWEEN SYMMETRIC 2 AND 5;
 
 ---
 
+-- integer bitwise operators
+SELECT 5 & 3, 5 | 2, 5 # 1;
+SELECT ~1, ~0;
+SELECT 1 << 3, 8 >> 2;
+SELECT 1 + 2 & 3, 1 & 2 + 3;
+SELECT ~1 + 1, 1 + ~1;
+SELECT 1 << 2 + 1, 1 + 2 << 3;
+SELECT 5 & NULL;
+SELECT (-2) & 7;
+
+---
+
 -- setseed makes random() repeatable; the seed must stay in [-1, 1]
 SELECT setseed(0);
 SELECT random(), random(), random();
